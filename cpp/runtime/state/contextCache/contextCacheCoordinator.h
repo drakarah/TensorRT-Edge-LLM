@@ -346,6 +346,7 @@ private:
     class BaseEndpointPolicy;
     class HybridSnapshotPolicy;
     class HybridSpecPolicy;
+    class HybridBlockDraftPolicy;
     class EagleSpecPolicy;
     class SharedKvSpecPolicy;
 

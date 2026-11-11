@@ -119,6 +119,7 @@ ResourceDemand makeResourceCapacities(ContextCachePhysicalResources const& resou
             ? config.maxSnapshots
             : kDEFAULT_SNAPSHOTS_PER_BATCH_SLOT * deployment.maxRuntimeBatchSize();
         size_t recurrentBytes = HybridSnapshotStorage::recurrentBytesPerSlot(resources.baseCache.getConfig());
+        bool const ringedDraft = hybridSpec && profile.ringedDraftKv();
         if (hybridSpec && profile.specReuseContract->futureDependencyTokens > 0)
         {
             recurrentBytes += HybridSnapshotStorage::boundaryHiddenBytesPerSlot(
@@ -126,11 +127,16 @@ ResourceDemand makeResourceCapacities(ContextCachePhysicalResources const& resou
         }
         recurrentSlots = snapshots;
         size_t partialKvBytes = 0;
+        if (ringedDraft)
+        {
+            ELLM_CHECK(resources.draftCache != nullptr, "A ringed draft needs its cache to size the ring snapshot");
+            recurrentBytes += HybridSnapshotStorage::draftRingBytesPerSlot(resources.draftCache->getKVCacheManager());
+        }
         if (profile.isHybrid())
         {
             partialKvBytes
                 = HybridSnapshotStorage::partialKvBytesPerSlot(resources.baseCache.getKVCacheManager().getConfig());
-            if (hybridSpec)
+            if (hybridSpec && !ringedDraft)
             {
                 ELLM_CHECK(resources.draftCache != nullptr,
                     "Hybrid+spec context reuse requires draft cache resources to size the partial-KV snapshot pool");
@@ -909,6 +915,27 @@ public:
     }
 };
 
+//! A block drafter (DFlash) over a hybrid base whose draft KV is a static ring: the cache record is the plain hybrid
+//! checkpoint (recurrent state + the base partial page); the ring is copied into the recurrent snapshot slot by
+//! HybridSnapshotStorage, so nothing draft-specific is leased, paired or published.
+class ContextCacheCoordinator::HybridBlockDraftPolicy : public ContextCacheCoordinator::HybridSnapshotPolicy
+{
+public:
+    using HybridSnapshotPolicy::HybridSnapshotPolicy;
+    char const* name() const noexcept override
+    {
+        return "hybrid-block-draft";
+    }
+
+protected:
+    void validateDecodeAdvances(RequestHandle::Impl const& request,
+        std::vector<ContextCacheSequenceAdvance> const& advances,
+        std::vector<int32_t> const* commonStateLengths) const override
+    {
+        mCoordinator.validateMtpDecodeAdvances(request, advances, commonStateLengths);
+    }
+};
+
 class ContextCacheCoordinator::EagleSpecPolicy : public ContextCacheCoordinator::PublicationPolicy
 {
 public:
@@ -1089,6 +1116,10 @@ public:
 std::unique_ptr<ContextCacheCoordinator::PublicationPolicy> ContextCacheCoordinator::makePublicationPolicy(
     bool speculativeRequest)
 {
+    if (speculativeRequest && mProfile.isHybrid() && mProfile.ringedDraftKv())
+    {
+        return std::make_unique<HybridBlockDraftPolicy>(*this);
+    }
     if (speculativeRequest && mProfile.isHybrid())
     {
         return std::make_unique<HybridSpecPolicy>(*this);
@@ -1162,7 +1193,10 @@ ContextCacheCoordinator::ContextCacheCoordinator(ContextCacheConfig const& confi
     if (isSpecDeployment())
     {
         bool const pagedSpecState = ownsPagedSpecState();
-        ELLM_CHECK((mDraftCache != nullptr && mDraftPageTable != nullptr) == pagedSpecState,
+        // A ringed draft binds its cache (the ring is snapshotted whole) but no page table is ever rewritten.
+        bool const ringedDraft = mProfile.ringedDraftKv();
+        ELLM_CHECK(ringedDraft ? mDraftCache != nullptr
+                               : (mDraftCache != nullptr && mDraftPageTable != nullptr) == pagedSpecState,
             "Speculative context-cache physical resources do not match the state contract");
     }
     else
@@ -1222,7 +1256,8 @@ ContextCacheCoordinator::ContextCacheCoordinator(ContextCacheConfig const& confi
                 ? deployment.specConfig->baseOutputHiddenDim
                 : 0;
             mHybridSnapshots = std::make_unique<HybridSnapshotStorage>(
-                mBaseCache, recurrentSlots, partialKvSlots, mDraftCache, boundaryHiddenDim, kBOUNDARY_HIDDEN_TYPE);
+                mBaseCache, recurrentSlots, partialKvSlots, mDraftCache, boundaryHiddenDim, kBOUNDARY_HIDDEN_TYPE,
+                mProfile.ringedDraftKv());
         }
         else
         {
@@ -1250,9 +1285,14 @@ ContextCacheCoordinator::~ContextCacheCoordinator() noexcept
 }
 
 ContextCacheCoordinator::AcquireSequenceResult ContextCacheCoordinator::acquireSequence(
-    ContextCacheSequenceAdmission const& admission, bool speculativeRequest, DecodingKvHeadroom const& headroom)
+    ContextCacheSequenceAdmission const& admission, bool speculativeRequest, DecodingKvHeadroom const& requestedHeadroom)
 {
     ContextCacheLookupPolicy const lookupPolicy = admission.lookupPolicy;
+    DecodingKvHeadroom headroom = requestedHeadroom;
+    if (mProfile.ringedDraftKv())
+    {
+        headroom.draftExtraTokens = 0; // a ringed draft has no page pool to reserve headroom in
+    }
     ELLM_CHECK(!admission.tokenIds.empty(), "Context cache cannot admit an empty token sequence");
     ELLM_CHECK(admission.tokenIds.size() <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
         "Context cache input contains too many tokens");
@@ -1298,7 +1338,7 @@ ContextCacheCoordinator::AcquireSequenceResult ContextCacheCoordinator::acquireS
         }
     }
     auto makePlan = [&](ContextCacheLookupPolicy policy) {
-        if (speculativeRequest && mProfile.isHybrid())
+        if (speculativeRequest && mProfile.isHybrid() && !mProfile.ringedDraftKv())
         {
             // Hybrid+spec binds the base recurrent/attention path and the equally long coherent draft path at an exact
             // checkpoint. The candidate list is built identically to the hybrid branch above.
@@ -1690,7 +1730,7 @@ void ContextCacheCoordinator::restoreHybridSequence(RequestHandle::Impl& request
     if (std::optional<int32_t> const partialSnapshot = sequence.lease.partialKvSnapshotSlot();
         partialSnapshot.has_value())
     {
-        bool const isMtp = isSpecRequest(request) && mProfile.isHybrid();
+        bool const isMtp = isSpecRequest(request) && mProfile.isHybrid() && !mProfile.ringedDraftKv();
         // Hybrid+MTP keeps the boundary token in a private page so the fold can rewrite draft KV.
         size_t const destinationIndex = isMtp ? static_cast<size_t>((sequence.reuseTokenLength - 1) / kTOKENS_PER_PAGE)
                                               : static_cast<size_t>(sequence.reuseTokenLength / kTOKENS_PER_PAGE);
@@ -1960,7 +2000,7 @@ ContextCacheCoordinatorStatus ContextCacheCoordinator::preparePrefill(RequestHan
     // Any paired-draft request (EAGLE or Hybrid+spec) must reset the draft cache's per-request active batch size / KV
     // lengths here too; otherwise the draft cache keeps the previous request's compacted batch size and the draft-side
     // commitSequenceLength fails on the next request.
-    if (runsPairedDraftWorkingSet(impl))
+    if (runsPairedDraftWorkingSet(impl) || (isSpecRequest(impl) && mProfile.ringedDraftKv()))
     {
         mDraftCache->resetForNewSequences(*mHostReuseLengths, impl.stream);
     }
@@ -2428,9 +2468,14 @@ ContextCacheCoordinatorStatus ContextCacheCoordinator::restoreHybridSpecBoundary
 }
 
 ContextCacheCoordinatorStatus ContextCacheCoordinator::prepareDecodeStep(RequestHandle& request,
-    DecodingKvHeadroom const& headroom, std::vector<int32_t> const* extraTokensPerSlot,
+    DecodingKvHeadroom const& requestedHeadroom, std::vector<int32_t> const* extraTokensPerSlot,
     std::vector<int32_t> const* draftExtraTokensPerSlot)
 {
+    DecodingKvHeadroom headroom = requestedHeadroom;
+    if (mProfile.ringedDraftKv())
+    {
+        headroom.draftExtraTokens = 0;
+    }
     RequestHandle::Impl& impl = checkedImpl(request);
     ELLM_CHECK(impl.executing()
             && (!impl.hasPendingDeviceWork()
@@ -2582,7 +2627,7 @@ ContextCacheCoordinatorStatus ContextCacheCoordinator::growDecodeWorkingSet(
             }
             int32_t const currentPages = static_cast<int32_t>(sequence.lease.basePages().size());
             bool const grewPages = requiredPages <= currentPages
-                || (isSpecRequest(impl) ? mManager.growSpecPages(sequence.lease, requiredPages - currentPages, 0)
+                || ((isSpecRequest(impl) && !mProfile.ringedDraftKv()) ? mManager.growSpecPages(sequence.lease, requiredPages - currentPages, 0)
                                         : mManager.growBasePages(sequence.lease, requiredPages - currentPages));
             if (!grewPages)
             {

@@ -74,7 +74,7 @@ std::byte* byteOffset(void* pointer, size_t offset)
 
 HybridSnapshotStorage::HybridSnapshotStorage(HybridCacheManager& cacheManager, int32_t recurrentSlotCount,
     int32_t partialKvSlotCount, HybridCacheManager* draftCacheManager, int32_t boundaryHiddenDim,
-    trt_edgellm::DataType boundaryHiddenType)
+    trt_edgellm::DataType boundaryHiddenType, bool draftKvRing)
     : mCacheManager(cacheManager)
     , mDraftCacheManager(draftCacheManager)
     , mRecurrentSlotCount(recurrentSlotCount)
@@ -154,7 +154,7 @@ HybridSnapshotStorage::HybridSnapshotStorage(HybridCacheManager& cacheManager, i
                 "Partial KV snapshot layer " + std::to_string(layer));
         }
 
-        if (mDraftCacheManager != nullptr)
+        if (mDraftCacheManager != nullptr && !draftKvRing)
         {
             KVCacheManager& draftKv = mDraftCacheManager->getKVCacheManager();
             KVCacheManager::Config const& draftKvConfig = draftKv.getConfig();
@@ -179,6 +179,24 @@ HybridSnapshotStorage::HybridSnapshotStorage(HybridCacheManager& cacheManager, i
                     draftKvConfig.kvCacheType, checkedMultiply(2U, pageBytes, "draft partial KV snapshot slot"),
                     "Draft partial KV snapshot layer " + std::to_string(layer));
             }
+        }
+    }
+
+    if (draftKvRing && recurrentSlotCount > 0)
+    {
+        ELLM_CHECK(mDraftCacheManager != nullptr, "A draft KV ring snapshot needs the draft cache manager");
+        KVCacheManager& draftKv = mDraftCacheManager->getKVCacheManager();
+        KVCacheManager::Config const& draftKvConfig = draftKv.getConfig();
+        ELLM_CHECK(draftKv.numLayers() > 0 && !draftKv.isGrowable(),
+            "A draft KV ring snapshot needs a fixed draft KV pool with at least one layer");
+        mDraftRingSnapshots.reserve(static_cast<size_t>(draftKv.numLayers()));
+        for (int32_t layer = 0; layer < draftKv.numLayers(); ++layer)
+        {
+            KVLayerConfig const& layerConfig = draftKv.getLayerConfig(layer);
+            int64_t const poolElements = int64_t{2} * draftKv.numPages() * kTOKENS_PER_PAGE * layerConfig.numKVHeads
+                * layerConfig.headDim;
+            mDraftRingSnapshots.emplace_back(Tensor({recurrentSlotCount, poolElements}, DeviceType::kGPU,
+                draftKvConfig.kvCacheType, "HybridSnapshotStorage::draftRing_" + std::to_string(layer)));
         }
     }
 
@@ -211,6 +229,23 @@ size_t HybridSnapshotStorage::partialKvBytesPerSlot(KVCacheManager::Config const
         elements = checkedMultiply(elements, static_cast<size_t>(2 * kTOKENS_PER_PAGE), "partial KV page");
         bytes = checkedAdd(bytes, checkedMultiply(elements, utils::getTypeSize(config.kvCacheType), "partial KV dtype"),
             "partial KV layers");
+    }
+    return bytes;
+}
+
+size_t HybridSnapshotStorage::draftRingBytesPerSlot(KVCacheManager const& draftKv)
+{
+    size_t bytes{};
+    for (int32_t layer = 0; layer < draftKv.numLayers(); ++layer)
+    {
+        KVLayerConfig const& layerConfig = draftKv.getLayerConfig(layer);
+        size_t elements = checkedMultiply(static_cast<size_t>(layerConfig.numKVHeads),
+            static_cast<size_t>(layerConfig.headDim), "draft ring heads");
+        elements = checkedMultiply(elements, static_cast<size_t>(2 * kTOKENS_PER_PAGE), "draft ring page");
+        elements = checkedMultiply(elements, static_cast<size_t>(draftKv.numPages()), "draft ring pool");
+        bytes = checkedAdd(bytes,
+            checkedMultiply(elements, utils::getTypeSize(draftKv.getConfig().kvCacheType), "draft ring dtype"),
+            "draft ring layers");
     }
     return bytes;
 }
@@ -250,6 +285,15 @@ void HybridSnapshotStorage::captureRecurrent(int32_t snapshotSlot, int32_t batch
             byteOffset(mCacheManager.liveState(spec).rawPointer(), static_cast<size_t>(batchSlot) * bytes), bytes,
             cudaMemcpyDeviceToDevice, stream));
     }
+    for (size_t layer = 0; layer < mDraftRingSnapshots.size(); ++layer)
+    {
+        Tensor const& pool = mDraftCacheManager->getKVCacheManager().getCombinedKVCache(static_cast<int32_t>(layer));
+        size_t const poolBytes = static_cast<size_t>(mDraftRingSnapshots[layer].getStride(0))
+            * utils::getTypeSize(mDraftRingSnapshots[layer].getDataType());
+        CUDA_CHECK(cudaMemcpyAsync(
+            byteOffset(mDraftRingSnapshots[layer].rawPointer(), static_cast<size_t>(snapshotSlot) * poolBytes),
+            pool.rawPointer(), poolBytes, cudaMemcpyDeviceToDevice, stream));
+    }
 }
 
 void HybridSnapshotStorage::restoreRecurrent(int32_t snapshotSlot, int32_t batchSlot, cudaStream_t stream)
@@ -263,6 +307,15 @@ void HybridSnapshotStorage::restoreRecurrent(int32_t snapshotSlot, int32_t batch
             byteOffset(mCacheManager.liveState(spec).rawPointer(), static_cast<size_t>(batchSlot) * bytes),
             byteOffset(mSnapshotStates.state(i).rawPointer(), static_cast<size_t>(snapshotSlot) * bytes), bytes,
             cudaMemcpyDeviceToDevice, stream));
+    }
+    for (size_t layer = 0; layer < mDraftRingSnapshots.size(); ++layer)
+    {
+        Tensor& pool = mDraftCacheManager->getKVCacheManager().getCombinedKVCache(static_cast<int32_t>(layer));
+        size_t const poolBytes = static_cast<size_t>(mDraftRingSnapshots[layer].getStride(0))
+            * utils::getTypeSize(mDraftRingSnapshots[layer].getDataType());
+        CUDA_CHECK(cudaMemcpyAsync(pool.rawPointer(),
+            byteOffset(mDraftRingSnapshots[layer].rawPointer(), static_cast<size_t>(snapshotSlot) * poolBytes),
+            poolBytes, cudaMemcpyDeviceToDevice, stream));
     }
 }
 
