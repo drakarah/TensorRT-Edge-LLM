@@ -172,6 +172,9 @@ edgellm_add_unit_test(NAME unitTestKernelsInkling2BlockResidual DIRS
 edgellm_add_unit_test(NAME unitTestKernelsInkling2MessageGate DIRS
                       cpp/kernels/inkling2MessageGate)
 
+edgellm_add_unit_test(NAME unitTestKernelsSenseNovaMhc DIRS
+                      cpp/kernels/senseNovaMhc)
+
 edgellm_add_unit_test(NAME unitTestKernelsInkling2NormRoute DIRS
                       cpp/kernels/inkling2NormRoute)
 

@@ -69,10 +69,12 @@ _OPERATION_CREATORS = {
     "inkling2_norm_route": "Inkling2NormRoutePlugin",
     "inkling2_hessian_tap": "Inkling2HessianTapPlugin",
     "inkling2_short_conv": "Inkling2ShortConvPlugin",
+    "sensenova_mhc": "SenseNovaMhcPlugin",
     "fp16_moe": "Fp16MoePlugin",
     "fp8_linear": "Fp8LinearPlugin",
     "int4_groupwise_gemm": "Int4GroupwiseGemmPlugin",
     "int4_groupwise_gemm_v2": "Int4GroupwiseGemmPluginV2",
+    "int4_affine_gemm": "Int4AffineGroupwiseGemmPlugin",
     "int4_moe": "Int4MoePlugin",
     "nvfp4_a16_gemm": "Nvfp4A16GemmPlugin",
     "nvfp4_a16_blackwell_gemm": "Nvfp4A16BlackwellGemmPlugin",
@@ -1453,6 +1455,23 @@ class Net:
             scale_value = np.asarray(scale_value, dtype=np.float16)
         scales = self.parameter(name + ".scales", scale_value, "int4_ffn",
                                 linear_weights.scale_recipe)
+        affine_bias = getattr(linear_weights, "affine_bias", None)
+        if affine_bias is not None:
+            # real zero points (AWQ): w = (q - 8) * scale + bias_prime, group size 64; no gated product, no permutation
+            if gated_up is not None or self.int4_gemm_plugin_version != 2:
+                raise ValueError("affine INT4 linear needs plugin V2 and no gated product")
+            if not isinstance(affine_bias, ParameterSpec):
+                affine_bias = np.asarray(affine_bias, dtype=np.float16)
+            bias_prime = self.parameter(name + ".affine_bias", affine_bias, "int4_ffn", linear_weights.affine_bias_recipe)
+            plugin_input = x if rank == 3 else self.unsqueeze(x, 0, rank)
+            output = self.operation("int4_affine_gemm", {
+                "gemm_n": linear_weights.out_features,
+                "gemm_k": linear_weights.in_features,
+                "group_size": linear_weights.group_size,
+            }, [plugin_input, weight, scales, bias_prime]).get_output(0)
+            if rank == 2:
+                output = self.squeeze(output, 0, 3)
+            return self._add_bias(output, linear_weights.bias, rank, name=name, recipe=linear_weights.bias_recipe)
         operation_name = ("int4_groupwise_gemm_v2"
                           if self.int4_gemm_plugin_version == 2 else
                           "int4_groupwise_gemm")

@@ -257,3 +257,40 @@ def inkling2_norm_route(x: Tensor, norm_w: Tensor, route_w: Optional[Tensor], hi
 def inkling2_hessian_tap(x: Tensor, dim: int, slot: int) -> Tensor:
     """Calibration identity: returns ``x`` ([tokens, dim] FP16) unchanged and, when EDGELLM_HESSIAN_DIR is set at run time, accumulates X^T X per ``slot``."""
     return operation("inkling2_hessian_tap", [x], dim=dim, slot=slot)
+
+
+def sensenova_mhc_route(residual: Tensor, single_stream: bool, router_weight: Tensor, router_bias: Tensor, norm_weight: Tensor, hidden: int, iterations: int,
+                        pre_scale: float, eps: float) -> Tuple[Tensor, Tensor, Tensor]:
+    """SenseNova-Loop two-stream mHC router: returns (normed FP16 [T, H], post FP32 [T, 2], mix FP32 [T, 4]).
+
+    ``residual`` is the [T, 2H] FP32 stream pair, or with ``single_stream`` one [T, H] FP16 row standing for both streams; ``router_weight`` [8, 2H], ``router_bias`` [8]
+    and ``norm_weight`` [H] (the layer norm's 1 + weight) are FP32 constants.
+    """
+    return operation("sensenova_mhc", [residual, router_weight, router_bias, norm_weight],
+                     output_count=3,
+                     mode=0,
+                     hidden=hidden,
+                     iterations=iterations,
+                     singleStream=int(single_stream),
+                     leave=0,
+                     preScale=float(pre_scale),
+                     eps=float(eps),
+                     tag=0)
+
+
+def sensenova_mhc_merge(residual: Tensor, single_stream: bool, branch: Tensor, post: Tensor, mix: Tensor, hidden: int, leave: bool) -> Tensor:
+    """mix @ streams + post * branch: [T, 2H] FP32, or with ``leave`` the stream mean as [T, H] FP16."""
+    return operation("sensenova_mhc", [residual, branch, post, mix],
+                     mode=1,
+                     hidden=hidden,
+                     iterations=1,
+                     singleStream=int(single_stream),
+                     leave=int(leave),
+                     preScale=1.0,
+                     eps=1e-6,
+                     tag=0)
+
+
+def sensenova_tap(x: Tensor, hidden: int, tag: int) -> Tensor:
+    """Debug identity on an FP16 [T, H] tensor: with EDGELLM_SN_DUMP_DIR set at run time the tensor is written to a file named by ``tag``."""
+    return operation("sensenova_mhc", [x], mode=2, hidden=hidden, iterations=1, singleStream=0, leave=0, preScale=1.0, eps=1e-6, tag=tag)

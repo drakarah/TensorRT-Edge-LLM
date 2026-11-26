@@ -78,9 +78,13 @@ def configure_base(config,
     draft = core_config.DeviceConfig.from_pretrained(paired_draft_dir)
     _validate_contract(draft)
     _validate_dimensions(draft, config)
+    # A looped base executes more layers than it stores: count executions. An ID equal to the execution count selects the base's final normalized hidden
+    # state, for models that append it to their hidden-state list (SenseNova-Loop).
+    executions = len(config.layer_types) or config.num_hidden_layers
+    limit = executions + (1 if getattr(config, "root_model_type", "") == "sensenova_loop" else 0)
     invalid = [
         index for index in draft.dflash2_target_layer_ids
-        if index < 0 or index >= config.num_hidden_layers
+        if index < 0 or index >= limit
     ]
     if invalid:
         raise ValueError(

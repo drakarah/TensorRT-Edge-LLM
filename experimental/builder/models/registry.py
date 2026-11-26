@@ -180,6 +180,18 @@ FAMILIES: Tuple[ModelFamily, ...] = (
         weight_conversion="inkling2.weights",
     ),
     ModelFamily(
+        "sensenova_loop",
+        {"sensenova_loop": _set(Component.LLM)},
+        {
+            Component.LLM:
+            _component("sensenova_loop.modeling_sensenova_loop",
+                       "SenseNovaLoopForCausalLM")
+        },
+        configuration="sensenova_loop.configuration",
+        artifact_writer="sensenova_loop.artifacts",
+        weight_conversion="sensenova_loop.weights",
+    ),
+    ModelFamily(
         "qwen3_5_moe",
         {
             "qwen3_5_moe": _set(Component.LLM, Component.VISUAL),

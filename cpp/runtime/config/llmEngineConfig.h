@@ -191,6 +191,8 @@ struct LLMEngineConfig
     //! Inkling 2 chain verification: the generation profile takes up to this many tokens per step (0 = plain decode engine). The engine then also outputs the
     //! per-token conv states (rollback source) and the drafter's taps.
     int32_t inklingVerifyTokens{0};
+    //! Exclusive upper bound of speculative tap IDs: layer executions (+1 with the final normalized hidden state as a feature); 0 = numDecoderLayers.
+    int32_t specTapBound{0};
 
     // --- SpecDecode engine limits (per-engine) ---
     //! Max seq_len the base engine accepts for proposal verification. Parsed from

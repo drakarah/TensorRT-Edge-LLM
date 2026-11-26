@@ -905,9 +905,21 @@ LLMEngineConfig parseEngineConfig(
     cfg.convDim = configJson.value("conv_dim", 0);
     cfg.convKernel = configJson.value("conv_kernel", 0);
     cfg.inklingVerifyTokens = configJson.value("inkling_verify_tokens", 0);
-    parseDFlashFields(configJson, cfg, cfg.numDecoderLayers);
-    parseJetSpecFields(configJson, cfg, cfg.numDecoderLayers);
-    parseDSparkFields(configJson, cfg, cfg.numDecoderLayers);
+    // Tap IDs index layer executions: a looped model (SenseNova-Loop) stores fewer layers than it runs, and may expose its final normalized hidden state as one
+    // more selectable feature (id == number of executions).
+    int32_t tapBound = cfg.numDecoderLayers;
+    if (configJson.contains("layer_types") && configJson["layer_types"].is_array())
+    {
+        tapBound = std::max(tapBound, static_cast<int32_t>(configJson["layer_types"].size()));
+    }
+    if (configJson.value("spec_final_hidden_feature", false))
+    {
+        tapBound += 1;
+    }
+    cfg.specTapBound = tapBound;
+    parseDFlashFields(configJson, cfg, tapBound);
+    parseJetSpecFields(configJson, cfg, tapBound);
+    parseDSparkFields(configJson, cfg, tapBound);
     if (cfg.isSpecDecodeBase && cfg.specDecodeType == SpecDecodeMode::kEAGLE
         && configJson.contains("eagle_hidden_state_layers"))
     {
