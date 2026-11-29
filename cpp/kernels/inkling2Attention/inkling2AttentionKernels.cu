@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cuda_fp8.h>
 #include <type_traits>
@@ -156,10 +157,37 @@ __global__ void appendKernel(Inkling2AttentionParams p, half const* __restrict__
     }
 }
 
+//! Debug (EDGELLM_KV_FAKE="kBits,vBits,group"): the 4 values a lane holds are rounded to `bits`-bit codes with a scale and zero point per `group`
+//! channels (min/max, scale and zero rounded to FP16, as a packed 4-bit row would store them) and dequantised again before the INT8 write, so the INT8
+//! pool carries the error of a K/V cache at that precision. bits 0 leaves the plane as it is.
+__device__ __forceinline__ void fakeQuantGroup(float (&v)[4], int32_t bits, int32_t group)
+{
+    float mn = fminf(fminf(v[0], v[1]), fminf(v[2], v[3]));
+    float mx = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+    for (int32_t off = (group >> 2) >> 1; off > 0; off >>= 1)
+    {
+        mn = fminf(mn, __shfl_xor_sync(0xffffffffU, mn, off));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffU, mx, off));
+    }
+    float const levels = static_cast<float>((1 << bits) - 1);
+    float const scale = __half2float(__float2half((mx - mn) / levels));
+    float const zero = __half2float(__float2half(mn));
+    if (scale > 0.F)
+    {
+#pragma unroll
+        for (int32_t i = 0; i < 4; ++i)
+        {
+            float const q = fminf(fmaxf(rintf((v[i] - zero) / scale), 0.F), levels);
+            v[i] = q * scale + zero;
+        }
+    }
+}
+
 //! INT8 append: one warp per (plane, KV head) row of the new token: absmax over the 128 values, FP16 scale = absmax / 127 (1 for an all-zero row), values rounded
 //! to nearest with that scale, scale and two zero pad bytes behind the values. 8 warps per block cover K and V of up to 8 heads per pass.
 __global__ void appendInt8Kernel(Inkling2AttentionParams p, half const* __restrict__ kNew, half const* __restrict__ vNew, int8_t* __restrict__ kvPool,
-    int32_t const* __restrict__ offsets, int32_t const* __restrict__ lengths, int32_t const* __restrict__ past, int32_t const* __restrict__ pageTable)
+    int32_t const* __restrict__ offsets, int32_t const* __restrict__ lengths, int32_t const* __restrict__ past, int32_t const* __restrict__ pageTable,
+    int32_t fakeK, int32_t fakeV, int32_t fakeGroup)
 {
     int32_t const t = blockIdx.x;
     int32_t seq, pos;
@@ -188,6 +216,10 @@ __global__ void appendInt8Kernel(Inkling2AttentionParams p, half const* __restri
         half2 const* h = reinterpret_cast<half2 const*>(&raw);
         float2 const a = __half22float2(h[0]), b = __half22float2(h[1]);
         v[0] = a.x, v[1] = a.y, v[2] = b.x, v[3] = b.y;
+        if (int32_t const fb = plane == 0 ? fakeK : fakeV; fb > 0)
+        {
+            fakeQuantGroup(v, fb, fakeGroup);
+        }
         float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
 #pragma unroll
         for (int32_t off = 16; off > 0; off >>= 1)
@@ -2310,6 +2342,26 @@ __global__ void __launch_bounds__(kMmaThreads, 2) decodeMmaMultiKernel(Inkling2A
     }
 }
 
+struct KvFakeConfig
+{
+    int32_t k{0}, v{0}, group{32};
+};
+
+//! Parsed once from EDGELLM_KV_FAKE="kBits,vBits,group" (debug; default off).
+static KvFakeConfig const& kvFakeConfig()
+{
+    static KvFakeConfig const cfg = []
+    {
+        KvFakeConfig c;
+        if (char const* e = std::getenv("EDGELLM_KV_FAKE"))
+        {
+            std::sscanf(e, "%d,%d,%d", &c.k, &c.v, &c.group);
+        }
+        return c;
+    }();
+    return cfg;
+}
+
 template <typename KvT>
 static void launchTyped(Inkling2AttentionParams const& params, half const* qLin, half const* relLin, half const* sinkLin,
     half const* gateLin, float const* qScale, float const* relScale, float const* relProjT, half const* kNew,
@@ -2319,7 +2371,8 @@ static void launchTyped(Inkling2AttentionParams const& params, half const* qLin,
 {
     if constexpr (std::is_same_v<KvT, int8_t>)
     {
-        appendInt8Kernel<<<params.numTokens, 256, 0, stream>>>(params, kNew, vNew, kvPool, queryStartOffsets, queryLengths, pastLengths, pageTable);
+        appendInt8Kernel<<<params.numTokens, 256, 0, stream>>>(params, kNew, vNew, kvPool, queryStartOffsets, queryLengths, pastLengths, pageTable,
+            kvFakeConfig().k, kvFakeConfig().v, kvFakeConfig().group);
     }
     else
     {
