@@ -659,9 +659,42 @@ static bool kInt4EmulationFromEnvironment()
     return true;
 }
 
-template <typename Fn>
-static void dispatchVInt4Mode(VInt4Mode mode, Fn&& launch)
+//! EDGELLM_KV_EMU_LAUNCHERS=<bitmask> (debug, default all): which write launchers emulate the 4-bit K/V: 1 launchApplyRopeWriteKV, 2 TreeDecoding,
+//! 4 SplitQKV, 8 FromPackedToSplit. Finds out which phase (prefill rows or decode rows) carries the error.
+static bool kvEmulationLauncherEnabled(int32_t bit)
 {
+    static int32_t const mask = []
+    {
+        char const* const env = std::getenv("EDGELLM_KV_EMU_LAUNCHERS");
+        return env == nullptr || *env == '\0' ? 0xFF : static_cast<int32_t>(std::strtol(env, nullptr, 0));
+    }();
+    return (mask & bit) != 0;
+}
+
+//! EDGELLM_KV_EMU_PHASE=prefill|decode (debug): emulate only for launches that carry more than one token per sequence (prefill chunks) or exactly one (decode steps).
+static int32_t kvEmulationPhaseBit(int64_t runtimeSeqLen, int32_t bit)
+{
+    static char const* const env = std::getenv("EDGELLM_KV_EMU_PHASE");
+    if (env == nullptr || *env == '\0')
+    {
+        return bit;
+    }
+    bool const decode = runtimeSeqLen == 1;
+    if ((std::strcmp(env, "decode") == 0 && !decode) || (std::strcmp(env, "prefill") == 0 && decode))
+    {
+        return 0;
+    }
+    return bit;
+}
+
+template <typename Fn>
+static void dispatchVInt4Mode(VInt4Mode mode, Fn&& launch, int32_t launcherBit = 0xFF)
+{
+    if (!kvEmulationLauncherEnabled(launcherBit))
+    {
+        launch(std::integral_constant<int32_t, 0>{});
+        return;
+    }
     // bit 4 of the integer selects the K emulation (EDGELLM_KV_K_INT4_EMULATION)
     static bool const kEmulation = kInt4EmulationFromEnvironment();
     constexpr int32_t kK = 16;
@@ -888,7 +921,8 @@ static void launchApplyRopeWriteKVKernel(rt::Tensor& q, rt::Tensor& k, rt::Tenso
                     kvCachePtr, cosSinCachePtr, kvCacheEndLensPtr, tokenPosIdsPtr, kScale, vScale, runtimeSeqLen,
                     totalNumTokens, numPages, numQHeads, numKVHeads, headDim, rotaryDim, cosSinCacheBatchSize,
                     cosSinCacheSeqLen, writeKInPlace, pageTable, maxPagesPerSeq);
-            });
+            },
+            1);
     }
 #if SUPPORTS_FP8
     else if (dt == nvinfer1::DataType::kFP8)
@@ -1148,7 +1182,8 @@ void launchApplyRopeWriteKVSplitQKV(rt::Tensor const& cosSinCache, rt::Tensor co
                     kPtr, vPtr, kvCachePtr, fp8QOut, cosSinCachePtr, kvCacheEndLensPtr, qScale, kScale, vScale,
                     runtimeSeqLen, totalNumTokens, numPages, numQHeads, numKVHeads, headDim, rotaryDim,
                     cosSinCacheBatchSize, cosSinCacheSeqLen, pageTable, maxPagesPerSeq);
-            });
+            },
+            4);
     }
 #if SUPPORTS_FP8
     else if (dt == nvinfer1::DataType::kFP8)
@@ -1568,7 +1603,8 @@ void launchApplyRopeFromPackedToSplit(rt::Tensor const& cosSinCache, rt::Optiona
                 {
                     launchKernel(kvCachePtr, fp8QOut, qScale, std::false_type{}, modeTag);
                 }
-            });
+            },
+            kvEmulationPhaseBit(runtimeSeqLen, 8));
     }
 #if SUPPORTS_FP8
     else if (dt == nvinfer1::DataType::kFP8)
