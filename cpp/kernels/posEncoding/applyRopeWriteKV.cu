@@ -515,9 +515,10 @@ __device__ __forceinline__ void storeVecVPacked(int8_t* dst, int64_t base, DVec<
     }
 }
 
-template <typename TCache, int32_t kVInt4Mode>
+template <typename TCache, int32_t kModeBits>
 __device__ __forceinline__ void storeVecV(TCache* dst, int64_t base, DVec<half> const& vec, float vScaleQuantOrig)
 {
+    constexpr int32_t kVInt4Mode = kModeBits & 15; // bit 4 (16) selects the K emulation, see storeVecK
     if constexpr (kVInt4Mode != 0)
     {
         static_assert(std::is_same_v<TCache, int8_t>, "The K8V4 emulation needs an int8 pool");
@@ -536,11 +537,27 @@ __device__ __forceinline__ void storeVecV(TCache* dst, int64_t base, DVec<half> 
     }
 }
 
+//! EDGELLM_KV_K_INT4_EMULATION=group32asym (debug): K is rounded to 4-bit codes with a scale and zero point per 32 channels and stored back on the
+//! int8 grid, like the V emulation. Selected by bit 4 of the mode template argument.
+template <typename TCache, int32_t kModeBits>
+__device__ __forceinline__ void storeVecK(TCache* dst, int64_t base, DVec<half> const& vec, float kScaleQuantOrig)
+{
+    if constexpr (kModeBits >= 16)
+    {
+        static_assert(std::is_same_v<TCache, int8_t>, "The K emulation needs an int8 pool");
+        storeVecVInt4Emulated<static_cast<int32_t>(VInt4Mode::kGroup32Asym)>(dst, base, vec, kScaleQuantOrig);
+    }
+    else
+    {
+        storeVec(dst, base, vec, kScaleQuantOrig);
+    }
+}
 
-template <int32_t kVInt4Mode>
+template <int32_t kModeBits>
 __device__ __forceinline__ int64_t vRowOffset(int64_t vPage, int64_t inPage, int64_t numKVHead, int64_t kvHead,
     int64_t numPages, int64_t rowElems)
 {
+    constexpr int32_t kVInt4Mode = kModeBits & 15;
     if constexpr (kVInt4Mode == static_cast<int32_t>(VInt4Mode::kPackedGroup32Asym))
     {
         return vPackedCompactRowOffset(vPage, inPage, numKVHead, kvHead, numPages, rowElems, rt::kTOKENS_PER_PAGE);
@@ -631,20 +648,34 @@ static void checkVInt4EmulationShape(VInt4Mode mode, uint32_t headDim, uint32_t 
     }
 }
 
+static bool kInt4EmulationFromEnvironment()
+{
+    char const* const env = std::getenv("EDGELLM_KV_K_INT4_EMULATION");
+    if (env == nullptr || *env == '\0' || std::strcmp(env, "off") == 0)
+    {
+        return false;
+    }
+    check::check(std::strcmp(env, "group32asym") == 0, "EDGELLM_KV_K_INT4_EMULATION must be off or group32asym.");
+    return true;
+}
+
 template <typename Fn>
 static void dispatchVInt4Mode(VInt4Mode mode, Fn&& launch)
 {
+    // bit 4 of the integer selects the K emulation (EDGELLM_KV_K_INT4_EMULATION)
+    static bool const kEmulation = kInt4EmulationFromEnvironment();
+    constexpr int32_t kK = 16;
     switch (mode)
     {
-    case VInt4Mode::kStatic: launch(std::integral_constant<int32_t, 1>{}); break;
-    case VInt4Mode::kPerToken: launch(std::integral_constant<int32_t, 2>{}); break;
-    case VInt4Mode::kGroup32: launch(std::integral_constant<int32_t, 3>{}); break;
-    case VInt4Mode::kGroup32Asym: launch(std::integral_constant<int32_t, 4>{}); break;
-    case VInt4Mode::kHadamard128: launch(std::integral_constant<int32_t, 5>{}); break;
-    case VInt4Mode::kHadamard128Asym: launch(std::integral_constant<int32_t, 6>{}); break;
+    case VInt4Mode::kStatic: kEmulation ? launch(std::integral_constant<int32_t, 1 + kK>{}) : launch(std::integral_constant<int32_t, 1>{}); break;
+    case VInt4Mode::kPerToken: kEmulation ? launch(std::integral_constant<int32_t, 2 + kK>{}) : launch(std::integral_constant<int32_t, 2>{}); break;
+    case VInt4Mode::kGroup32: kEmulation ? launch(std::integral_constant<int32_t, 3 + kK>{}) : launch(std::integral_constant<int32_t, 3>{}); break;
+    case VInt4Mode::kGroup32Asym: kEmulation ? launch(std::integral_constant<int32_t, 4 + kK>{}) : launch(std::integral_constant<int32_t, 4>{}); break;
+    case VInt4Mode::kHadamard128: kEmulation ? launch(std::integral_constant<int32_t, 5 + kK>{}) : launch(std::integral_constant<int32_t, 5>{}); break;
+    case VInt4Mode::kHadamard128Asym: kEmulation ? launch(std::integral_constant<int32_t, 6 + kK>{}) : launch(std::integral_constant<int32_t, 6>{}); break;
     case VInt4Mode::kPackedGroup32Asym: launch(std::integral_constant<int32_t, 7>{}); break;
     case VInt4Mode::kOff:
-    default: launch(std::integral_constant<int32_t, 0>{}); break;
+    default: kEmulation ? launch(std::integral_constant<int32_t, kK>{}) : launch(std::integral_constant<int32_t, 0>{}); break;
     }
 }
 
@@ -785,7 +816,7 @@ __global__ void applyRopeWriteKV(T* q, T* k, T const* v, TCache* kvCache, float 
                 int64_t const kOffset
                     = (static_cast<int64_t>(kPage) * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * headDim
                     + static_cast<int64_t>(kvHeadIdx) * headDim + vecBase;
-                storeVec(kvCache, kOffset, kRoped, kScaleQuantOrig);
+                storeVecK<TCache, kVInt4Mode>(kvCache, kOffset, kRoped, kScaleQuantOrig);
             }
             if (vPage >= numPages && static_cast<int64_t>(vPage) < 2 * static_cast<int64_t>(numPages))
             {
@@ -1040,7 +1071,7 @@ __global__ void applyRopeWriteKVSplitQKVKernel(T* __restrict__ q, T const* __res
         {
             int64_t const kOffset = (static_cast<int64_t>(kPage) * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * headDim
                 + static_cast<int64_t>(kvHeadIdx) * headDim + vecBase;
-            storeVec(kvCache, kOffset, kRoped, kScaleQuantOrig);
+            storeVecK<TCache, kVInt4Mode>(kvCache, kOffset, kRoped, kScaleQuantOrig);
         }
         if (vPage >= numPages && static_cast<int64_t>(vPage) < 2 * static_cast<int64_t>(numPages))
         {
@@ -1357,7 +1388,7 @@ __global__ void applyRopeFromPackedToSplitKernel(T const* __restrict__ packedQKV
                     int64_t const kOffset
                         = (static_cast<int64_t>(kPage) * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * poolHeadDim
                         + static_cast<int64_t>(kvHeadIdx) * poolHeadDim + vecBase;
-                    storeVec(kvCache, kOffset, kRoped, kScaleQuantOrig);
+                    storeVecK<TCache, kVInt4Mode>(kvCache, kOffset, kRoped, kScaleQuantOrig);
                 }
                 if (vPage >= numPages && static_cast<int64_t>(vPage) < 2 * static_cast<int64_t>(numPages))
                 {
