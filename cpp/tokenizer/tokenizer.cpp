@@ -741,8 +741,19 @@ bool Tokenizer::partitionSpecialTokens(
 {
     try
     {
-        for (auto const& [specialToken, specialId] : mSpecialTokensEncoder)
+        // Longest special tokens first: a short special token that is a substring of a longer one (MiniCPM5 has both
+        // "</think>" and "/think") must not split the longer one, which is what HF's leftmost-longest matching gives.
+        std::vector<std::pair<std::string const*, Rank>> orderedSpecialTokens;
+        orderedSpecialTokens.reserve(mSpecialTokensEncoder.size());
+        for (auto const& entry : mSpecialTokensEncoder)
         {
+            orderedSpecialTokens.emplace_back(&entry.first, entry.second);
+        }
+        std::stable_sort(orderedSpecialTokens.begin(), orderedSpecialTokens.end(),
+            [](auto const& lhs, auto const& rhs) { return lhs.first->size() > rhs.first->size(); });
+        for (auto const& [specialTokenPtr, specialId] : orderedSpecialTokens)
+        {
+            std::string const& specialToken = *specialTokenPtr;
             for (auto it = partitions.begin(); it != partitions.end(); ++it)
             {
                 auto& part = (*it);

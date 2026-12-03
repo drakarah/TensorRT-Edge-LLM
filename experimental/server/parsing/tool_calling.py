@@ -296,6 +296,10 @@ _MARKER_FAMILIES: Tuple[_MarkerFamily, ...] = (
     _MarkerFamily(("<function=", ), ("</function>", ),
                   open_is_prefix=True,
                   strippable=False),
+    # MiniCPM5: <function name="NAME"><param name="P">value</param></function> (value optionally in CDATA)
+    _MarkerFamily(("<function name=", ), ("</function>", ),
+                  open_is_prefix=True,
+                  strippable=False),
     # Gemma 4: <|tool_call>call:name{key:<|"|>text<|"|>,n:3}<tool_call|>
     _MarkerFamily(("<|tool_call>", ), ("<tool_call|>", ),
                   close_optional=True),
@@ -1265,6 +1269,9 @@ def _parse_tool_block(block: str, tool_config: ToolConfig) -> List[ToolCall]:
     calls = _parse_atem_calls(body, tool_config)
     if calls:
         return calls
+    calls = _parse_minicpm_xml_calls(body, tool_config)
+    if calls:
+        return calls
     calls = _parse_qwen_xml_calls(body, tool_config)
     if calls:
         return calls
@@ -1389,6 +1396,35 @@ def _parse_qwen_xml_calls(text: str,
             pname = param.group(1).strip()
             args[pname] = _coerce_param(
                 param.group(2).strip(), ptypes.get(pname))
+        calls.append(
+            ToolCall(id=_new_call_id(),
+                     name=name,
+                     arguments=_arguments_to_json(args)))
+    return calls
+
+
+_MINICPM_FUNCTION_RE = re.compile(r'<function\s+name="([^"]+)"\s*>(.*?)</function>', re.S)
+_MINICPM_PARAM_RE = re.compile(r'<param\s+name="([^"]+)"\s*>(.*?)</param>', re.S)
+_CDATA_RE = re.compile(r"^\s*<!\[CDATA\[(.*)\]\]>\s*$", re.S)
+
+
+def _parse_minicpm_xml_calls(text: str,
+                             tool_config: ToolConfig) -> List[ToolCall]:
+    """MiniCPM5 calls: ``<function name="f"><param name="p">v</param></function>``; a value holding ``<``, ``&`` or
+    newlines is wrapped as ``<![CDATA[...]]>`` by the chat template and unwrapped here."""
+    calls = []
+    for match in _MINICPM_FUNCTION_RE.finditer(text):
+        name = match.group(1).strip()
+        if not _tool_name_allowed(name, tool_config):
+            continue
+        ptypes = _param_types_for(name, tool_config)
+        args: Dict[str, Any] = {}
+        for param in _MINICPM_PARAM_RE.finditer(match.group(2)):
+            pname = param.group(1).strip()
+            raw = param.group(2)
+            cdata = _CDATA_RE.match(raw)
+            args[pname] = (cdata.group(1) if cdata else _coerce_param(
+                raw.strip(), ptypes.get(pname)))
         calls.append(
             ToolCall(id=_new_call_id(),
                      name=name,
