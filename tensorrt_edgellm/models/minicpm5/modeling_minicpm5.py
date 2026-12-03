@@ -40,7 +40,7 @@ import torch
 import torch.nn as nn
 
 from ...config import ModelConfig
-from ..default.modeling_default import (MLP, RMSNorm,
+from ..default.modeling_default import (MLP, CausalLM, OnnxSpec, RMSNorm,
                                         _concat_hidden_in_provider_order)
 from ..flint.modeling_flint import (ACT_SCALE_LOG2, FlintForCausalLM,
                                     FlintSparseMoeBlock)
@@ -308,6 +308,17 @@ class MiniCPM5ForCausalLM(Qwen3MoeCausalLM):
             if getattr(self.config, enabled_name, False):
                 return getattr(self.config, layer_ids_name, None)
         return None
+
+    def onnx_export_spec(self) -> OnnxSpec:
+        """Token-major export; a DFlash / JetSpec / DSpark / EAGLE base gets the tree-attention inputs and the extra
+        ``hidden_states`` output, as in the default CausalLM (the Qwen3-MoE spec does not)."""
+        config = self.config
+        target_hidden_base = any(
+            getattr(config, name, False)
+            for name in ("dflash_base", "jetspec_base", "dspark_base"))
+        tree_attention = bool(config.eagle_base or target_hidden_base)
+        return CausalLM._token_major_onnx_export_spec(
+            self, tree_attention=tree_attention)
 
     def forward_ragged(self, *args, **kwargs) -> Tuple:
         """Qwen3-MoE ragged forward; for a DFlash / JetSpec / DSpark base the second output is the concatenation of the
