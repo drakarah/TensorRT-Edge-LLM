@@ -34,13 +34,14 @@ Checkpoint keys: ``model.layers.N.self_attn.{q,k,v,o}_proj.*``, ``mlp.gate.{weig
 from __future__ import annotations
 
 import logging
-from typing import Tuple
+from typing import List, Tuple
 
 import torch
 import torch.nn as nn
 
 from ...config import ModelConfig
-from ..default.modeling_default import MLP, RMSNorm
+from ..default.modeling_default import (MLP, RMSNorm,
+                                        _concat_hidden_in_provider_order)
 from ..flint.modeling_flint import (ACT_SCALE_LOG2, FlintForCausalLM,
                                     FlintSparseMoeBlock)
 from ..int8_kv_cache import int8_kv_qkv_scales
@@ -257,6 +258,31 @@ class MiniCPM5Transformer(Qwen3MoeTransformer):
         self.last_pre_norm_hidden_states = None
         self.emitted_hidden_states = None
 
+    def forward_ragged(self,
+                       inputs_embeds: torch.Tensor,
+                       past_key_values: Tuple[torch.Tensor, ...],
+                       deepstack_embeds: Tuple[torch.Tensor, ...] = (),
+                       dflash_target_layer_ids: "List[int] | None" = None,
+                       **kwargs) -> Tuple[torch.Tensor, Tuple]:
+        """Decoder stack; the output of every layer in ``dflash_target_layer_ids`` (post-layer, pre-norm) is kept and
+        concatenated in provider order into ``self.target_hidden_concat`` for DFlash / DSpark drafters."""
+        hidden_states = inputs_embeds
+        present: List[torch.Tensor] = []
+        targets = set(dflash_target_layer_ids or [])
+        by_layer: dict = {}
+        for i, layer in enumerate(self.layers):
+            hidden_states, kv = layer.forward_ragged(
+                hidden_states, past_key_value=past_key_values[i], **kwargs)
+            present.append(kv)
+            if i in targets:
+                by_layer[i] = hidden_states
+            if i < len(deepstack_embeds):
+                hidden_states = hidden_states + deepstack_embeds[i]
+        self.target_hidden_concat = _concat_hidden_in_provider_order(
+            by_layer, dflash_target_layer_ids)
+        self.last_pre_norm_hidden_states = hidden_states
+        return self.norm(hidden_states), tuple(present)
+
 
 class MiniCPM5ForCausalLM(Qwen3MoeCausalLM):
     """MiniCPM5 causal LM (token-major ragged ABI of the Qwen3 MoE model)."""
@@ -271,6 +297,28 @@ class MiniCPM5ForCausalLM(Qwen3MoeCausalLM):
         """Post-ONNX hook: rewire expert placeholders and stream the sidecar."""
         return FlintForCausalLM.externalize_streamed_weights(
             self, onnx_path, model_dir)
+
+    def _target_hidden_layer_ids(self) -> "List[int] | None":
+        for enabled_name, layer_ids_name in (("dflash_base",
+                                              "dflash_target_layer_ids"),
+                                             ("jetspec_base",
+                                              "jetspec_target_layer_ids"),
+                                             ("dspark_base",
+                                              "dspark_target_layer_ids")):
+            if getattr(self.config, enabled_name, False):
+                return getattr(self.config, layer_ids_name, None)
+        return None
+
+    def forward_ragged(self, *args, **kwargs) -> Tuple:
+        """Qwen3-MoE ragged forward; for a DFlash / JetSpec / DSpark base the second output is the concatenation of the
+        target layers' hidden states (all tokens, not gathered), which the runtime hands to the draft engine."""
+        ids = self._target_hidden_layer_ids()
+        logits, _, present = super().forward_ragged(
+            *args, dflash_target_layer_ids=ids, **kwargs)
+        target_hidden = getattr(self.model, "target_hidden_concat", None)
+        emitted = (target_hidden.reshape(-1, target_hidden.shape[-1])
+                   if target_hidden is not None else None)
+        return logits, emitted, present
 
     def __init__(self, config: ModelConfig) -> None:
         # Skip Qwen3MoeCausalLM.__init__: it would build a Qwen3 MoE stack.
