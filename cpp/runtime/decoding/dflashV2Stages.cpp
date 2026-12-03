@@ -29,6 +29,7 @@
 #include "kernels/speculative/dflash2CandidateSelector.h"
 #include "kernels/speculative/dflash2TreeAccept.h"
 #include "kernels/speculative/ddtreeKernels.h"
+#include "kernels/speculative/ubtreeKernels.h"
 #include "kernels/speculative/dflashRuntimeKernels.h"
 #include "kernels/speculative/dsparkKernels.h"
 #include "kernels/speculative/eagleUtilKernels.h"
@@ -96,7 +97,9 @@ void DFlashDecoder::initializeDFlash2(
     bool const treeMode = mBlockDraft.treePolicy == dflash_utils::BlockDraftTreePolicy::kDDTree;
     ELLM_CHECK(mBlockDraft.blockSize >= 2 && mBlockDraft.blockSize <= 16
             && mBlockDraft.proposalLen == mBlockDraft.blockSize - 1
-            && (treeMode ? (mBlockDraft.verifySize > mBlockDraft.blockSize && mBlockDraft.verifySize <= kernel::kGDN_TREE_CHUNK_MAX_NODES
+            && (treeMode ? ((deployment.draft->specUbtree ? mBlockDraft.verifySize >= mBlockDraft.blockSize
+                                                        : mBlockDraft.verifySize > mBlockDraft.blockSize)
+                               && mBlockDraft.verifySize <= kernel::kGDN_TREE_CHUNK_MAX_NODES
                                && mBlockDraft.candidateTopK >= 2)
                          : mBlockDraft.verifySize == mBlockDraft.blockSize),
         "DFlashDecoder requires block_size=verify_size (linear) or block_size < verify_size <= 16 with "
@@ -182,6 +185,23 @@ void DFlashDecoder::initializeDFlash2(
         "Failed to load DFlash2 selector sidecar from " + selectorPath.string());
     mSelectorPredecessorCodebook = takeRequiredSelectorTensor(selectorTensors, "predecessor_codebook");
     mSelectorSuccessorCodebook = takeRequiredSelectorTensor(selectorTensors, "successor_codebook");
+    if (draftCfg.specUbtree)
+    {
+        // UBTree: the per-depth scales ride in the sidecar next to the precomputed token factor tables.
+        ELLM_CHECK(treeMode, "UBTree requires the tree policy (draft-top-k >= 2 and a verify tree larger than the block).");
+        mUbtreeDepthAlpha = takeRequiredSelectorTensor(selectorTensors, "depth_alpha");
+        mUbtreeDepthLambda = takeRequiredSelectorTensor(selectorTensors, "depth_lambda");
+        for (Tensor const* scale : {&mUbtreeDepthAlpha, &mUbtreeDepthLambda})
+        {
+            ELLM_CHECK(scale->getDataType() == nvinfer1::DataType::kFLOAT && scale->getShape().getNumDims() == 1
+                    && scale->getShape()[0] == proposalLen,
+                "UBTree depth scale tensors must be FP32 [block_size - 1].");
+        }
+        ELLM_CHECK(selectorTopK <= kernel::kUBTreeMaxCandidates && mBlockDraft.verifySize <= kernel::kUBTreeMaxVerifySize,
+            "UBTree supports at most 64 candidates per row and a 64-node verify tree.");
+        mUbtreeEdgeLogProbs = Tensor({maxBatch, proposalLen, selectorTopK, selectorTopK}, DeviceType::kGPU,
+            nvinfer1::DataType::kFLOAT, "UBTree::edgeLogProbs");
+    }
     check::check(selectorTensors.empty(), "DFlash2 selector sidecar contains unexpected tensors");
     validateSelectorCodebook(
         mSelectorPredecessorCodebook, "predecessor_codebook", draftCfg.outputVocabSize, selectorRank);
@@ -525,6 +545,30 @@ bool DFlashDecoder::buildV2TreeVerifyInputs(DecodingInferenceContext& context)
     check::check(mVerifyTreeMask.reshape({activeBatchSize, verifySize, verifySize}), "Tensor reshape failed");
     check::check(io.contextLengths.reshape({activeBatchSize}), "Tensor reshape failed");
     check::check(io.selectTokenIndices.reshape({activeBatchSize, verifySize}), "Tensor reshape failed");
+
+    if (mRuntime.deployment.draft->specUbtree)
+    {
+        // UBTree: bigram edge scores over the candidate lattice, then a best-first tree; same outputs as ddtreeBuild.
+        check::check(mProposalUnaryValues.reshape({activeBatchSize, proposalLen, columns}), "Tensor reshape failed");
+        check::check(mProposalSupportIds.reshape({activeBatchSize, proposalLen, columns}), "Tensor reshape failed");
+        check::check(mProposalProjectedHidden.reshape(
+                         {activeBatchSize, proposalLen, mRuntime.deployment.draft->specSelectorRank}),
+            "Tensor reshape failed");
+        check::check(mUbtreeEdgeLogProbs.reshape({activeBatchSize, proposalLen, columns, columns}),
+            "Tensor reshape failed");
+        check::check(mLastAcceptedTokens.reshape({activeBatchSize}), "Tensor reshape failed");
+        kernel::launchUBTreeEdgeScores(mProposalSupportIds, mProposalUnaryValues, mProposalProjectedHidden,
+            mLastAcceptedTokens, mSelectorPredecessorCodebook, mSelectorSuccessorCodebook, mUbtreeDepthAlpha,
+            mUbtreeDepthLambda, mUbtreeEdgeLogProbs, context.stream);
+        Tensor const& ubtreeBaseLengths = mRuntime.base.cacheManager.getKVCacheLengths();
+        kernel::DDTreeBuildOutputs ubtreeOutputs{mTreeTokenIds, io.specTreeDepths, io.specTreeParentIds,
+            mTreeNodeScores, mValidCounts, mVerifyTokenIds, io.specDecodePositionIds, io.packedAttentionMask,
+            mVerifyTreeMask, io.contextLengths, io.selectTokenIndices};
+        kernel::ubtreeBuild(mProposalSupportIds, mUbtreeEdgeLogProbs, mLastAcceptedTokens, ubtreeBaseLengths,
+            ubtreeOutputs, context.stream);
+        copyVerifyTokenIdsToBaseInput(activeBatchSize, verifySize, context.stream);
+        return checkCudaLastError("prepare UBTree verify inputs");
+    }
 
     // Copy the proposal rows into rows 1..proposalLen of the builder's [batch, rows, columns] inputs.
     check::check(mProposalUnaryValues.reshape({activeBatchSize, proposalLen, columns}), "Tensor reshape failed");

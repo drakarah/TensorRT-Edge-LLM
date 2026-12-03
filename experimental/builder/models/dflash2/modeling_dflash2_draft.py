@@ -133,6 +133,26 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         return F.dynamic_reshape(hidden, (-1, hidden_size)), present
 
 
+class UBTreeDecoderLayer(DFlashDecoderLayer):
+    """Plain DFlash layer (full attention, no dynamic conv) with an FP32 residual stream.
+
+    The UBTree draft is trained from DFlash, so its layers are the DFlash v1 layers; the residual stream stays in FP32
+    like the DFlash2 graph, because the BF16 checkpoints' residual exceeds the FP16 range.
+    """
+
+    def forward(self, hidden, hidden_delta, past, rope, ragged, delta_rope,
+                delta_positions, delta_token_to_sequence, attention_mask,
+                attention_pos_id):
+        attention, present = self.attention(self.input_norm(hidden),
+                                            hidden_delta, past, rope, ragged,
+                                            delta_rope, delta_positions,
+                                            delta_token_to_sequence,
+                                            attention_mask, attention_pos_id)
+        hidden = hidden + attention.cast(trt.float32)
+        feed_forward = self.mlp(self.post_norm(hidden))
+        return hidden + feed_forward.cast(trt.float32), present
+
+
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash2 backbone plus target head and TopK selector inputs."""
 
@@ -144,14 +164,19 @@ class DFlash2DraftModel(DFlashDraftModel):
         self._base_weights = None
         self.fc = DFlashTargetProjection(ctx, "fc")
         self.hidden_norm = RMSNorm(ctx, "hidden_norm", ctx.cfg.rms_norm_eps)
+        layer_class = (UBTreeDecoderLayer
+                       if ctx.cfg.dflash2_ubtree else DFlash2DecoderLayer)
         self.layers = [
-            DFlash2DecoderLayer(ctx, f"layers.{index}", index)
+            layer_class(ctx, f"layers.{index}", index)
             for index in range(ctx.cfg.num_hidden_layers)
         ]
         self.norm = RMSNorm(ctx, "norm", ctx.cfg.rms_norm_eps)
         self.lm_head = _resolve_target_lm_head(ctx, lm_head)
         self.selector_projection = Linear(
-            ctx, "candidate_selector.hidden_projection", tensor_parallel=False)
+            ctx,
+            ("ubtree_selector.hidden_projection" if ctx.cfg.dflash2_ubtree
+             else "candidate_selector.hidden_projection"),
+            tensor_parallel=False)
 
     def forward(self, **io):
         # The official BF16 checkpoint's residual stream exceeds FP16 range.

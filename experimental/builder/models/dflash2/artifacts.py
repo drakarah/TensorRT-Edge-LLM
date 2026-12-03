@@ -28,7 +28,55 @@ _SELECTOR_KEYS = {
 }
 
 
+_UBTREE_TABLES_FILE = "ubtree_selector_tables.safetensors"
+
+
+def _write_ubtree_selector_sidecar(config, args, engine_dir: str) -> None:
+    """UBTree sidecar: precomputed token factor tables and the per-depth score scales.
+
+    ``make_ubtree_tables.py`` evaluates ``MLP(target_embedding)`` for the whole vocabulary offline (the factor tables
+    are a pure function of the target embedding and the selector's two token MLPs) and stores
+    ``predecessor_codebook`` and ``successor_codebook`` [vocab, rank] FP16 and ``depth_alpha`` and ``depth_lambda``
+    [block_size - 1] FP32 (the exponentials of the trained log scales) next to the draft checkpoint.
+    """
+    output_dir = contracts.component_spec(
+        args.resolved_component).output_dir(engine_dir)
+    expected_shape = (config.vocab_size, config.dflash2_selector_rank)
+    depth_count = config.dflash2_block_size - 1
+    tensors = {}
+    from safetensors import safe_open
+    tables_path = os.path.join(args.model_dir, _UBTREE_TABLES_FILE)
+    if not os.path.exists(tables_path):
+        raise FileNotFoundError(
+            f"UBTree draft checkpoint needs {_UBTREE_TABLES_FILE} (made by make_ubtree_tables.py): {tables_path}")
+    with safe_open(tables_path, "np") as store:
+        keys = set(store.keys())
+        for name in ("predecessor_codebook", "successor_codebook"):
+            if name not in keys:
+                raise KeyError(
+                    f"UBTree tables file {_UBTREE_TABLES_FILE} is missing {name!r}")
+            tensor = store.get_tensor(name).astype("float16")
+            if tuple(tensor.shape) != expected_shape:
+                raise ValueError(
+                    f"UBTree table {name!r} must have shape {expected_shape}, got {tuple(tensor.shape)}")
+            tensors[name] = tensor
+        for name in ("depth_alpha", "depth_lambda"):
+            if name not in keys:
+                raise KeyError(
+                    f"UBTree tables file {_UBTREE_TABLES_FILE} is missing {name!r}")
+            tensor = store.get_tensor(name).astype("float32")
+            if tuple(tensor.shape) != (depth_count, ):
+                raise ValueError(
+                    f"UBTree {name!r} must have shape ({depth_count},), got {tuple(tensor.shape)}")
+            tensors[name] = tensor
+    save_safetensors(os.path.join(output_dir, "dflash2_selector.safetensors"),
+                     tensors)
+
+
 def _write_selector_sidecar(config, args, engine_dir: str) -> None:
+    if config.dflash2_ubtree:
+        _write_ubtree_selector_sidecar(config, args, engine_dir)
+        return
     output_dir = contracts.component_spec(
         args.resolved_component).output_dir(engine_dir)
     expected_shape = (config.vocab_size, config.dflash2_selector_rank)

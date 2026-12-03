@@ -294,6 +294,8 @@ def build_runtime_config(cfg: DeviceConfig, args) -> Dict[str, Any]:
                 "selector_top_k": cfg.dflash2_selector_top_k,
                 "selector_file": "dflash2_selector.safetensors",
             })
+            if cfg.dflash2_ubtree:
+                dflash["ubtree"] = True
         out["dflash_config"] = dflash
         out["dflash_tree_base"] = cfg.dflash_tree_base
     if args.spec_type == "jetspec":

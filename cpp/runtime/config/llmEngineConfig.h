@@ -221,6 +221,7 @@ struct LLMEngineConfig
     //! Versioned DFlash engine/runtime ABI. Missing metadata defaults to V1.
     DFlashVersion dflashVersion{DFlashVersion::kV1};
     int32_t specSelectorTopK{0};
+    bool specUbtree{false}; //!< DFlash V2 draft with a plain DFlash backbone and a UBTree bigram selector
     int32_t specSelectorRank{0};
     std::string dflash2SelectorFile;
     int32_t specConvKernelSize{0};

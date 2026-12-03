@@ -173,6 +173,7 @@ class DeviceConfig:
     dflash2_conv_group_size: int = 0
     dflash2_selector_rank: int = 0
     dflash2_selector_top_k: int = 0
+    dflash2_ubtree: bool = False
     dspark_base: bool = False
     dspark_tree_base: bool = False
     dspark_target_layer_ids: List[int] = field(default_factory=list)
@@ -507,6 +508,8 @@ class DeviceConfig:
                                        or {}).get("selector_rank", 0)),
             dflash2_selector_top_k=int((llm.get("dflash_config")
                                         or {}).get("selector_top_k", 0)),
+            dflash2_ubtree=bool((llm.get("dflash_config")
+                                 or {}).get("ubtree", False)),
             dspark_base=bool(llm.get("dspark_base", False)),
             dspark_tree_base=bool(llm.get("dspark_tree_base", False)),
             dspark_target_layer_ids=list(

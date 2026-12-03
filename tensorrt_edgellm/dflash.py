@@ -39,6 +39,9 @@ class DFlashContract:
     conv_group_size: int = 0
     selector_rank: int = 0
     selector_top_k: int = 0
+    #! UBTree draft (dflash_config.ubtree): a DFlash V2 engine ABI with a plain DFlash backbone (no dynamic conv)
+    #! and a bigram selector over selector_top_k candidates per proposal row.
+    ubtree: bool = False
 
     @property
     def supports_probabilistic_sampling(self) -> bool:
@@ -56,12 +59,12 @@ def resolve_dflash_contract(root: Mapping[str, Any],
                             llm: Mapping[str, Any]) -> DFlashContract:
     """Resolve and validate a DFlash contract without framework imports."""
     architectures = _architectures(root) | _architectures(llm)
-    version = (DFlashVersion.V2
-               if "DFlash2DraftModel" in architectures else DFlashVersion.V1)
-
     root_fields = root.get("dflash_config") or {}
     llm_fields = llm.get("dflash_config") or {}
     fields = {**root_fields, **llm_fields}
+    ubtree = bool(fields.get("ubtree", False))
+    version = (DFlashVersion.V2 if "DFlash2DraftModel" in architectures
+               or ubtree else DFlashVersion.V1)
     target_layer_ids = tuple(
         int(value) for value in (fields.get("target_layer_ids") or llm.get(
             "target_layer_ids") or root.get("target_layer_ids") or []))
@@ -84,11 +87,17 @@ def resolve_dflash_contract(root: Mapping[str, Any],
                 and "is_causal" not in root):
             raise ValueError("DFlash V2 requires is_causal")
         required = {
-            "conv_kernel_size": 2,
-            "conv_group_size": 16,
+            "conv_kernel_size": 0 if ubtree else 2,
+            "conv_group_size": 0 if ubtree else 16,
             "selector_rank": 256,
             "selector_top_k": 16,
         }
+        if ubtree:
+            top_k = int(fields.get("selector_top_k", 0))
+            if not 2 <= top_k <= 64:
+                raise ValueError(
+                    f"UBTree selector_top_k must be in [2, 64], got {top_k}")
+            required.pop("selector_top_k")
         for name, expected in required.items():
             if name not in fields:
                 raise ValueError(f"DFlash V2 requires dflash_config.{name}")
@@ -120,4 +129,5 @@ def resolve_dflash_contract(root: Mapping[str, Any],
         conv_group_size=int(fields.get("conv_group_size", 0)),
         selector_rank=int(fields.get("selector_rank", 0)),
         selector_top_k=int(fields.get("selector_top_k", 0)),
+        ubtree=ubtree,
     )

@@ -513,7 +513,8 @@ DeploymentConfig createDeploymentConfig(std::filesystem::path const& baseConfigP
                 ELLM_CHECK(cfg.base.specSelectorTopK == cfg.draft->specSelectorTopK
                         && cfg.base.specSelectorRank == cfg.draft->specSelectorRank
                         && cfg.base.specConvKernelSize == cfg.draft->specConvKernelSize
-                        && cfg.base.specConvGroupSize == cfg.draft->specConvGroupSize,
+                        && cfg.base.specConvGroupSize == cfg.draft->specConvGroupSize
+                        && cfg.base.specUbtree == cfg.draft->specUbtree,
                     "DFlash2 base/draft selector and dynamic-convolution contracts must match.");
             }
 
