@@ -17,6 +17,7 @@
 import asyncio
 import base64
 import json
+import dataclasses
 import logging
 import os
 import time
@@ -42,6 +43,24 @@ from .protocol import (ChatCompletionChoice, ChatCompletionMessage,
                        ChatCompletionStreamResponse, DeltaMessage, UsageInfo)
 
 logger = logging.getLogger("edgellm.server.chat")
+
+
+def _guide_accepts(guided, text: str) -> bool:
+    """Whether an unconstrained completion already satisfies the request's guide (json_schema / json_object only;
+    any other guide type is never assumed satisfied, so its answer is regenerated under the grammar)."""
+    import json as _json
+    guide_type, guide = guided
+    try:
+        value = _json.loads(text)
+        if guide_type == "json_object":
+            return isinstance(value, dict)
+        if guide_type == "json_schema":
+            import jsonschema
+            jsonschema.validate(value, _json.loads(guide))
+            return True
+    except Exception:  # invalid JSON, schema mismatch, or no validator: regenerate under the grammar
+        return False
+    return False
 
 IM_END_TOKEN = "<|im_end|>"
 # Completion budget for a request without max_tokens when the bundle does not
@@ -373,14 +392,29 @@ class OpenAIServingChat:
     async def create_chat_completion(
             self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         prepared = self.prepare_request(request)
-        engine_request = await self.prepare_engine_request(request, prepared)
+        # Tools (auto) together with a schema: the grammar must not block a tool call, but the final answer must still
+        # obey the schema. First pass without the grammar; a tool call is returned as is, a final answer that already
+        # validates is returned as is, otherwise it is regenerated under the grammar (second pass).
+        deferred_guide = None
+        first_prepared = prepared
+        if (prepared.sampling.guided_decoding is not None
+                and prepared.tool_config.parse_output
+                and prepared.tool_config.tool_choice == "auto"
+                and prepared.audio_params is None):
+            deferred_guide = prepared.sampling.guided_decoding
+            first_prepared = dataclasses.replace(
+                prepared,
+                sampling=dataclasses.replace(prepared.sampling,
+                                             guided_decoding=None))
+        engine_request = await self.prepare_engine_request(
+            request, first_prepared)
         if prepared.audio_params is not None:
             return await self._create_audio_completion(request, prepared,
                                                        engine_request)
         try:
             output = await self._client.generate(
                 request.messages,
-                prepared.sampling,
+                first_prepared.sampling,
                 tools=prepared.tool_config.tools,
                 tool_choice=prepared.tool_config.tool_choice,
                 tool_config=prepared.tool_config,
@@ -388,6 +422,24 @@ class OpenAIServingChat:
                 reasoning_parser=prepared.reasoning_parser,
                 prepared=engine_request,
             )
+            if (deferred_guide is not None and not output.tool_calls
+                    and not _guide_accepts(
+                        deferred_guide,
+                        output.text.replace(IM_END_TOKEN, "").strip())):
+                logger.info(
+                    "tools + schema: final answer did not satisfy the schema, regenerating under the grammar")
+                engine_request = await self.prepare_engine_request(
+                    request, prepared)
+                output = await self._client.generate(
+                    request.messages,
+                    prepared.sampling,
+                    tools=prepared.tool_config.tools,
+                    tool_choice=prepared.tool_config.tool_choice,
+                    tool_config=prepared.tool_config,
+                    tool_parser=self._config.tool_call_parser,
+                    reasoning_parser=prepared.reasoning_parser,
+                    prepared=engine_request,
+                )
         except ValueError as exc:
             # The request was validated and rendered by prepare_request and
             # prepare_engine_request, so the client error left here is the
