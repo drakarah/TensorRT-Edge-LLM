@@ -202,6 +202,7 @@ private:
     Tensor mUbtreeDepthAlpha;               //!< [proposalLen] FP32, UBTree per-depth unary score scale (UBTree only)
     Tensor mUbtreeDepthLambda;              //!< [proposalLen] FP32, UBTree per-depth bigram correction scale
     Tensor mUbtreeEdgeLogProbs;             //!< [B, proposalLen, K, K] FP32, UBTree normalised edge scores
+    bool mBigramTree{false}; //!< tree built over the selector lattice (UBTree draft, or EDGELLM_DFLASH2_BIGRAM_TREE=1 on a DFlash2 draft)
     Tensor mTargetTopKValues;               //!< [B * verifySize, maxTargetTopK] FP32
     Tensor mTargetTopKIds;                  //!< [B * verifySize, maxTargetTopK] INT32
     Tensor mTargetTopKProbs;                //!< [B * verifySize, maxTargetTopK] FP32

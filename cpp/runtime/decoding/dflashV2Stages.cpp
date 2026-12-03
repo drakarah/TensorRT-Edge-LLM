@@ -185,12 +185,32 @@ void DFlashDecoder::initializeDFlash2(
         "Failed to load DFlash2 selector sidecar from " + selectorPath.string());
     mSelectorPredecessorCodebook = takeRequiredSelectorTensor(selectorTensors, "predecessor_codebook");
     mSelectorSuccessorCodebook = takeRequiredSelectorTensor(selectorTensors, "successor_codebook");
-    if (draftCfg.specUbtree)
     {
-        // UBTree: the per-depth scales ride in the sidecar next to the precomputed token factor tables.
-        ELLM_CHECK(treeMode, "UBTree requires the tree policy (draft-top-k >= 2 and a verify tree larger than the block).");
-        mUbtreeDepthAlpha = takeRequiredSelectorTensor(selectorTensors, "depth_alpha");
-        mUbtreeDepthLambda = takeRequiredSelectorTensor(selectorTensors, "depth_lambda");
+        char const* const bigramEnv = std::getenv("EDGELLM_DFLASH2_BIGRAM_TREE");
+        mBigramTree = draftCfg.specUbtree || (treeMode && bigramEnv != nullptr && bigramEnv[0] != '\0' && bigramEnv[0] != '0');
+    }
+    if (mBigramTree)
+    {
+        // UBTree: the per-depth scales ride in the sidecar next to the precomputed token factor tables. A DFlash2 draft
+        // (experiment flag) has no scales: its selector scores are unary + bigram, i.e. both scales are 1.
+        ELLM_CHECK(treeMode, "A bigram tree requires the tree policy (draft-top-k >= 2 and a verify tree larger than the block).");
+        if (draftCfg.specUbtree)
+        {
+            mUbtreeDepthAlpha = takeRequiredSelectorTensor(selectorTensors, "depth_alpha");
+            mUbtreeDepthLambda = takeRequiredSelectorTensor(selectorTensors, "depth_lambda");
+        }
+        else
+        {
+            std::vector<float> const ones(static_cast<size_t>(proposalLen), 1.0F);
+            mUbtreeDepthAlpha = Tensor({proposalLen}, DeviceType::kGPU, nvinfer1::DataType::kFLOAT, "UBTree::depthAlpha");
+            mUbtreeDepthLambda = Tensor({proposalLen}, DeviceType::kGPU, nvinfer1::DataType::kFLOAT, "UBTree::depthLambda");
+            CUDA_CHECK(cudaMemcpyAsync(mUbtreeDepthAlpha.rawPointer(), ones.data(), ones.size() * sizeof(float),
+                cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(mUbtreeDepthLambda.rawPointer(), ones.data(), ones.size() * sizeof(float),
+                cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            LOG_INFO("DFlash2 bigram tree (EDGELLM_DFLASH2_BIGRAM_TREE): selector lattice with unit depth scales.");
+        }
         for (Tensor const* scale : {&mUbtreeDepthAlpha, &mUbtreeDepthLambda})
         {
             ELLM_CHECK(scale->getDataType() == nvinfer1::DataType::kFLOAT && scale->getShape().getNumDims() == 1
@@ -546,7 +566,7 @@ bool DFlashDecoder::buildV2TreeVerifyInputs(DecodingInferenceContext& context)
     check::check(io.contextLengths.reshape({activeBatchSize}), "Tensor reshape failed");
     check::check(io.selectTokenIndices.reshape({activeBatchSize, verifySize}), "Tensor reshape failed");
 
-    if (mRuntime.deployment.draft->specUbtree)
+    if (mBigramTree)
     {
         // UBTree: bigram edge scores over the candidate lattice, then a best-first tree; same outputs as ddtreeBuild.
         check::check(mProposalUnaryValues.reshape({activeBatchSize, proposalLen, columns}), "Tensor reshape failed");
