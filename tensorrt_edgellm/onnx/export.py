@@ -629,6 +629,9 @@ def _initializer_dtype_fixup_required(
                     plugin_fp32_init_names.add(node.input[input_idx])
         if node.op_type == "Fp16MoePlugin" and len(node.input) > 4:
             plugin_fp32_init_names.add(node.input[4])
+        # Int4MoeAffinePlugin with has_selection_bias=1 (MiniCPM5): input[8] is the FP32 expert-selection bias.
+        if node.op_type == "Int4MoeAffinePlugin" and len(node.input) > 8:
+            plugin_fp32_init_names.add(node.input[8])
         if node.op_type == "AttentionPlugin":
             plugin_fp32_init_names.update(
                 name for name in node.input
@@ -1004,6 +1007,9 @@ def _fix_initializer_dtypes(
                     plugin_fp32_init_names.add(node.input[input_idx])
         if node.op_type == "Fp16MoePlugin" and len(node.input) > 4:
             plugin_fp32_init_names.add(node.input[4])
+        # Int4MoeAffinePlugin with has_selection_bias=1 (MiniCPM5): input[8] is the FP32 expert-selection bias.
+        if node.op_type == "Int4MoeAffinePlugin" and len(node.input) > 8:
+            plugin_fp32_init_names.add(node.input[8])
         if node.op_type == "AttentionPlugin":
             plugin_fp32_init_names.update(
                 name for name in node.input

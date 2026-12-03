@@ -43,6 +43,7 @@ from .models.cosmos3_reasoner.modeling_cosmos3_reasoner_text import \
 from .models.diffusion_gemma import DiffusionGemmaBackbone
 from .models.gemma4.modeling_gemma4_text import Gemma4ForCausalLM
 from .models.flint.modeling_flint import FlintForCausalLM
+from .models.minicpm5.modeling_minicpm5 import MiniCPM5ForCausalLM
 from .models.muse_glimmer.modeling_muse_glimmer_text import \
     MuseGlimmerForCausalLM
 from .models.nemotron_h.modeling_nemotron_h import NemotronHCausalLM
@@ -84,6 +85,8 @@ register_attention_scale_default("gemma4_assistant", _identity_attention_scale)
 register_model("nemotron_h", NemotronHCausalLM, standard_attention_scale)
 # Flint hybrid sliding/NoPE sparse-MoE text decoder.
 register_model("flint", FlintForCausalLM, standard_attention_scale)
+# MiniCPM5-15B-A2.5B gated-attention sparse MoE (weights via tools/minicpm5/awq_to_mlx.py).
+register_model("minicpm5_moe", MiniCPM5ForCausalLM, standard_attention_scale)
 # Muse-Glimmer dense text decoder.
 # attention_scaling (qk_scale_factor/sqrt(head_dim)) is resolved in
 # ModelConfig.from_pretrained, so a standard default scale is fine here.

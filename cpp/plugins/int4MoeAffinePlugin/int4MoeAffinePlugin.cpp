@@ -243,6 +243,10 @@ Int4MoeAffinePlugin::Int4MoeAffinePlugin(std::string const& name, PluginFieldCol
         {
             mRoutedScalingFactor = *static_cast<float const*>(fc->fields[i].data);
         }
+        else if (fieldName == "has_selection_bias")
+        {
+            mHasSelectionBias = *static_cast<int32_t const*>(fc->fields[i].data);
+        }
     }
 
     if (std::find(kSUPPORTED_ACTIVATION_TYPES.begin(), kSUPPORTED_ACTIVATION_TYPES.end(), mActivationType)
@@ -275,6 +279,7 @@ IPluginV3* Int4MoeAffinePlugin::clone() noexcept
         auto* plugin = new Int4MoeAffinePlugin(
             mLayerName, mNumExperts, mTopK, mHiddenSize, mMoeInterSize, mActivationType, mQuantizationGroupSize,
             mActScaleLog2, mNormTopkProb, mRoutedScalingFactor);
+        plugin->mHasSelectionBias = mHasSelectionBias;
         plugin->setPluginNamespace(mNamespace.c_str());
         return plugin;
     }
@@ -322,7 +327,7 @@ int32_t Int4MoeAffinePlugin::getOutputShapes(DimsExprs const* inputs, int32_t nb
     [[maybe_unused]] DimsExprs const* shapeInputs, [[maybe_unused]] int32_t nbShapeInputs, DimsExprs* outputs,
     int32_t nbOutputs, [[maybe_unused]] IExprBuilder& exprBuilder) noexcept
 {
-    if (inputs == nullptr || outputs == nullptr || nbInputs != 8 || nbOutputs != 1 || inputs[1].nbDims != 2)
+    if (inputs == nullptr || outputs == nullptr || nbInputs != getNbExpectedInputs() || nbOutputs != 1 || inputs[1].nbDims != 2)
     {
         return -1;
     }
@@ -430,7 +435,7 @@ bool Int4MoeAffinePlugin::supportsFormatCombination(
         return status;
     };
 
-    assert(nbInputs == 8 && nbOutputs == 1);
+    assert(nbInputs == getNbExpectedInputs() && nbOutputs == 1);
     assert(pos < (nbInputs + nbOutputs));
 
     auto const& tensorDesc = inOut[pos].desc;
@@ -445,7 +450,14 @@ bool Int4MoeAffinePlugin::supportsFormatCombination(
     case 5: return checkFcDownQWeights(tensorDesc);
     case 6: return checkFcDownScales(tensorDesc); // scales
     case 7: return checkFcDownScales(tensorDesc); // b'
-    case 8: return checkHiddenStates(tensorDesc);
+    case 8:
+        if (mHasSelectionBias != 0)
+        {
+            return tensorDesc.type == DataType::kFLOAT && tensorDesc.format == TensorFormat::kLINEAR
+                && tensorDesc.dims.nbDims == 1 && tensorDesc.dims.d[0] == mNumExperts;
+        }
+        return checkHiddenStates(tensorDesc);
+    case 9: return mHasSelectionBias != 0 && checkHiddenStates(tensorDesc);
     default: return false;
     }
 }
@@ -453,7 +465,7 @@ bool Int4MoeAffinePlugin::supportsFormatCombination(
 int32_t Int4MoeAffinePlugin::configurePlugin(
     DynamicPluginTensorDesc const* in, int32_t nbInputs, DynamicPluginTensorDesc const* out, int32_t nbOutputs) noexcept
 {
-    if (in == nullptr || out == nullptr || nbInputs != 8 || nbOutputs != 1)
+    if (in == nullptr || out == nullptr || nbInputs != getNbExpectedInputs() || nbOutputs != 1)
     {
         return -1;
     }
@@ -488,7 +500,7 @@ int32_t Int4MoeAffinePlugin::configurePlugin(
 size_t Int4MoeAffinePlugin::getWorkspaceSize(DynamicPluginTensorDesc const* inputs, int32_t nbInputs,
     [[maybe_unused]] DynamicPluginTensorDesc const* outputs, [[maybe_unused]] int32_t nbOutputs) const noexcept
 {
-    if (inputs == nullptr || outputs == nullptr || nbInputs != 8 || nbOutputs != 1)
+    if (inputs == nullptr || outputs == nullptr || nbInputs != getNbExpectedInputs() || nbOutputs != 1)
     {
         return 0;
     }
@@ -632,8 +644,17 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
         // enter the down GEMM, so the 2^k that undoes the SwiGLU scale is folded into the routed scaling factor
         // (power-of-two multiplication is exact in FP32).
         float const routingScale = mRoutedScalingFactor * std::ldexp(1.0F, mActScaleLog2);
+        rt::OptionalInputTensor selectionBias = std::nullopt;
+        rt::Tensor biasTensor(
+            mHasSelectionBias != 0 ? const_cast<void*>(inputs[8]) : nullptr,
+            rt::Coords{mHasSelectionBias != 0 ? inputDesc[8].dims : inputDesc[0].dims}, rt::DeviceType::kGPU,
+            nvinfer1::DataType::kFLOAT);
+        if (mHasSelectionBias != 0)
+        {
+            selectionBias = biasTensor;
+        }
         moeSigmoidGroupTopk(routerLogitsTensor, topkWeightsTensor, topkIndicesTensor, mTopK, 1, 1, mNormTopkProb != 0,
-            routingScale, stream);
+            routingScale, stream, selectionBias);
         CUDA_CHECK(cudaGetLastError());
 
         // Reshape hidden_states to 2D for expert GEMMs
@@ -719,7 +740,7 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
 int32_t Int4MoeAffinePlugin::onShapeChange(
     PluginTensorDesc const* in, int32_t nbInputs, PluginTensorDesc const* out, int32_t nbOutputs) noexcept
 {
-    if (in == nullptr || out == nullptr || nbInputs != 8 || nbOutputs != 1)
+    if (in == nullptr || out == nullptr || nbInputs != getNbExpectedInputs() || nbOutputs != 1)
     {
         return -1;
     }
@@ -753,6 +774,7 @@ PluginFieldCollection const* Int4MoeAffinePlugin::getFieldsToSerialize() noexcep
         mDataToSerialize.emplace_back("act_scale_log2", &mActScaleLog2, PluginFieldType::kINT32, 1);
         mDataToSerialize.emplace_back("norm_topk_prob", &mNormTopkProb, PluginFieldType::kINT32, 1);
         mDataToSerialize.emplace_back("routed_scaling_factor", &mRoutedScalingFactor, PluginFieldType::kFLOAT32, 1);
+        mDataToSerialize.emplace_back("has_selection_bias", &mHasSelectionBias, PluginFieldType::kINT32, 1);
 
         mFCToSerialize.nbFields = mDataToSerialize.size();
         mFCToSerialize.fields = mDataToSerialize.data();
@@ -780,6 +802,7 @@ Int4MoeAffinePluginCreator::Int4MoeAffinePluginCreator()
     mPluginAttributes.emplace_back(PluginField("act_scale_log2", nullptr, PluginFieldType::kINT32, 1));
     mPluginAttributes.emplace_back(PluginField("norm_topk_prob", nullptr, PluginFieldType::kINT32, 1));
     mPluginAttributes.emplace_back(PluginField("routed_scaling_factor", nullptr, PluginFieldType::kFLOAT32, 1));
+    mPluginAttributes.emplace_back(PluginField("has_selection_bias", nullptr, PluginFieldType::kINT32, 1));
 
     mFieldCollection.nbFields = mPluginAttributes.size();
     mFieldCollection.fields = mPluginAttributes.data();

@@ -1786,6 +1786,13 @@ _int4_moe_affine_plugin_schema = OpSchema(
             description="down b' [E, I/64, D]",
             type_str="T",
         ),
+        OpSchema.FormalParameter(
+            name="e_score_correction_bias",
+            description=("Optional [E] FP32 expert-selection bias, present "
+                         "only when has_selection_bias=1"),
+            type_str="tensor(float)",
+            param_option=OpSchema.FormalParameterOption.Optional,
+        ),
     ],
     outputs=[
         OpSchema.FormalParameter(
@@ -1851,6 +1858,12 @@ _int4_moe_affine_plugin_schema = OpSchema(
             type=OpSchema.AttrType.FLOAT,
             description="Routing weight factor",
             required=True,
+        ),
+        OpSchema.Attribute(
+            name="has_selection_bias",
+            type=OpSchema.AttrType.INT,
+            description="1: ninth input e_score_correction_bias is wired",
+            required=False,
         ),
     ],
 )

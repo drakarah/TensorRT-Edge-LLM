@@ -189,6 +189,14 @@ private:
     int32_t mActScaleLog2{};
     int32_t mNormTopkProb{1};
     float mRoutedScalingFactor{1.0F};
+    //! 1: a ninth input e_score_correction_bias [E] FP32 is added to the sigmoid scores for the expert *selection* only
+    //! (the routing weights stay unbiased), as in DeepSeek-V3 / MiniCPM5. 0: plain sigmoid top-k (Flint).
+    int32_t mHasSelectionBias{0};
+
+    int32_t getNbExpectedInputs() const noexcept
+    {
+        return mHasSelectionBias != 0 ? 9 : 8;
+    }
 
     std::vector<nvinfer1::PluginField> mDataToSerialize;
     nvinfer1::PluginFieldCollection mFCToSerialize;
