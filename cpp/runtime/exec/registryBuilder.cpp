@@ -194,11 +194,18 @@ TensorRegistry buildRegistryForLLM(LLMEngineConfig const& cfg, std::optional<int
                       reg.addTensor({std::string(tmpl) + "_" + std::to_string(localMambaIdx), io, dtype, shape});
                   };
             // recurrent_state_%d: [residentPoolRows, recurrentStateNumHeads, recurrentStateHeadDim, stateSize]
+            // A conv-only state layer (Qwen4 PLE conv) has no recurrent tensors in the engine.
+            bool const convOnly = std::find(cfg.convOnlyStateLayers.begin(), cfg.convOnlyStateLayers.end(), localMambaIdx)
+                != cfg.convOnlyStateLayers.end();
             std::vector<ShapeDim> const recShape{fixed(cfg.recurrentPoolRows), fixed(cfg.recurrentStateNumHeads),
                 fixed(cfg.recurrentStateHeadDim), fixed(cfg.recurrentStateSize)};
-            addMambaTensor(binding_names::kRecurrentStateTemplate, TensorIO::kInput, cfg.recurrentStateDtype, recShape);
-            addMambaTensor(
-                binding_names::kPresentRecurrentStateTemplate, TensorIO::kOutput, cfg.recurrentStateDtype, recShape);
+            if (!convOnly)
+            {
+                addMambaTensor(
+                    binding_names::kRecurrentStateTemplate, TensorIO::kInput, cfg.recurrentStateDtype, recShape);
+                addMambaTensor(binding_names::kPresentRecurrentStateTemplate, TensorIO::kOutput,
+                    cfg.recurrentStateDtype, recShape);
+            }
             // conv_state_%d: [residentPoolRows, convDim, convKernel]
             std::vector<ShapeDim> const convShape{
                 fixed(cfg.recurrentPoolRows), fixed(cfg.convDim), fixed(cfg.convKernel)};
@@ -216,7 +223,11 @@ TensorRegistry buildRegistryForLLM(LLMEngineConfig const& cfg, std::optional<int
                 || cfg.specDecodeType == SpecDecodeMode::kDSpark)
             {
                 bool const useReplay = cfg.recurrentSpecVerifyUsesReplay;
-                if (useReplay)
+                if (convOnly)
+                {
+                    // conv-only layer: only the intermediate conv state below
+                }
+                else if (useReplay)
                 {
                     // replay_da_state_%d: [tokens, recurrentNumHeads]
                     addMambaTensor(binding_names::kReplayDaStateTemplate, TensorIO::kOutput, nvinfer1::DataType::kFLOAT,

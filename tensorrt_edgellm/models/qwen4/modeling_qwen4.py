@@ -40,6 +40,7 @@ Checkpoint: a flat ``qwen4_moe_text`` directory with GPTQ INT4 experts / dense p
 
 import itertools
 import logging
+import os
 from typing import List, Tuple
 
 import torch
@@ -58,6 +59,9 @@ __all__ = ["Qwen4CausalLM", "QWEN4_CONV_WIDTH"]
 
 logger = logging.getLogger(__name__)
 
+#: Parity debugging only (export time): QWEN4_DEBUG_ZERO=mlp,mixer replaces those block outputs with zeros.
+_DEBUG_ZERO = set(filter(None, os.environ.get("QWEN4_DEBUG_ZERO", "").split(",")))
+
 #: Uniform conv-state width of the hybrid cache for Qwen4 (PLE conv: (4 - 1) * 3 + 1 = 10 taps).
 QWEN4_CONV_WIDTH = 10
 
@@ -68,8 +72,9 @@ def _grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, groups: int,
     shape = x.shape
     xf = x.float().reshape(*shape[:-1], groups, shape[-1] // groups)
     xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
-    out = xf.reshape(shape) * (1.0 + weight.float())
-    return out.to(x.dtype)
+    # Scale in the input dtype (as Qwen3_5RMSNorm): the exporter stores the folded (1 + w) constant as FP16, and a
+    # strongly typed TensorRT network rejects an FP32 x FP16 multiply.
+    return xf.reshape(shape).to(x.dtype) * (1.0 + weight.to(x.dtype))
 
 
 class Qwen4GroupedRMSNorm(nn.Module):
@@ -248,6 +253,10 @@ class Qwen4DecoderLayer(nn.Module):
             config, f"{p}.mlp_hyper_connection", True)
         if layer_type == LAYER_GDN:
             self.linear_attn = GdnMixer(config, gc, f"{p}.linear_attn")
+            # Qwen4: gated output norm uses output_gate_type (sigmoid), not SiLU (transformers
+            # Qwen4MoeTextRMSNormGated(activation=config.output_gate_type or config.hidden_act)).
+            q = config.qwen4_cfg
+            self.linear_attn.output_gate_act = q.get("output_gate_type") or q.get("hidden_act", "silu")
         else:
             self.self_attn = GatedAttention(config, layer_idx)
             self.self_attn.indexer = Qwen4IndexerHolder(config)
@@ -280,11 +289,15 @@ class Qwen4DecoderLayer(nn.Module):
                 kw["context_sequence_count_carrier"], kw["kv_page_table"],
                 kw.get("skip_softmax_scale"))
             state = (present_kv, )
-        hidden = self.attn_hyper_connection.combine(
-            hidden, out.reshape(hidden.shape[0], -1), inj)
+        out = out.reshape(hidden.shape[0], -1)
+        if "mixer" in _DEBUG_ZERO:
+            out = out * 0.0
+        hidden = self.attn_hyper_connection.combine(hidden, out, inj)
         mixed, inj = self.mlp_hyper_connection(hidden)
-        hidden = self.mlp_hyper_connection.combine(hidden, self.mlp(mixed),
-                                                   inj)
+        mlp_out = self.mlp(mixed)
+        if "mlp" in _DEBUG_ZERO:
+            mlp_out = mlp_out * 0.0
+        hidden = self.mlp_hyper_connection.combine(hidden, mlp_out, inj)
         return hidden, state, ple_conv_out
 
 
@@ -327,6 +340,9 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
     def post_load_finalize(self) -> None:
         """Pad every GDN conv to the uniform width (zeros on the left) and build the expanded PLE kernel."""
         if self._conv_width_finalized:
+            return
+        if os.environ.get("QWEN4_DEBUG_NOPAD") == "1" and not any(l.ple is not None for l in self.model.layers):
+            self._conv_width_finalized = True  # parity debugging: keep the native GDN conv width
             return
         gc = self.config.gdn_cfg
         for layer in self.model.layers:
@@ -401,9 +417,22 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
         return logits, present_kv, present_conv, present_rec, ple_conv_out
 
     # ------------------------------------------------------------------
+    def has_ple(self) -> bool:
+        return any(layer.ple is not None for layer in self.model.layers)
+
     def onnx_export_spec(self) -> OnnxSpec:
         self.post_load_finalize()
         base = self._token_major_onnx_export_spec()
+        if not self.has_ple():
+            # Truncated models (parity tests) without the PLE layer: plain hybrid ABI.
+            Na, Ng = self.config.num_attn_layers, self.config.num_gdn_layers
+            wrapped = _make_qwen4_wrapper(self, Na, Ng, with_ple=False)
+            wrapped.eval()
+            return OnnxSpec(wrapped=wrapped,
+                            args=tuple(base.args),
+                            input_names=list(base.input_names),
+                            output_names=list(base.output_names),
+                            dynamic_shapes=list(base.dynamic_shapes))
         config = self.config
         Na = config.num_attn_layers
         Ng = config.num_gdn_layers
@@ -440,7 +469,7 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
                         dynamic_shapes=dyn)
 
 
-def _make_qwen4_wrapper(model: nn.Module, Na: int, Ng: int) -> nn.Module:
+def _make_qwen4_wrapper(model: nn.Module, Na: int, Ng: int, with_ple: bool = True) -> nn.Module:
     params = (["inputs_embeds"] + [f"past_key_values_{i}" for i in range(Na)] +
               [
                   "rope_rotary_cos_sin", "positions", "query_start_offsets",
@@ -449,8 +478,8 @@ def _make_qwen4_wrapper(model: nn.Module, Na: int, Ng: int) -> nn.Module:
                   "execution_phase_marker", "context_sequence_count_carrier",
                   "kv_page_table", "logits_indices"
               ] + [f"conv_state_{i}" for i in range(Ng)] +
-              [f"recurrent_state_{i}" for i in range(Ng)] +
-              ["skip_softmax_scale", "ngram_embeds", "ple_conv_state"])
+              [f"recurrent_state_{i}" for i in range(Ng)] + ["skip_softmax_scale"] +
+              (["ngram_embeds", "ple_conv_state"] if with_ple else []))
     kv = "({},)".format(", ".join(f"past_key_values_{i}"
                                   for i in range(Na))) if Na else "()"
     cs = "({},)".format(", ".join(f"conv_state_{i}" for i in range(Ng)))
@@ -460,8 +489,8 @@ def _make_qwen4_wrapper(model: nn.Module, Na: int, Ng: int) -> nn.Module:
         f"        inputs_embeds, {kv}, rope_rotary_cos_sin, positions, query_start_offsets, query_lengths,\n"
         f"        past_lengths, attention_sequence_lengths, state_indices, execution_phase_marker,\n"
         f"        context_sequence_count_carrier, kv_page_table, logits_indices, {cs}, {rs},\n"
-        f"        skip_softmax_scale, ngram_embeds, ple_conv_state)\n"
-        f"    return (logits,) + tuple(pkv) + tuple(pconv) + (pple,) + tuple(prec)\n"
+        f"        skip_softmax_scale, {'ngram_embeds, ple_conv_state' if with_ple else 'None, None'})\n"
+        f"    return (logits,) + tuple(pkv) + tuple(pconv) + {'(pple,) + ' if with_ple else ''}tuple(prec)\n"
     )
     src = "def _forward(self, {}):\n{}".format(", ".join(params), body)
     globs: dict = {}

@@ -1570,8 +1570,11 @@ bool LLMBuilder::setupPleProfiles(nvinfer1::IOptimizationProfile& contextProfile
         auto const* input = network.getInput(idx);
         char const* const inputName = input->getName();
         std::string_view const inputNameView = inputName;
-        if (inputNameView.rfind(prefix, 0) != 0 || inputNameView.size() <= prefix.size()
-            || inputNameView[prefix.size()] != '_')
+        // Gemma4 ple_token_embeds_<layer>, or the Qwen4 hashed n-gram rows (one token-major input, same profile shape).
+        bool const isQwen4Ngram = inputNameView == "ngram_embeds";
+        if (!isQwen4Ngram
+            && (inputNameView.rfind(prefix, 0) != 0 || inputNameView.size() <= prefix.size()
+                || inputNameView[prefix.size()] != '_'))
         {
             continue;
         }

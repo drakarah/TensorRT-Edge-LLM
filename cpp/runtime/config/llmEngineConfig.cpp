@@ -910,6 +910,15 @@ LLMEngineConfig parseEngineConfig(
     cfg.recurrentStateSize = configJson.value("recurrent_state_size", 0);
     cfg.convDim = configJson.value("conv_dim", 0);
     cfg.convKernel = configJson.value("conv_kernel", 0);
+    if (configJson.contains("conv_only_state_layers"))
+    {
+        cfg.convOnlyStateLayers = configJson["conv_only_state_layers"].get<std::vector<int32_t>>();
+        for (int32_t idx : cfg.convOnlyStateLayers)
+        {
+            ELLM_CHECK(idx >= 0 && idx < cfg.numLinearAttnLayers,
+                "parseEngineConfig: conv_only_state_layers entry out of range: " + std::to_string(idx));
+        }
+    }
     parseDFlashFields(configJson, cfg, cfg.numDecoderLayers);
     parseJetSpecFields(configJson, cfg, cfg.numDecoderLayers);
     parseDSparkFields(configJson, cfg, cfg.numDecoderLayers);

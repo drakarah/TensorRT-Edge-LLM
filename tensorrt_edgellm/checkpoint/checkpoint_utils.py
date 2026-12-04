@@ -687,11 +687,13 @@ def build_runtime_llm_config_dict(
     # binding) after the GDN layers; all conv states share the uniform width set by Qwen4CausalLM.post_load_finalize.
     # The runtime n-gram preprocessor reads the hash parameters and table location from ``qwen4_ngram``.
     q4 = getattr(config, "qwen4_cfg", None)
-    if q4 and config.gdn_cfg is not None and "layer_types" in out:
+    has_ple_layer = bool(q4) and any(0 <= i - 1 < config.num_hidden_layers for i in q4.get("ple_layer_ids", []))
+    if has_ple_layer and config.gdn_cfg is not None and "layer_types" in out:
         out["num_linear_attn_layers"] = config.num_gdn_layers + 1
         out["conv_kernel"] = config.gdn_cfg.conv_kernel
         out["layer_types"] = list(out["layer_types"]) + ["mamba"]
         out["kv_layer_configs"] = list(out["kv_layer_configs"]) + [None]
+        out["conv_only_state_layers"] = [config.num_gdn_layers]
         out["qwen4_ngram"] = {
             "ple_embed_dim": q4.get("ple_embed_dim"),
             "ngram_size": q4.get("ngram_size"),

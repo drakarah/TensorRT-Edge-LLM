@@ -217,12 +217,18 @@ class GdnMixer(nn.Module):
 
         self.num_k_heads = gc.num_key_heads
         self.num_v_heads = gc.num_value_heads
+        # Activation of the gated output norm (norm(x) * act(z)): SiLU for Qwen3.5; Qwen4 uses sigmoid
+        # (config output_gate_type), set by the Qwen4 model class.
+        self.output_gate_act = "silu"
         self.k_dim = gc.key_head_dim
         self.v_dim = gc.value_head_dim
         self.key_dim = gc.key_dim
         self.value_dim = gc.value_dim
         self.conv_dim = gc.conv_dim
         self.conv_kernel = gc.conv_kernel
+
+    def _output_gate(self, z: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(z) if self.output_gate_act == "sigmoid" else F.silu(z)
 
     def tp_split_dim(self, attr: str) -> Optional[int]:
         """Shard per-value-head state parameters under TP."""
@@ -335,7 +341,7 @@ class GdnMixer(nn.Module):
         core_attn_out = core_attn_out.reshape(-1, self.v_dim)
         z = z.reshape(-1, self.v_dim)
         core_attn_out = self.norm(core_attn_out)
-        core_attn_out = core_attn_out * F.silu(z)
+        core_attn_out = core_attn_out * self._output_gate(z)
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
 
         # 6. Output projection
@@ -450,7 +456,7 @@ class GdnMixer(nn.Module):
                 tree_depths=tree_depths,
                 use_ddtree_state=tree_parent_ids is not None)
         core_attn_out = self.norm(core_attn_out.reshape(-1, self.v_dim))
-        core_attn_out = core_attn_out * F.silu(z.reshape(-1, self.v_dim))
+        core_attn_out = core_attn_out * self._output_gate(z.reshape(-1, self.v_dim))
         core_attn_out = core_attn_out.reshape(hidden_states.shape[0],
                                               self.value_dim)
         return (self.out_proj(core_attn_out), conv_state_out,

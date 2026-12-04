@@ -2186,7 +2186,8 @@ def _detect_mamba_conv_dim(model_dir: str) -> int:
 
 _QWEN4_CFG_KEYS = ("hc_count", "hc_lowrank", "ple_layer_ids", "ple_embed_dim", "ple_conv_kernel_size", "ngram_size",
                    "heads_per_ngram", "split_ngram_parts", "ngram_vocab_size_base", "indexer_n_heads",
-                   "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio")
+                   "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio",
+                   "output_gate_type", "hidden_act")
 
 
 def _parse_qwen4_cfg(config: dict, model_type: str) -> Optional[Dict[str, Any]]:

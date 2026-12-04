@@ -188,6 +188,8 @@ struct LLMEngineConfig
     int32_t gdnTreeScratchRows{0};
     int32_t convDim{0};    //!< Conv1d channel dimension
     int32_t convKernel{0}; //!< Conv1d kernel width
+    //! Local recurrent-layer indices that carry only a conv state (no recurrent binding), e.g. the Qwen4 PLE conv.
+    std::vector<int32_t> convOnlyStateLayers{};
 
     // --- SpecDecode engine limits (per-engine) ---
     //! Max seq_len the base engine accepts for proposal verification. Parsed from
