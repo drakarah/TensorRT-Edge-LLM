@@ -438,6 +438,9 @@ def _write_external_weight_file_from_external_data(
         return not any(s < end and offset < e for s, e in kept_ranges)
 
     chunk_size = 64 * 1024 * 1024
+    # A new inode: an engine directory may hard-link the previous file (EDGELLM_BUILDER_LINK_EXTERNAL_WEIGHTS=1).
+    if os.path.lexists(external_weight_path):
+        os.remove(external_weight_path)
     with open(external_weight_path, "wb") as out_file:
         out_file.write(len(header_bytes).to_bytes(8, byteorder="little"))
         out_file.write(header_bytes)
@@ -506,6 +509,8 @@ def _write_external_weight_file(out_dir: str,
         external_weight_tensors[tensor_name] = torch.from_numpy(
             np.array(array, copy=True))
     external_weight_path = os.path.join(out_dir, external_weight_file)
+    if os.path.lexists(external_weight_path):
+        os.remove(external_weight_path)
     save_file(external_weight_tensors, external_weight_path)
     return external_weight_path
 

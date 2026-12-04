@@ -2516,6 +2516,29 @@ bool LLMBuilder::copyExternalWeightFiles()
         std::filesystem::path const srcPath = mOnnxDir / filename;
         std::filesystem::path const dstPath = mEngineDir / dstFilename;
 
+        // Opt-in: hard-link instead of copying (the INT4 MoE file of a 35B model is 16 GB; a copy needs that much
+        // free disk and minutes of I/O). Off by default because a later export that rewrites the ONNX directory's file
+        // in place would then also change the engine's file.
+        char const* const linkEnv = std::getenv("EDGELLM_BUILDER_LINK_EXTERNAL_WEIGHTS");
+        if (linkEnv != nullptr && std::string(linkEnv) == "1")
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(dstPath, ec) && std::filesystem::equivalent(srcPath, dstPath, ec))
+            {
+                LOG_INFO("External weight file %s is already linked", dstFilename.c_str());
+                continue;
+            }
+            std::filesystem::remove(dstPath, ec);
+            ec.clear();
+            std::filesystem::create_hard_link(srcPath, dstPath, ec);
+            if (!ec)
+            {
+                LOG_INFO("Hard-linked external weight file: %s -> %s", filename.c_str(), dstFilename.c_str());
+                continue;
+            }
+            LOG_WARNING("Hard link of %s failed (%s), copying instead", filename.c_str(), ec.message().c_str());
+        }
+
         if (file_io::copyFile(srcPath.string(), dstPath.string()))
         {
             LOG_INFO("Copied external weight file: %s -> %s", filename.c_str(), dstFilename.c_str());
