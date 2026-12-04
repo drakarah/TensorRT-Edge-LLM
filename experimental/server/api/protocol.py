@@ -216,9 +216,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
             self.enable_thinking = False
             self.reasoning_effort = None
         elif effort:
-            self.reasoning_effort = {
-                "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh",
-            }.get(effort, "medium")
+            # EDGELLM_REASONING_EFFORT_MAP="minimal=low,low=low,medium=high,high=high,xhigh=xhigh,max=xhigh" overrides the
+            # mapping for chat templates with other levels (Qwen4 knows xhigh/high/low/off and raises on "medium").
+            level_map = {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh"}
+            custom = os.environ.get("EDGELLM_REASONING_EFFORT_MAP", "")
+            if custom:
+                level_map = dict(item.split("=", 1) for item in custom.split(",") if "=" in item)
+            self.reasoning_effort = level_map.get(effort, level_map.get("medium", "medium"))
         # A reasoning level (or thinking/reasoning enabled) means the client wants thinking even when the server default is off;
         # an explicit enable_thinking=false still wins.
         if (effort or on_requested) and not off_requested and effort not in ("none", "off", "disabled", "false"):
