@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import sys
 
 logger = logging.getLogger(__name__)
 
@@ -415,6 +416,27 @@ def _write_external_weight_file_from_external_data(
     padding = (8 - (len(header_bytes) % 8)) % 8
     header_bytes += b" " * padding
 
+    # Ranges of the model's own data file that only the moved tensors use can be released as they are copied: the
+    # data file is compacted after externalization anyway, and without this a 35B MoE export needs the expert bytes
+    # twice on disk (16 GB in model.onnx.data + 16 GB in the external file) before the compaction frees one copy.
+    own_data_path = os.path.join(base_dir, os.path.basename(onnx_path) + ".data")
+    moved = set(tensor_names)
+    kept_ranges = []
+    for name, init in initializers.items():
+        if name in moved or init.raw_data or not init.external_data:
+            continue
+        ref = _external_data_ref(init, base_dir)
+        if ref is not None and ref[0] == own_data_path:
+            kept_ranges.append((ref[1], ref[1] + ref[2]))
+
+    def releasable(source_path: str, offset: int, length: int) -> bool:
+        if os.environ.get("EDGELLM_EXPORT_NO_PUNCH_HOLE") == "1":
+            return False
+        if os.path.abspath(source_path) != own_data_path:
+            return False
+        end = offset + length
+        return not any(s < end and offset < e for s, e in kept_ranges)
+
     chunk_size = 64 * 1024 * 1024
     with open(external_weight_path, "wb") as out_file:
         out_file.write(len(header_bytes).to_bytes(8, byteorder="little"))
@@ -430,7 +452,34 @@ def _write_external_weight_file_from_external_data(
                             f"Unexpected EOF while reading {source_path}")
                     out_file.write(chunk)
                     remaining -= len(chunk)
+            if releasable(source_path, source_offset, length):
+                out_file.flush()
+                os.fsync(out_file.fileno())
+                _punch_hole(source_path, source_offset, length)
     return external_weight_path
+
+
+def _punch_hole(path: str, offset: int, length: int) -> bool:
+    """Release the disk blocks of [offset, offset + length) of `path` (reads return zeros, the file size is kept).
+
+    Best effort: returns False where fallocate(PUNCH_HOLE) is unavailable (non-Linux, filesystems without support).
+    """
+    if length <= 0 or not sys.platform.startswith("linux"):
+        return False
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6",
+                       use_errno=True)
+    falloc_fl_keep_size, falloc_fl_punch_hole = 0x01, 0x02
+    fd = os.open(path, os.O_RDWR)
+    try:
+        ret = libc.fallocate(ctypes.c_int(fd),
+                             ctypes.c_int(falloc_fl_keep_size
+                                          | falloc_fl_punch_hole),
+                             ctypes.c_int64(offset), ctypes.c_int64(length))
+        return ret == 0
+    finally:
+        os.close(fd)
 
 
 def _write_external_weight_file(out_dir: str,

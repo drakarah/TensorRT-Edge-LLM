@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -371,3 +372,70 @@ def test_externalize_nvfp4_moe_geforce_plugin_initializers(tmp_path):
     assert set(expected_external_names).issubset(graph_inputs)
     assert set(expected_external_names).isdisjoint(remaining_initializers)
     assert "non_plugin_weight" in remaining_initializers
+
+
+def _save_external(tmp_path, arrays):
+    graph = onnx.helper.make_graph(
+        [], "punch_test", [], [],
+        [_make_initializer(name, a) for name, a in arrays.items()])
+    model = onnx.helper.make_model(graph,
+                                   opset_imports=[onnx.helper.make_opsetid("", 24)])
+    onnx_path = tmp_path / "model.onnx"
+    onnx.save_model(model, onnx_path, save_as_external_data=True,
+                    all_tensors_to_one_file=True, location="model.onnx.data",
+                    size_threshold=0)
+    meta = onnx.load(onnx_path, load_external_data=False)
+    return onnx_path, {init.name: init for init in meta.graph.initializer}
+
+
+def _read_back(onnx_path, name):
+    model = onnx.load(onnx_path)
+    return next(onnx.numpy_helper.to_array(i) for i in model.graph.initializer
+                if i.name == name)
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_streamed_externalization_releases_moved_ranges(tmp_path, monkeypatch, disabled):
+    """Moved tensors' bytes in the model's own data file are released (hole punched) after the copy; retained
+    tensors keep their bytes. Without this a 35B MoE export holds the expert weights twice on disk."""
+    if disabled:
+        monkeypatch.setenv("EDGELLM_EXPORT_NO_PUNCH_HOLE", "1")
+    rng = np.random.default_rng(0)
+    arrays = {
+        "moved_a": rng.integers(-128, 127, size=(4, 1 << 20), dtype=np.int8),
+        "retained": rng.standard_normal(1 << 18).astype(np.float16),
+        "moved_b": rng.integers(-128, 127, size=(3, 1 << 20), dtype=np.int8),
+    }
+    onnx_path, inits = _save_external(tmp_path, arrays)
+    data_path = tmp_path / "model.onnx.data"
+    blocks_before = os.stat(data_path).st_blocks
+    path = external_weights._write_external_weight_file(
+        str(tmp_path), "ext.safetensors", ["moved_a", "moved_b"], inits, str(onnx_path))
+    saved = safetensors_torch.load_file(path)
+    for name in ("moved_a", "moved_b"):
+        np.testing.assert_array_equal(saved[name].numpy(), arrays[name])
+    np.testing.assert_array_equal(_read_back(onnx_path, "retained"), arrays["retained"])
+    blocks_after = os.stat(data_path).st_blocks
+    if disabled:
+        assert blocks_after == blocks_before
+        np.testing.assert_array_equal(_read_back(onnx_path, "moved_a"), arrays["moved_a"])
+    elif blocks_after < blocks_before:  # filesystem supports PUNCH_HOLE
+        released = (blocks_before - blocks_after) * 512
+        assert released >= 7 * (1 << 20) - 2 * 4096
+        assert not _read_back(onnx_path, "moved_a").any()
+
+
+def test_streamed_externalization_keeps_ranges_shared_with_retained_tensors(tmp_path):
+    """A retained initializer that points into a moved tensor's bytes (tied/aliased data) keeps them."""
+    arrays = {"moved": np.arange(1 << 20, dtype=np.int32)}
+    onnx_path, inits = _save_external(tmp_path, arrays)
+    alias = onnx.TensorProto()
+    alias.CopyFrom(inits["moved"])
+    alias.name = "alias"
+    inits = dict(inits, alias=alias)
+    data_path = tmp_path / "model.onnx.data"
+    blocks_before = os.stat(data_path).st_blocks
+    external_weights._write_external_weight_file(str(tmp_path), "ext.safetensors", ["moved"], inits,
+                                                 str(onnx_path))
+    assert os.stat(data_path).st_blocks == blocks_before
+    np.testing.assert_array_equal(_read_back(onnx_path, "moved"), arrays["moved"])
