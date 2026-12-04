@@ -402,6 +402,12 @@ std::string unicodeCollapseText(std::vector<uint32_t> const& cpts)
             // textCollapsed[i] = (char) 0x85;  // <Next Line> as whitespace fallback
             textCollapsed[i] = (char) 0x0B; // <vertical tab> as whitespace fallback
         }
+        else if (flags.isWhitespace)
+        {
+            // Unicode White_Space (U+00A0, U+2009, U+3000, ...) must match \s as in Rust/Python regex: HF pre-tokenizers
+            // keep e.g. " \u00a0 \u00a0" as one whitespace run (a Qwen4 vocabulary entry). std::regex \s matches \f.
+            textCollapsed[i] = (char) 0x0C;
+        }
         else if (kUcatCpt.find(flags.categoryFlag()) != kUcatCpt.end())
         {
             textCollapsed[i] = kUcatCpt.at(flags.categoryFlag());

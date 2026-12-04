@@ -30,6 +30,9 @@
 #include <nlohmann/json.hpp>
 
 #include "tokenizer/tokenizer.h"
+#include "tokenizer/tokenizerUtils.h"
+
+#include <regex>
 
 using namespace trt_edgellm;
 
@@ -89,4 +92,39 @@ TEST(TokenizerBpe, MergePriorityAndLeftmostTieBreakOnLongPieces)
     std::vector<tokenizer::Rank> expected(1000, 3);
     expected.push_back(0);
     EXPECT_EQ(tok.encode(run, false), expected);
+}
+
+//! Unicode whitespace (U+00A0, U+2009, U+3000) must match \s in pre-tokenizer regexes as it does in Rust/Python
+//! regex: the Qwen3.5/Qwen4 pattern keeps "    " as one whitespace run (a Qwen4 vocabulary entry); before
+//! the fix the run split into "  " pieces and ", \\nA" grouped the NBSP with the backslash
+//! (3 of 247,225 texts differed from HF tokenizers on the Qwen4 tokenizer).
+TEST(TokenizerPreTokenizer, UnicodeWhitespaceMatchesBackslashS)
+{
+    std::string const pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| "
+                                "?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    std::regex re;
+    ASSERT_TRUE(tokenizer::unicodeCollapseRegex(tokenizer::normalizeRegex(pattern), re));
+    auto pieces = [&](std::string const& text) {
+        std::vector<std::string> out;
+        std::vector<uint32_t> const cpts = tokenizer::unicodeCptsFromUtf8(text);
+        std::vector<size_t> const offsets = tokenizer::unicodeRegexSplit(tokenizer::unicodeCollapseText(cpts), re);
+        size_t start = 0;
+        for (size_t len : offsets)
+        {
+            std::string piece;
+            for (size_t i = start; i < start + len; ++i)
+            {
+                piece += tokenizer::unicodeCptToUtf8(cpts[i]);
+            }
+            out.push_back(piece);
+            start += len;
+        }
+        return out;
+    };
+    EXPECT_EQ(pieces("    "), (std::vector<std::string>{"    "}));
+    EXPECT_EQ(pieces(", \\nA"), (std::vector<std::string>{",", " ", "\\nA"}));
+    EXPECT_EQ(pieces("a　b"), (std::vector<std::string>{"a", "　b"}));
+    // Combining marks still join their letters (\p{M}), ASCII whitespace unchanged.
+    EXPECT_EQ(pieces("café x"), (std::vector<std::string>{"café", " x"}));
+    EXPECT_EQ(pieces("a  b"), (std::vector<std::string>{"a", " ", " b"}));
 }
