@@ -206,3 +206,19 @@ def test_expanded_ple_kernel_equals_dilated_conv():
     ref = F.conv1d(F.pad(x, (9, 0)), ple.conv1d.weight, dilation=3, groups=HC * H)
     got = F.conv1d(F.pad(x, (9, 0)), w10, groups=HC * H)
     torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_gdn_output_gate_is_sigmoid_for_qwen4_and_silu_by_default():
+    """Qwen4's gated GDN norm uses output_gate_type (sigmoid); the Qwen3.5 default stays SiLU (regression: the
+    Qwen3.5 SiLU gate in a Qwen4 engine cost 0.25-0.38 nats of top-20 log-prob after one layer)."""
+    from tensorrt_edgellm.config import GdnConfig
+    from tensorrt_edgellm.models.qwen3_5.modeling_qwen3_5_text import GdnMixer
+    from tensorrt_edgellm.models.qwen4.modeling_qwen4 import Qwen4DecoderLayer
+    cfg = _cfg()
+    cfg.qwen4_cfg.update({"output_gate_type": "sigmoid", "hidden_act": "silu"})
+    gc = GdnConfig(num_key_heads=2, num_value_heads=4, key_head_dim=16, value_head_dim=16, conv_kernel=4)
+    z = torch.linspace(-4, 4, 9)
+    assert torch.allclose(GdnMixer(cfg, gc, "x")._output_gate(z), F.silu(z))
+    layer = Qwen4DecoderLayer(cfg, gc, 0, "gdn", has_ple=False)
+    assert layer.linear_attn.output_gate_act == "sigmoid"
+    assert torch.allclose(layer.linear_attn._output_gate(z), torch.sigmoid(z))
