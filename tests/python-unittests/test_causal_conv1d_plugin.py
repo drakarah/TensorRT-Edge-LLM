@@ -675,11 +675,7 @@ def test_qwen4_width10_mtp_verify():
 
 
 def test_width_above_limit_is_rejected():
-    """Widths above the kernel limit (16) must fail at enqueue, not read past the register arrays."""
+    """Widths above the kernel limit (16) are refused when the engine is built (configurePlugin), never at enqueue."""
     cfg = ConvConfig(dim=16, width=17, max_batch=1, max_seq=4, max_state_rows=1)
-    gen = torch.Generator().manual_seed(4300)
-    runner = ConvRunner(cfg)
-    x, weight, bias = _rand(cfg, 1, 4, gen)
-    with pytest.raises(Exception):
-        runner.run(x, weight, bias, torch.zeros(1, 16, 17, dtype=torch.float16, device=DEV),
-                   torch.full((1, ), 4, dtype=torch.int32, device=DEV), phase=1)
+    with pytest.raises((Exception, pytest.fail.Exception)):  # the harness reports an unbuildable engine via pytest.fail
+        ConvRunner(cfg)

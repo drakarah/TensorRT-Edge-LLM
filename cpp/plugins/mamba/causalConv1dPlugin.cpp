@@ -284,6 +284,14 @@ int32_t CausalConv1dPlugin::configurePlugin(DynamicPluginTensorDesc const* in, i
             "causal_conv1d: only FP16 input is supported; got type %d", static_cast<int32_t>(in[kIN_X_IDX].desc.type));
         return -1;
     }
+    // The kernels keep the conv window in registers (at most 16 taps); reject wider kernels at build time instead of
+    // failing inside enqueue (which cannot throw).
+    int32_t const weightWidth = in[kIN_WEIGHT_IDX].desc.dims.nbDims == 3 ? in[kIN_WEIGHT_IDX].desc.dims.d[2] : -1;
+    if (weightWidth < 1 || weightWidth > 16)
+    {
+        LOG_ERROR("causal_conv1d: weight must be [dim, 1, width] with 1 <= width <= 16; got width %d", weightWidth);
+        return -1;
+    }
     if (in[kIN_X_IDX].desc.dims.nbDims != 2 || in[kIN_CONTEXT_LENGTHS_IDX].desc.dims.nbDims != 1
         || in[kIN_QUERY_START_OFFSETS_IDX].desc.dims.nbDims != 1 || in[kIN_STATE_INDICES_IDX].desc.dims.nbDims != 1
         || in[kIN_EXECUTION_PHASE_MARKER_IDX].desc.dims.nbDims != 1
