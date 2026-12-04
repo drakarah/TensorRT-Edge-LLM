@@ -95,6 +95,12 @@ bool VanillaDecoder::decodeStep(DecodingInferenceContext& context)
     {
         mRuntime.preprocess.gemma4Ple->embed(mRuntime.preprocess.idsInput, context.stream);
     }
+    if (mRuntime.preprocess.qwen4Ngram)
+    {
+        mRuntime.preprocess.qwen4Ngram->embed(batch,
+            Qwen4NgramPreprocessor::previousTokens(context.rawBatchedInputIds, context.tokenIds, batch),
+            context.stream);
+    }
     if (mRuntime.preprocess.gemma4Ple)
     {
         mRuntime.preprocess.gemma4Ple->reshapeOutputsTokenMajor(batch.shape.physicalTokens);
@@ -320,6 +326,10 @@ bool VanillaDecoder::captureCudaGraphs(cudaStream_t stream)
         if (mRuntime.preprocess.gemma4Ple)
         {
             mRuntime.preprocess.gemma4Ple->reshapeOutputsTokenMajor(batch.shape.physicalTokens);
+        }
+        if (mRuntime.preprocess.qwen4Ngram)
+        {
+            mRuntime.preprocess.qwen4Ngram->reshapeOutputsTokenMajor(batch.shape.physicalTokens);
         }
         prepareRaggedExecutionBindings(mRuntime.base.pipelineIO, mRuntime.base.sharedResources,
             mRuntime.deployment.base, batch, /*kvCacheIndex=*/0, stream);

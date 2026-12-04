@@ -38,6 +38,9 @@
 #include <cuda_fp16.h>
 #include <stdexcept>
 
+//! Largest conv width the kernels accept (Qwen4's PLE conv, kernel 4 at dilation 3, runs as an undilated width-10 conv).
+constexpr int32_t kCausalConvMaxWidth = 16;
+
 namespace mamba_ssm
 {
 
@@ -265,7 +268,7 @@ __global__ void causalConv1dKernel(T const* __restrict__ x, T const* __restrict_
     }
     float const biasVal = (bias != nullptr) ? conversion::toFloat(bias[dimIdx]) : 0.0F;
 
-    constexpr int32_t kMaxWidth = 8;
+    constexpr int32_t kMaxWidth = kCausalConvMaxWidth;
     float w[kMaxWidth];
     for (int32_t k = 0; k < width && k < kMaxWidth; ++k)
     {
@@ -344,8 +347,8 @@ void invokeCausalConv1d(trt_edgellm::rt::Tensor const& x, trt_edgellm::rt::Tenso
     bool const isContiguous = (x.getStride(2) == 1 && x.getStride(1) == dim && out.getStride(2) == 1
         && out.getStride(1) == dim && weight.getStride(2) == 1);
 
-    ELLM_CHECK(isContiguous && stride == 1 && dilation == 1 && width <= 8,
-        "requires contiguous [B,S,D], stride=1, dilation=1, width<=8.");
+    ELLM_CHECK(isContiguous && stride == 1 && dilation == 1 && width <= kCausalConvMaxWidth,
+        "requires contiguous [B,S,D], stride=1, dilation=1, width<=16.");
     if (initialState.has_value())
     {
         trt_edgellm::rt::Tensor const& state = initialState->get();
@@ -436,6 +439,10 @@ void invokeCausalConv1d(trt_edgellm::rt::Tensor const& x, trt_edgellm::rt::Tenso
         break;
     case 4:
         causalConv1dKernelT<half, 4><<<grid, block, 0, stream>>>(
+            xPtr, wPtr, biasPtr, statePtr, outPtr, seqLen, outSeqLen, dim, padding, clPtr, stateIndicesPtr, stateRows);
+        break;
+    case 10:
+        causalConv1dKernelT<half, 10><<<grid, block, 0, stream>>>(
             xPtr, wPtr, biasPtr, statePtr, outPtr, seqLen, outSeqLen, dim, padding, clPtr, stateIndicesPtr, stateRows);
         break;
     default:
@@ -644,7 +651,7 @@ __global__ void causalConv1dDecodeMTPKernel(T const* convState, T const* newCols
         return;
     }
     int64_t const rowOffset = (static_cast<int64_t>(stateRow) * dim + dimIdx) * width;
-    float state[8]; // Max supported kernel width (compile-time upper bound).
+    float state[kCausalConvMaxWidth]; // Max supported kernel width (compile-time upper bound).
     for (int32_t k = 0; k < width; ++k)
     {
         state[k] = conversion::toFloat(convState[rowOffset + k]);
@@ -654,7 +661,7 @@ __global__ void causalConv1dDecodeMTPKernel(T const* convState, T const* newCols
 
     // Load weight into registers.
     int64_t const wOffset = static_cast<int64_t>(dimIdx) * width;
-    float w[8];
+    float w[kCausalConvMaxWidth];
     for (int32_t k = 0; k < width; ++k)
     {
         w[k] = conversion::toFloat(weight[wOffset + k]);
@@ -700,7 +707,7 @@ void invokeCausalConv1dDecodeMTP(trt_edgellm::rt::Tensor const& convState, trt_e
     int32_t const dim = static_cast<int32_t>(convState.getShape()[1]);
     int32_t const width = static_cast<int32_t>(convState.getShape()[2]);
 
-    ELLM_CHECK(width <= 8, "kernel_size > 8 not supported.");
+    ELLM_CHECK(width <= kCausalConvMaxWidth, "kernel_size > 16 not supported.");
     ELLM_CHECK(convState.getDataType() == nvinfer1::DataType::kHALF && weight.getDataType() == nvinfer1::DataType::kHALF
             && out.getDataType() == nvinfer1::DataType::kHALF,
         "only FP16 (half) is supported.");
@@ -864,7 +871,7 @@ __global__ void causalConv1dDecodeDDTreeKernel(T const* __restrict__ convState, 
     bool const isValidChild = nodeIdx > 0 && parentIdx >= 0 && parentIdx < nodeIdx && depth > 0;
     bool const isValidNode = isRoot || isValidChild;
 
-    float state[8];
+    float state[kCausalConvMaxWidth];
     if (!isValidNode)
     {
         for (int32_t k = 0; k < width; ++k)
@@ -882,7 +889,7 @@ __global__ void causalConv1dDecodeDDTreeKernel(T const* __restrict__ convState, 
         return;
     }
 
-    int32_t pathNodes[8];
+    int32_t pathNodes[kCausalConvMaxWidth];
     int32_t pathLen{0};
     // The conv window only depends on the latest `width` tokens.  For deeper
     // tree nodes, truncate from the root side and keep the most recent path.
@@ -944,7 +951,7 @@ void invokeCausalConv1dDecodeDDTree(trt_edgellm::rt::Tensor const& convState, tr
     int32_t const width = static_cast<int32_t>(convState.getShape()[2]);
     int32_t const verifySeq = static_cast<int32_t>(newCols.getShape()[1]);
 
-    ELLM_CHECK(width <= 8, "kernel_size > 8 not supported.");
+    ELLM_CHECK(width <= kCausalConvMaxWidth, "kernel_size > 16 not supported.");
     ELLM_CHECK(convState.getDataType() == nvinfer1::DataType::kHALF
             && newCols.getDataType() == nvinfer1::DataType::kHALF && weight.getDataType() == nvinfer1::DataType::kHALF
             && out.getDataType() == nvinfer1::DataType::kHALF && convStateOut.getDataType() == nvinfer1::DataType::kHALF

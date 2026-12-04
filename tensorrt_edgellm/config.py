@@ -878,6 +878,9 @@ class ModelConfig:
     # Note: the C++ Int4MoePlugin hardcodes renormalize=true, so this field
     # currently serves as documentation of the HF config value.
     norm_topk_prob: bool = True
+    # Qwen4 (qwen4_moe_text): hyper-connection and n-gram PLE fields (hc_count, hc_lowrank, ple_layer_ids,
+    # ple_embed_dim, ple_conv_kernel_size, ngram_size, heads_per_ngram, indexer_*), None for other models.
+    qwen4_cfg: Optional[Dict[str, Any]] = None
     # Runtime vocabulary reduction. ``vocab_size`` remains the original
     # tokenizer/embedding size; this field is only the exported logits size.
     reduced_vocab_size: Optional[int] = None
@@ -1460,6 +1463,7 @@ class ModelConfig:
             decoder_sparse_step=decoder_sparse_step,
             mlp_only_layers=mlp_only_layers,
             norm_topk_prob=norm_topk_prob,
+            qwen4_cfg=_parse_qwen4_cfg(llm_dict, model_type),
             hidden_size_per_layer_input=int(
                 llm_dict.get("hidden_size_per_layer_input", 0) or 0),
             vocab_size_per_layer_input=int(
@@ -2178,6 +2182,18 @@ def _detect_mamba_conv_dim(model_dir: str) -> int:
     except (OSError, KeyError, ImportError):
         pass
     return 0
+
+
+_QWEN4_CFG_KEYS = ("hc_count", "hc_lowrank", "ple_layer_ids", "ple_embed_dim", "ple_conv_kernel_size", "ngram_size",
+                   "heads_per_ngram", "split_ngram_parts", "ngram_vocab_size_base", "indexer_n_heads",
+                   "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio")
+
+
+def _parse_qwen4_cfg(config: dict, model_type: str) -> Optional[Dict[str, Any]]:
+    """Qwen4 hyper-connection / PLE / indexer fields, or None for other model types."""
+    if not str(model_type).startswith("qwen4"):
+        return None
+    return {k: config[k] for k in _QWEN4_CFG_KEYS if k in config}
 
 
 def _parse_gdn_cfg(config: dict,

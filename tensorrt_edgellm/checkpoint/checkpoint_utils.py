@@ -683,6 +683,22 @@ def build_runtime_llm_config_dict(
         out["layer_types"] = normalized_layer_types
         out["kv_layer_configs"] = kv_layer_configs
 
+    # Qwen4: the PLE depthwise conv keeps its state in one extra recurrent-layer slot (conv_state_{Ng}, no recurrent
+    # binding) after the GDN layers; all conv states share the uniform width set by Qwen4CausalLM.post_load_finalize.
+    # The runtime n-gram preprocessor reads the hash parameters and table location from ``qwen4_ngram``.
+    q4 = getattr(config, "qwen4_cfg", None)
+    if q4 and config.gdn_cfg is not None and "layer_types" in out:
+        out["num_linear_attn_layers"] = config.num_gdn_layers + 1
+        out["conv_kernel"] = config.gdn_cfg.conv_kernel
+        out["layer_types"] = list(out["layer_types"]) + ["mamba"]
+        out["kv_layer_configs"] = list(out["kv_layer_configs"]) + [None]
+        out["qwen4_ngram"] = {
+            "ple_embed_dim": q4.get("ple_embed_dim"),
+            "ngram_size": q4.get("ngram_size"),
+            "heads_per_ngram": q4.get("heads_per_ngram"),
+            "ple_layer_ids": q4.get("ple_layer_ids"),
+        }
+
     if config.is_eagle3_draft:
         draft_vocab = config.draft_vocab_size or config.vocab_size
         target_hidden = config.eagle3_target_hidden_size

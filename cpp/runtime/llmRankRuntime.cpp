@@ -589,6 +589,18 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
         mGemma4Ple = std::make_unique<Gemma4EmbeddingPreprocessor>(std::filesystem::path(engineDir), mDeployment.base,
             mMaxRuntimeBatchSize, maxPleSeqLen, mBaseTensorMap, stream, std::move(pleEmbedding));
     }
+    if (mBaseExecutor->hasIOTensor(Qwen4NgramPreprocessor::kInputName))
+    {
+        // Qwen4: the engine's ngram_embeds input is fed from the FP8 n-gram table on disk; the descriptor sits in
+        // the engine directory (EDGELLM_QWEN4_NGRAM overrides the path).
+        char const* override = std::getenv("EDGELLM_QWEN4_NGRAM");
+        std::filesystem::path const descriptor = override != nullptr
+            ? std::filesystem::path(override)
+            : std::filesystem::path(engineDir) / Qwen4NgramPreprocessor::kDescriptorFileName;
+        int32_t const maxSeqLen = std::max(maxInputLength, std::max(1, mDeployment.base.maxVerifyTreeSize));
+        mQwen4Ngram = std::make_unique<Qwen4NgramPreprocessor>(
+            descriptor, static_cast<int64_t>(mMaxRuntimeBatchSize) * maxSeqLen, mBaseTensorMap);
+    }
     LOG_INFO("Runtime tensors successfully allocated.");
 
     // -----------------------------------------------------------------------
@@ -841,7 +853,7 @@ void LLMRankRuntime::buildDecodingRuntimeContext()
             return captureBaseGraphWithLoraFanout(dims, stream);
         }};
     PreprocessResources preprocessResources{
-        *mStepPreparer, *mEmbeddingPre, mEmbedding, mIdsInput, mDeepstack.get(), mGemma4Ple.get()};
+        *mStepPreparer, *mEmbeddingPre, mEmbedding, mIdsInput, mDeepstack.get(), mGemma4Ple.get(), mQwen4Ngram.get()};
     SamplingBuffers sampling{mSamplingWorkspace, mSamplingIndices, mSamplingScores, mBaseVocabMappingTable,
         mHostDecoderTokenIds, mHostSelectedTokenIds, mHostOutputSpaceIds, mSamplingUniforms, mHostSamplingUniforms,
         mPresenceSeen};
@@ -4127,6 +4139,12 @@ bool LLMRankRuntime::runBaseModelPrefill(
     if (mGemma4Ple)
     {
         mGemma4Ple->embed(mIdsInput, context.stream);
+    }
+    if (mQwen4Ngram)
+    {
+        mQwen4Ngram->embed(
+            batch, Qwen4NgramPreprocessor::previousTokens(context.rawBatchedInputIds, context.tokenIds, batch),
+            context.stream);
     }
 
     // Visual-token pruning compacts the assembled embeddings before the engine runs, pruning each

@@ -585,3 +585,101 @@ def test_batch_invariance():
         assert_close(f"conv-batch-inv.y[{new_i}]", out0[orig, :L],
                      out1[new_i, :L])
     assert_close("conv-batch-inv.state", st0[pcpu], st1)
+
+
+# --------------------------------------------------------------------------- #
+# Qwen4 PLE conv: depthwise kernel 4 at dilation 3, run as an undilated width-10
+# conv with taps 0, 3, 6, 9 (the hybrid cache keeps one conv width for all state
+# layers, so the GDN convs share width 10 with zero-padded left taps).
+# --------------------------------------------------------------------------- #
+def _qwen4_expand(w4: torch.Tensor, dilation: int = 3) -> torch.Tensor:
+    """[C,1,4] dilated kernel -> [C,1,10] undilated kernel."""
+    out = torch.zeros(w4.shape[0], 1, (w4.shape[-1] - 1) * dilation + 1, dtype=w4.dtype, device=w4.device)
+    out[:, :, ::dilation] = w4
+    return out
+
+
+def _dilated_ref(x: torch.Tensor, w4: torch.Tensor, history: torch.Tensor):
+    """torch dilated causal conv over [history | x]; x [S,C], history [9,C] -> y [S,C] (fp32)."""
+    seq = torch.cat([history.float(), x.float()], dim=0).t().unsqueeze(0)  # [1,C,9+S]
+    y = torch.nn.functional.conv1d(seq, w4.float(), dilation=3, groups=w4.shape[0])  # [1,C,S]
+    return y[0].t()
+
+
+@pytest.mark.parametrize("split", [0, 1, 5, 9, 10, 17])
+def test_qwen4_width10_chunked_prefill_and_decode(split):
+    """Width 10 equals the dilated kernel-4 conv for a prompt split into two prefill chunks plus 3 decode steps,
+    with the state carried through the resident pool (non-identity slot)."""
+    cfg = ConvConfig(dim=64, width=10, max_batch=1, max_seq=32, max_state_rows=3)
+    gen = torch.Generator().manual_seed(4000 + split)
+    runner = ConvRunner(cfg)
+    total = 20
+    x = (torch.randn(total + 3, cfg.dim, generator=gen) * 0.5).to(torch.float16).to(DEV)
+    w4 = (torch.randn(cfg.dim, 1, 4, generator=gen) * 0.3).to(torch.float16).to(DEV)
+    w10 = _qwen4_expand(w4)
+    bias = torch.zeros(cfg.dim, dtype=torch.float16, device=DEV)
+    pool = torch.zeros(3, cfg.dim, 10, dtype=torch.float16, device=DEV)
+    pool[0].fill_(float("nan"))  # another slot's garbage must not leak in
+    slot = torch.tensor([2], dtype=torch.int32, device=DEV)
+    outs = []
+    pieces = [(0, split), (split, total)] if split > 0 else [(0, total)]
+    for b, e in pieces:
+        n = e - b
+        y, _, _ = runner.run(x[b:e].unsqueeze(0), w10, bias, pool, torch.tensor([n], dtype=torch.int32, device=DEV),
+                             phase=1, state_indices=slot)
+        outs.append(y[0])
+    for t in range(total, total + 3):
+        y, _, _ = runner.run(x[t:t + 1].unsqueeze(0), w10, bias, pool, torch.ones(1, dtype=torch.int32, device=DEV),
+                             phase=3, state_indices=slot)
+        outs.append(y[0])
+    got = torch.cat(outs, dim=0)
+    ref = _dilated_ref(x, w4, torch.zeros(9, cfg.dim, device=DEV))
+    assert torch.isfinite(got).all(), "NaN from a foreign slot leaked into the output"
+    assert_close("qwen4 width-10 conv", ref, got, 2e-2, 2e-2)
+    # The resident slot holds the last 10 inputs.
+    assert_close("qwen4 conv state", x[total + 3 - 10:total + 3].t(), pool[2], 1e-3, 1e-3)
+
+
+def test_qwen4_gdn_left_padded_width10_equals_width4():
+    """A width-4 GDN conv zero-padded on the left to width 10 gives the width-4 result and state tail."""
+    gen = torch.Generator().manual_seed(4100)
+    dim, seq = 64, 12
+    x = (torch.randn(1, seq, dim, generator=gen) * 0.5).to(torch.float16).to(DEV)
+    w4 = (torch.randn(dim, 1, 4, generator=gen) * 0.3).to(torch.float16).to(DEV)
+    bias = (torch.randn(dim, generator=gen) * 0.1).to(torch.float16).to(DEV)
+    w10 = torch.nn.functional.pad(w4, (6, 0))
+    r4 = ConvRunner(ConvConfig(dim=dim, width=4, max_batch=1, max_seq=16, max_state_rows=1))
+    r10 = ConvRunner(ConvConfig(dim=dim, width=10, max_batch=1, max_seq=16, max_state_rows=1))
+    lens = torch.tensor([seq], dtype=torch.int32, device=DEV)
+    y4, s4, _ = r4.run(x, w4, bias, torch.zeros(1, dim, 4, dtype=torch.float16, device=DEV), lens, phase=1)
+    y10, s10, _ = r10.run(x, w10, bias, torch.zeros(1, dim, 10, dtype=torch.float16, device=DEV), lens, phase=1)
+    assert_close("padded width-10 output", y4.float(), y10.float(), 1e-3, 1e-3)
+    assert torch.equal(s4[0], s10[0, :, 6:])
+
+
+def test_qwen4_width10_mtp_verify():
+    """MTP verify (phase 5) at width 10: per-token outputs and checkpoints, resident state untouched."""
+    cfg = ConvConfig(dim=32, width=10, max_batch=2, max_seq=4, max_state_rows=4)
+    gen = torch.Generator().manual_seed(4200)
+    runner = ConvRunner(cfg, use_mtp=True)
+    x, weight, bias = _rand(cfg, 2, 4, gen)
+    pool = (torch.randn(4, cfg.dim, cfg.width, generator=gen) * 0.2).to(dtype=torch.float16, device=DEV)
+    before = pool.clone()
+    idx = torch.tensor([3, 1], dtype=torch.int32, device=DEV)
+    out, state_out, inter = runner.run(x, weight, bias, pool, torch.full((2, ), 4, dtype=torch.int32, device=DEV),
+                                       phase=5, state_indices=idx)
+    ey, ei = _decode_steps_ref(x, weight, bias, before.index_select(0, idx.to(torch.int64)))
+    assert torch.equal(pool, before)
+    assert_close("w10 mtp output", ey, out, 2e-2, 2e-2)
+    assert_close("w10 mtp checkpoints", ei, inter, 2e-2, 2e-2)
+
+
+def test_width_above_limit_is_rejected():
+    """Widths above the kernel limit (16) must fail at enqueue, not read past the register arrays."""
+    cfg = ConvConfig(dim=16, width=17, max_batch=1, max_seq=4, max_state_rows=1)
+    gen = torch.Generator().manual_seed(4300)
+    runner = ConvRunner(cfg)
+    x, weight, bias = _rand(cfg, 1, 4, gen)
+    with pytest.raises(Exception):
+        runner.run(x, weight, bias, torch.zeros(1, 16, 17, dtype=torch.float16, device=DEV),
+                   torch.full((1, ), 4, dtype=torch.int32, device=DEV), phase=1)

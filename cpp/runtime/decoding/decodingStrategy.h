@@ -26,6 +26,7 @@
 #include "runtime/llmRuntimeUtils.h"
 #include "runtime/preprocess/embeddingPreprocessor.h"
 #include "runtime/preprocess/gemma4EmbeddingPreprocessor.h"
+#include "runtime/preprocess/qwen4NgramPreprocessor.h"
 #include "runtime/preprocess/stepPreparer.h"
 #include "runtime/state/decodingInferenceContext.h"
 #include "runtime/state/pipelineIO.h"
@@ -139,6 +140,7 @@ struct PreprocessResources
     Tensor& idsInput;
     DeepstackBinding* deepstack;
     Gemma4EmbeddingPreprocessor* gemma4Ple;
+    Qwen4NgramPreprocessor* qwen4Ngram{nullptr}; //!< Qwen4 hashed n-gram rows (engine input ngram_embeds)
 };
 
 struct DecodingRuntimeContext

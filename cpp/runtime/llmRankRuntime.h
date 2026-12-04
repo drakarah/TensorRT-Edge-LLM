@@ -43,6 +43,7 @@
 #include "runtime/multiDevice/parallelConfig.h"
 #include "runtime/preprocess/embeddingPreprocessor.h"
 #include "runtime/preprocess/gemma4EmbeddingPreprocessor.h"
+#include "runtime/preprocess/qwen4NgramPreprocessor.h"
 #include "runtime/preprocess/stepPreparer.h"
 #include "runtime/preprocess/visualTokenPruner.h"
 #include "runtime/state/contextCache/contextCacheConfig.h"
@@ -596,6 +597,7 @@ private:
     std::unique_ptr<EmbeddingPreprocessor> mEmbeddingPre;    //!< Embedding-lookup preprocessor
     std::unique_ptr<VisualTokenPruner> mVisualPruner;        //!< Visual-token pruner (optional)
     std::unique_ptr<Gemma4EmbeddingPreprocessor> mGemma4Ple; //!< Gemma4 PLE token-identity preprocessor
+    std::unique_ptr<Qwen4NgramPreprocessor> mQwen4Ngram;     //!< Qwen4 hashed n-gram rows (engine input ngram_embeds)
     //! Base-engine deepstack binding (nullptr when the base engine was built
     //! without deepstack features). Swaps between `io.deepstackEmbeds[i]`
     //! (prefill) and the shared `zeroDeepstackBroadcast` (all other phases).
