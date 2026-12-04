@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <cuda_fp16.h>
 #include <fcntl.h>
 #include <fstream>
@@ -307,7 +308,9 @@ void Qwen4NgramPreprocessor::embed(
     }
     else
     {
+        // A failed read must surface as an exception on the calling thread, never std::terminate in a worker.
         std::vector<std::thread> pool;
+        std::vector<std::exception_ptr> errors(static_cast<size_t>(threads));
         int64_t const chunk = (physicalTokens + threads - 1) / threads;
         for (int64_t i = 0; i < threads; ++i)
         {
@@ -315,12 +318,28 @@ void Qwen4NgramPreprocessor::embed(
             int64_t const e = std::min(physicalTokens, b + chunk);
             if (b < e)
             {
-                pool.emplace_back(work, b, e);
+                pool.emplace_back([&work, &errors, i, b, e]() {
+                    try
+                    {
+                        work(b, e);
+                    }
+                    catch (...)
+                    {
+                        errors[static_cast<size_t>(i)] = std::current_exception();
+                    }
+                });
             }
         }
         for (auto& th : pool)
         {
             th.join();
+        }
+        for (auto const& err : errors)
+        {
+            if (err)
+            {
+                std::rethrow_exception(err);
+            }
         }
     }
     CUDA_CHECK(cudaMemcpyAsync(mDeviceBuffer.rawPointer(), host,

@@ -369,4 +369,26 @@ TEST_F(Qwen4NgramTest, EmbedUploadsRowsAndZeroPadding)
     CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
+TEST_F(Qwen4NgramTest, ParallelGatherErrorPropagatesToCaller)
+{
+    // A large step uses worker threads; a truncated table file must raise on the caller, not abort the process.
+    auto pre = make(256);
+    std::filesystem::resize_file(mDir / "b.bin", 10);
+    RaggedExecutionBatch batch;
+    batch.hostTokenIds = Tensor({256}, DeviceType::kCPU, nvinfer1::DataType::kINT32, "ids");
+    int32_t* ids = batch.hostTokenIds.dataPointer<int32_t>();
+    for (int i = 0; i < 256; ++i)
+    {
+        ids[i] = 1000 + i * 37;
+    }
+    batch.queryStartOffsets = {0, 256};
+    batch.queryLengths = {256};
+    batch.pastLengths = {0};
+    batch.shape.physicalTokens = 256;
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    EXPECT_THROW(pre->embed(batch, {{-1, -1}}, stream), std::exception);
+    CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
 } // namespace
