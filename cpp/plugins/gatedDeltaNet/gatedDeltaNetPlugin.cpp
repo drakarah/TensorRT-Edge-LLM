@@ -730,11 +730,7 @@ int32_t GatedDeltaNetPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
     }
 #endif
 
-    // Linear MTP verify reads the resident pool rows directly and never writes them (the accepted step's
-    // intermediate state is committed by the runtime), so it needs no transactional copy of the state.
-    // The DDTree verify reads the resident pool row itself (gdnTreeVerifyChunk takes the state indices), so it needs
-    // no transactional copy of the state: the gather it used to run cost 3.3 ms per round on Qwen3.8-27B.
-    if ((verifyActive && !mtpActive && !ddtreeActive) || diffusionDenoise)
+    if (verifyActive || diffusionDenoise)
     {
         if (workspace == nullptr)
         {
