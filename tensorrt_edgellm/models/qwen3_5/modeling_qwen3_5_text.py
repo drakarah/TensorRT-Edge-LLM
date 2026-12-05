@@ -240,18 +240,12 @@ class GdnMixer(nn.Module):
 
         self.num_k_heads = gc.num_key_heads
         self.num_v_heads = gc.num_value_heads
-        # Activation of the gated output norm (norm(x) * act(z)): SiLU for Qwen3.5; Qwen4 uses sigmoid
-        # (config output_gate_type), set by the Qwen4 model class.
-        self.output_gate_act = "silu"
         self.k_dim = gc.key_head_dim
         self.v_dim = gc.value_head_dim
         self.key_dim = gc.key_dim
         self.value_dim = gc.value_dim
         self.conv_dim = gc.conv_dim
         self.conv_kernel = gc.conv_kernel
-
-    def _output_gate(self, z: torch.Tensor) -> torch.Tensor:
-        return torch.sigmoid(z) if self.output_gate_act == "sigmoid" else F.silu(z)
 
     def tp_split_dim(self, attr: str) -> Optional[int]:
         """Shard per-value-head state parameters under TP."""

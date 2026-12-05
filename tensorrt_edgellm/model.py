@@ -1011,7 +1011,7 @@ class AutoModel:
             from .models.qwen3_5 import fuse_gdn_input_projections
             fuse_gdn_input_projections(model)
 
-        # Model-specific post-load step (Qwen4: uniform conv-state width, expanded PLE kernel).
+        # Model-specific post-load step (fork; qwen4_exp: build the HC mixer plugin operands).
         post_load_finalize = getattr(model, "post_load_finalize", None)
         if callable(post_load_finalize):
             post_load_finalize()

@@ -115,7 +115,6 @@ register_model("qwen3_5_moe_text", Qwen3_5MoeCausalLM,
                standard_attention_scale)
 register_model("qwen3_5_moe", Qwen3_5MoeCausalLM, standard_attention_scale)
 register_model("qwen3_moe", Qwen3MoeCausalLM, standard_attention_scale)
-# Qwen4-35B-A3B: hybrid GDN/attention MoE with hyper-connections and the n-gram PLE.
 register_model("NemotronH_Nano_VL_V2", NemotronHCausalLM,
                standard_attention_scale)
 register_model("NemotronH_Nano_Omni_Reasoning_V3", NemotronHCausalLM,
