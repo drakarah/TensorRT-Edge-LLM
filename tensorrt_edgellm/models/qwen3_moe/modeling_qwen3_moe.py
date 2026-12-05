@@ -322,7 +322,11 @@ class Qwen3SparseMoeBlock(nn.Module):
         # with placeholders and checkpoint/int4_moe_stream.py writes the real tensors after the ONNX export.
         from ...checkpoint import int4_moe_stream
         layer_match = re.search(r"layers\.(\d+)", module_prefix or "")
-        self._stream_int4_experts = (int4_moe_stream.stream_requested() and layer_match is not None
+        # Only the base decoder's layers stream: the sidecar is written from the base export's plugin nodes, so an MTP
+        # draft's expert bank (mtp.layers.N.mlp, one layer) would keep its placeholders. The draft loads its experts.
+        is_mtp_draft = (bool(getattr(config, "is_mtp_draft", False))
+                        or re.search(r"(^|\.)mtp\.", module_prefix or "") is not None)
+        self._stream_int4_experts = (int4_moe_stream.stream_requested() and layer_match is not None and not is_mtp_draft
                                      and not (self._use_nvfp4_moe or self._use_nvfp4_a16_moe or self._use_fp16_moe))
         if self._stream_int4_experts:
             self.experts = nn.ModuleList()
