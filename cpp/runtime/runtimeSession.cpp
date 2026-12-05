@@ -488,6 +488,18 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     ELLM_CHECK(!exclusive || idle(), "admit: this request is admitted only into an empty session.");
 
     intent.seed.maxGenerateLength = generateBudgetFor(request, promptLength, *batchWide.strategy);
+    // Fork: map an on-demand KV pool (EDGELLM_KV_INITIAL_TOKENS; single-slot engines only) before anything is
+    // reserved, and keep the generation inside what could be mapped. Throws EDGELLM_INPUT_TOO_LONG when not even the
+    // prompt fits.
+    {
+        DecodingKvHeadroom const headroom = batchWide.strategy->kvHeadroom().plain;
+        int32_t const kvLimit = mRuntime.ensureKvForRequest(promptLength, intent.seed.maxGenerateLength, headroom);
+        int64_t const room = static_cast<int64_t>(kvLimit) - promptLength - headroom.baseExtraTokens;
+        if (room < intent.seed.maxGenerateLength)
+        {
+            intent.seed.maxGenerateLength = static_cast<int32_t>(std::max<int64_t>(room, 1));
+        }
+    }
     // A speculative decoder that verifies greedily runs greedy whatever the request asked, and a
     // lossless one keeps the request's sampling -- beginGeneration's rule.
     if (batchWide.strategy->isSpeculative() && !batchWide.strategy->capabilities().supportsLosslessSampling)
