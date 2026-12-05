@@ -3075,6 +3075,67 @@ ReasoningBudget LLMRankRuntime::makeReasoningBudget(LLMGenerationRequest const& 
     return ReasoningBudget({startId}, {{endId}}, std::move(forced), request.reasoningBudgetTokens, mTokenEndsUtf8);
 }
 
+bool LLMRankRuntime::canChunkPrefill(
+    DecodingInferenceContext const& context, DecodingStrategy const& strategy) const noexcept
+{
+    // Fork (dropped in the 0.12.1 merge as if upstream's IFB prompt chunking covered it; it does not: upstream refuses
+    // any prompt longer than maxInputLen). A later pass continues from the KV and the recurrent/conv state the earlier
+    // one left in the resident slot, exactly like upstream's two-chunk hybrid-spec prefill. Plain decoding, one
+    // sequence, no context-cache / bounded-SWA request, no media in the prompt (media embeddings are spliced per pass
+    // by absolute index). EDGELLM_CHUNKED_PREFILL=0 restores the refusal.
+    static bool const enabled = [] {
+        char const* value = std::getenv("EDGELLM_CHUNKED_PREFILL");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (!enabled || context.activeBatchSize != 1 || strategy.isSpeculative() || mContextCache != nullptr
+        || mBoundedSwaKVPageManager != nullptr || mDeployment.base.isDiffusionBackbone
+        || context.rawBatchedInputIds.empty())
+    {
+        return false;
+    }
+    std::vector<int32_t> const media = mediaTokenIds();
+    std::vector<int32_t> const& prompt = context.rawBatchedInputIds[0];
+    return std::none_of(prompt.begin(), prompt.end(),
+        [&media](int32_t token) { return std::find(media.begin(), media.end(), token) != media.end(); });
+}
+
+bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& context)
+{
+    std::vector<int32_t> const completeSuffix = context.tokenIds[0];
+    int32_t const suffixLength = context.effectivePrefillLengths[0];
+    int32_t const maxPassLength = mDeployment.base.maxSupportedInputLength;
+    ELLM_CHECK(maxPassLength > 0 && suffixLength <= static_cast<int32_t>(completeSuffix.size()),
+        "Chunked prefill: invalid suffix or max input length");
+    LOG_INFO("Chunked prefill: %d tokens in passes of at most %d", suffixLength, maxPassLength);
+    int32_t begin = 0;
+    for (int32_t length = 0; begin < suffixLength; begin += length)
+    {
+        length = std::min(maxPassLength, suffixLength - begin);
+        // A one-token last pass would be a decode-shaped prefill: shorten this pass so the last one has two tokens.
+        if (maxPassLength > 2 && suffixLength - begin - length == 1)
+        {
+            --length;
+        }
+        bool const lastPass = begin + length == suffixLength;
+        context.tokenIds[0].assign(completeSuffix.begin() + begin, completeSuffix.begin() + begin + length);
+        context.effectivePrefillLengths[0] = length;
+        if (!runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/lastPass))
+        {
+            return false;
+        }
+        if (!lastPass)
+        {
+            // The next pass restages the shared pinned token buffer.
+            CUDA_CHECK(cudaStreamSynchronize(context.stream));
+        }
+    }
+    int32_t const sampledToken = context.tokenIds[0].back();
+    context.tokenIds[0] = completeSuffix;
+    context.tokenIds[0].push_back(sampledToken);
+    context.effectivePrefillLengths[0] = suffixLength;
+    return true;
+}
+
 int32_t LLMRankRuntime::ensureKvForRequest(
     int32_t longestInput, int32_t maxGenerateLength, DecodingKvHeadroom const& kvHeadroom)
 {
@@ -3684,6 +3745,11 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
         LOG_DEBUG("hybridSpecMediaReuse: mediaTailLength=%d inputLen=%zu imageTokenId=%d mediaTokenIds.size=%zu",
             mediaTailLength, context.rawBatchedInputIds[0].size(), mDeployment.base.imageTokenId, mediaTokens.size());
         prefillStatus = runHybridSpecPrefill(context, decodingStrategy, *managedRequest);
+    }
+    else if (context.effectivePrefillLengths[0] > mDeployment.base.maxSupportedInputLength
+        && canChunkPrefill(context, decodingStrategy))
+    {
+        prefillStatus = runChunkedBaseModelPrefill(context);
     }
     else
     {
@@ -5742,7 +5808,8 @@ bool LLMRankRuntime::setUpForPrefillExecution(DecodingInferenceContext& context,
 
     int32_t const maxInputLength
         = *std::max_element(context.effectivePrefillLengths.begin(), context.effectivePrefillLengths.end());
-    if (maxInputLength > mDeployment.base.maxSupportedInputLength)
+    // Fork: a prompt longer than one pass is prefilled in passes (runChunkedBaseModelPrefill) where supported.
+    if (maxInputLength > mDeployment.base.maxSupportedInputLength && !canChunkPrefill(context, strategy))
     {
         LOG_ERROR(
             "Prefill length after context reuse (%d) exceeds engine max input length (%d). "
