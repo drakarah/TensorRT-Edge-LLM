@@ -60,6 +60,8 @@ lm_head.weight
 import logging
 from typing import List, Tuple
 
+import re
+
 import torch
 import torch.nn as nn
 
@@ -235,7 +237,19 @@ class Qwen3SparseMoeBlock(nn.Module):
         self.io_dtype = _NVFP4_MOE_IO_DTYPE_FP16
         self.max_routed_rows = _NVFP4_MOE_MAX_ROUTED_ROWS_AUTO
         self.gate = Qwen3MoERouter(config)
-        self.experts = Qwen3MoEExperts(config)
+        # Streamed INT4 experts (EDGELLM_STREAM_INT4_MOE=1, GPTQ INT4 only): no per-expert modules; the plugin is traced
+        # with placeholders and checkpoint/int4_moe_stream.py writes the real tensors after the ONNX export.
+        from ...checkpoint import int4_moe_stream
+        layer_match = re.search(r"layers\.(\d+)", module_prefix or "")
+        self._stream_int4_experts = (int4_moe_stream.stream_requested() and layer_match is not None
+                                     and not (self._use_nvfp4_moe or self._use_nvfp4_a16_moe or self._use_fp16_moe))
+        if self._stream_int4_experts:
+            self.experts = nn.ModuleList()
+            layer = int(layer_match.group(1))
+            for slot, name in enumerate(int4_moe_stream.SLOTS):
+                self.register_buffer(name, int4_moe_stream.placeholder(layer, slot))
+        else:
+            self.experts = Qwen3MoEExperts(config)
         if self._use_nvfp4_a16_moe:
             # Routed experts are stacked into Nvfp4A16MoePlugin; keep the
             # dense Marlin repack from consuming their raw buffers.
@@ -286,6 +300,11 @@ class Qwen3SparseMoeBlock(nn.Module):
         regular GPTQ repacking.  After extraction, per-expert ``qweight``
         buffers are set to ``None`` so ``_repack_gptq_weights`` skips them.
         """
+        if getattr(self, "_stream_int4_experts", False):
+            # Router only; the expert tensors are streamed into the sidecar after the export.
+            self.gate_linear = nn.Linear(self.hidden_size, self.num_experts, bias=False, dtype=torch.float16)
+            self.gate_linear.weight.data = self.gate.weight.data
+            return
         if self._use_fp16_moe:
             self._prepare_fp16_moe_weights()
             return

@@ -132,13 +132,19 @@ class Qwen4HyperMixer(nn.Module):
                              self.input_mix_weight_up.weight.detach().to(torch.float16).t().contiguous(),
                              persistent=False)
         self.use_plugin = True
+        # The plugin operands are copies: drop the original linears (~0.7 GB for 81 mixers; the full-model ONNX export
+        # was OOM-killed at 29.7 GB RSS on the 30 GB Orin with them kept).
+        self.has_inject = self.block_inject_weight is not None
+        self.input_mix_weight_down = None
+        self.input_mix_weight_up = None
+        self.block_inject_weight = None
 
     def forward(self, x: torch.Tensor):
         """x [T, 4H] -> (mixed [T, H], injection [T, 4] or None)."""
         if getattr(self, "use_plugin", False):
             from ..ops import qwen4_hc_mixer, qwen4_hc_mixer_final
             eps = float(self.hc_norm.eps)
-            if self.block_inject_weight is None:
+            if not self.has_inject:
                 return qwen4_hc_mixer_final(x, self.plugin_norm_weight, self.plugin_down_inj, self.plugin_up_t,
                                             self.hc, self.hidden, self.plugin_up_t.shape[0], eps), None
             return qwen4_hc_mixer(x, self.plugin_norm_weight, self.plugin_down_inj, self.plugin_up_t, self.hc,
@@ -444,6 +450,21 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
         return logits, present_kv, present_conv, present_rec, ple_conv_out
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def should_skip_checkpoint_key(key: str) -> bool:
+        """With EDGELLM_STREAM_INT4_MOE=1 the routed experts never enter the torch model (streamed at export)."""
+        from ...checkpoint import int4_moe_stream
+        return int4_moe_stream.stream_requested() and int4_moe_stream.EXPERT_KEY.search(key) is not None
+
+    def externalize_streamed_weights(self, onnx_path: str, model_dir: str) -> list:
+        """Post-ONNX hook: rewire the INT4 MoE placeholders and stream the experts into the sidecar."""
+        from ...checkpoint import int4_moe_stream
+        if not int4_moe_stream.stream_requested():
+            return []
+        return int4_moe_stream.externalize_int4_moe_streamed(
+            onnx_path, model_dir, "model.language_model.", self.config.quant.group_size,
+            self.config.quant.gptq_zero_point_offset)
+
     def has_ple(self) -> bool:
         return any(layer.ple is not None for layer in self.model.layers)
 
