@@ -59,16 +59,16 @@ AcceptResult run(std::vector<float> const& probs, std::vector<int32_t> const& id
         }
         valid.push_back(kNodes);
     }
-    rt::Tensor probsT({batch, kNodes, kK}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
-    rt::Tensor idsT({batch, kNodes, kK}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor tokT({batch, kNodes}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor parT({batch, kNodes}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor validT({batch}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor uniT({batch, 2 * kProposalLen + 1}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
-    rt::Tensor remT({batch}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor accIds({batch, kProposalLen + 1}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor accIdx({batch, kProposalLen + 1}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor accLen({batch}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+    rt::Tensor probsT({batch, kNodes, kK}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+    rt::Tensor idsT({batch, kNodes, kK}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor tokT({batch, kNodes}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor parT({batch, kNodes}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor validT({batch}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor uniT({batch, 2 * kProposalLen + 1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+    rt::Tensor remT({batch}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor accIds({batch, kProposalLen + 1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor accIdx({batch, kProposalLen + 1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor accLen({batch}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     copyHostToDevice(probsT, probs);
     copyHostToDevice(idsT, ids);
     copyHostToDevice(tokT, treeTokens);

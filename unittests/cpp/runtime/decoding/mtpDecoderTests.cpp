@@ -380,7 +380,7 @@ TEST_F(MtpLookupTest, RepeatedOutputGetsAWiderVerifyWindowAndSkipsTheDraftPropos
     EXPECT_LT(on.draftProposalForwards, off.draftProposalForwards);
     // The output is exactly as long as requested and made of the one token the engines emit.
     ASSERT_EQ(on.response.outputIds.size(), 1U);
-    EXPECT_THAT(on.response.outputIds[0], ::testing::AllOf(::testing::SizeIs(60), ::testing::Each(kZeroLogitsToken)));
+    EXPECT_THAT(on.response.outputIds[0], ::testing::AllOf(::testing::SizeIs(60), ::testing::Each(kDefaultRowToken)));
     EXPECT_EQ(on.response.finishReasons[0], rt::FinishReason::kLength);
 }
 
@@ -458,7 +458,7 @@ TEST_F(MtpLookupTest, ASecondRequestStartsAFreshSequenceInTheCache)
     auto second = generate(24);
     ASSERT_EQ(first.response.outputIds[0].size(), 24U);
     ASSERT_EQ(second.response.outputIds[0].size(), 24U);
-    EXPECT_THAT(second.response.outputIds[0], ::testing::Each(kZeroLogitsToken));
+    EXPECT_THAT(second.response.outputIds[0], ::testing::Each(kDefaultRowToken));
 }
 
 

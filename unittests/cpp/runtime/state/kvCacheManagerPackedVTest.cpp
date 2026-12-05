@@ -28,7 +28,7 @@
 #include <vector>
 
 using namespace trt_edgellm;
-using namespace nvinfer1;
+using trt_edgellm::DataType;
 
 namespace
 {

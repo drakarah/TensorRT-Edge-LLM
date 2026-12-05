@@ -457,9 +457,9 @@ namespace
 struct PresenceFixture
 {
     PresenceFixture(int32_t rows, int32_t vocab)
-        : logits({rows, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT)
-        , lastTokens({rows}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32)
-        , flags({rows, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT8)
+        : logits({rows, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT)
+        , lastTokens({rows}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32)
+        , flags({rows, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8)
     {
         CUDA_CHECK(cudaMemset(flags.rawPointer(), 0, static_cast<size_t>(rows) * vocab));
     }
@@ -568,9 +568,9 @@ TEST_F(SamplingTest, PresencePenaltyCanChangeTheGreedyChoice)
     copyHostToDevice<int32_t>(f.lastTokens, {0});
     applyPresencePenalty(f.logits, f.lastTokens, f.flags, 1.0f, 0);
     CUDA_CHECK(cudaDeviceSynchronize());
-    rt::Tensor selected({1, 1}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+    rt::Tensor selected({1, 1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     size_t const workspaceSize = getSelectAllTopKWorkspaceSize(1, 4, 1);
-    rt::Tensor workspace({static_cast<int64_t>(workspaceSize)}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
+    rt::Tensor workspace({static_cast<int64_t>(workspaceSize)}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8);
     selectAllTopK(f.logits, std::nullopt, selected, 1, workspace, 0);
     CUDA_CHECK(cudaDeviceSynchronize());
     EXPECT_EQ(copyDeviceToHost<int32_t>(selected)[0], 1);
@@ -579,12 +579,12 @@ TEST_F(SamplingTest, PresencePenaltyCanChangeTheGreedyChoice)
 TEST_F(SamplingTest, PresencePenaltyRejectsMismatchedTensors)
 {
     PresenceFixture f(1, 4);
-    rt::Tensor wrongFlagVocab({1, 5}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
+    rt::Tensor wrongFlagVocab({1, 5}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8);
     EXPECT_THROW(applyPresencePenalty(f.logits, f.lastTokens, wrongFlagVocab, 1.0f, 0), std::runtime_error);
-    rt::Tensor wrongFlagType({1, 4}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+    rt::Tensor wrongFlagType({1, 4}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     EXPECT_THROW(applyPresencePenalty(f.logits, f.lastTokens, wrongFlagType, 1.0f, 0), std::runtime_error);
     PresenceFixture twoRows(2, 4);
-    rt::Tensor oneFedToken({1}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+    rt::Tensor oneFedToken({1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     EXPECT_THROW(applyPresencePenalty(twoRows.logits, oneFedToken, twoRows.flags, 1.0f, 0), std::runtime_error);
 }
 
@@ -1605,8 +1605,8 @@ int32_t argmaxRow(std::vector<float> const& values, int32_t row, int32_t vocab)
 TEST_F(SamplingTest, ForceRowTokensMakesEachRowsTokenTheArgmaxAndLeavesTheRestAlone)
 {
     int32_t const vocab = 6;
-    rt::Tensor logits({3, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
-    rt::Tensor tokens({3, 1}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+    rt::Tensor logits({3, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+    rt::Tensor tokens({3, 1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     std::vector<float> const host{9.f, 1.f, 2.f, 3.f, 4.f, 5.f, 0.f, 8.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
     copyHostToDevice<float>(logits, host);
     copyHostToDevice<int32_t>(tokens, {2, 5, 0});
@@ -1629,9 +1629,9 @@ TEST_F(SamplingTest, ForceRowTokensMakesEachRowsTokenTheArgmaxAndLeavesTheRestAl
 TEST_F(SamplingTest, WindowPresencePenaltyCountsTheWindowTokensBeforeEachRow)
 {
     int32_t const vocab = 8;
-    rt::Tensor logits({3, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
-    rt::Tensor window({3}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
+    rt::Tensor logits({3, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+    rt::Tensor window({3}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8);
     copyHostToDevice<float>(logits, std::vector<float>(3 * vocab, 10.0f));
     copyHostToDevice<int32_t>(window, {1, 3, 4}); // committed token, then two drafts
     copyHostToDevice<int8_t>(flags, {0, 0, 0, 0, 0, 1, 0, 0}); // token 5 was generated earlier
@@ -1663,10 +1663,10 @@ TEST_F(SamplingTest, TreePresencePenaltyCountsTheRootPathOfEachRow)
     // Tree: 0 (token 1) -> {1 (token 3), 2 (token 4)}, 1 -> 3 (token 6); row 4 is padding with parent -1.
     int32_t const vocab = 8;
     int32_t const rows = 5;
-    rt::Tensor logits({rows, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
-    rt::Tensor tokens({1, rows}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor parents({1, rows}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
+    rt::Tensor logits({rows, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+    rt::Tensor tokens({1, rows}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor parents({1, rows}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8);
     copyHostToDevice<float>(logits, std::vector<float>(rows * vocab, 10.0f));
     copyHostToDevice<int32_t>(tokens, {1, 3, 4, 6, 7});
     copyHostToDevice<int32_t>(parents, {-1, 0, 0, 1, -1});
@@ -1699,10 +1699,10 @@ TEST_F(SamplingTest, TreePresencePenaltyCountsTheRootPathOfEachRow)
 TEST_F(SamplingTest, TreePresencePenaltyWithoutParentsIsTheChainWindowPenalty)
 {
     int32_t const vocab = 8;
-    rt::Tensor logitsA({3, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
-    rt::Tensor logitsB({3, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
-    rt::Tensor window({3}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
+    rt::Tensor logitsA({3, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+    rt::Tensor logitsB({3, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+    rt::Tensor window({3}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8);
     copyHostToDevice<float>(logitsA, std::vector<float>(3 * vocab, 10.0f));
     copyHostToDevice<float>(logitsB, std::vector<float>(3 * vocab, 10.0f));
     copyHostToDevice<int32_t>(window, {1, 3, 4});
@@ -1716,10 +1716,10 @@ TEST_F(SamplingTest, TreePresencePenaltyWithoutParentsIsTheChainWindowPenalty)
 TEST_F(SamplingTest, MarkTreeSeenFlagsTheRootAndTheAcceptedTokensExceptTheLast)
 {
     int32_t const vocab = 8;
-    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
-    rt::Tensor tokens({1, 4}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor accepted({1, 3}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor length({1}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8);
+    rt::Tensor tokens({1, 4}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor accepted({1, 3}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor length({1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     copyHostToDevice<int8_t>(flags, std::vector<int8_t>(vocab, 0));
     copyHostToDevice<int32_t>(tokens, {2, 3, 4, 5});
     copyHostToDevice<int32_t>(accepted, {3, 6, 7}); // two drafts accepted (3 and 6), then the final token 7
@@ -1732,9 +1732,9 @@ TEST_F(SamplingTest, MarkTreeSeenFlagsTheRootAndTheAcceptedTokensExceptTheLast)
 TEST_F(SamplingTest, MarkWindowSeenFlagsOnlyTheCommittedAndAcceptedTokens)
 {
     int32_t const vocab = 8;
-    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
-    rt::Tensor window({4}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor accepted({1}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+    rt::Tensor flags({1, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8);
+    rt::Tensor window({4}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor accepted({1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     copyHostToDevice<int8_t>(flags, std::vector<int8_t>(vocab, 0));
     copyHostToDevice<int32_t>(window, {1, 3, 4, 2});
     copyHostToDevice<int32_t>(accepted, {3});
@@ -1751,7 +1751,7 @@ TEST_F(SamplingTest, MarkWindowSeenFlagsOnlyTheCommittedAndAcceptedTokens)
 TEST_F(SamplingTest, ForceTokenInRowMasksOnlyThatRow)
 {
     int32_t const vocab = 5;
-    rt::Tensor logits({2, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
+    rt::Tensor logits({2, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
     copyHostToDevice<float>(logits, {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f});
     forceTokenInRow(logits, 1, 2, 0);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1778,12 +1778,12 @@ TEST_F(SamplingTest, SampleThenCompareAcceptsADraftWithItsTargetProbability)
             host.push_back(std::log(p));
         }
     }
-    rt::Tensor logits({rows, vocab}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
-    rt::Tensor selected({rows, 1}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+    rt::Tensor logits({rows, vocab}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+    rt::Tensor selected({rows, 1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     copyHostToDevice<float>(logits, host);
     SamplingParams params(rows, vocab, 1.0F, vocab, 1.0F);
     rt::Tensor workspace({static_cast<int64_t>(getTopKtopPSamplingWorkspaceSize(rows, vocab, params))},
-        rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
+        rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8);
     topKtopPSamplingFromLogits(logits, selected, params, workspace, 0, TEST_SEED, 0);
     forceRowTokens(logits, selected, 0);
     CUDA_CHECK(cudaDeviceSynchronize());

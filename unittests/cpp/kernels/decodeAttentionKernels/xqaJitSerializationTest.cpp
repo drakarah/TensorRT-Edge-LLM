@@ -59,22 +59,22 @@ TEST(XQAJitCapabilityTest, SupportsSm103Qwen3)
 
 TEST(XQAJitCapabilityTest, PackedK8V4NeedsHeadDim256)
 {
-    EXPECT_TRUE(canCompileXQAKernel(16, 2, 256, 89, nvinfer1::DataType::kHALF, nvinfer1::DataType::kINT4));
-    EXPECT_TRUE(canCompileXQAKernel(8, 2, 256, 80, nvinfer1::DataType::kHALF, nvinfer1::DataType::kINT4));
-    EXPECT_FALSE(canCompileXQAKernel(16, 2, 128, 89, nvinfer1::DataType::kHALF, nvinfer1::DataType::kINT4));
-    EXPECT_FALSE(canCompileXQAKernel(16, 2, 512, 89, nvinfer1::DataType::kHALF, nvinfer1::DataType::kINT4));
-    EXPECT_FALSE(canCompileXQAKernel(16, 2, 64, 89, nvinfer1::DataType::kHALF, nvinfer1::DataType::kINT4));
+    EXPECT_TRUE(canCompileXQAKernel(16, 2, 256, 89, trt_edgellm::DataType::kHALF, trt_edgellm::DataType::kINT4));
+    EXPECT_TRUE(canCompileXQAKernel(8, 2, 256, 80, trt_edgellm::DataType::kHALF, trt_edgellm::DataType::kINT4));
+    EXPECT_FALSE(canCompileXQAKernel(16, 2, 128, 89, trt_edgellm::DataType::kHALF, trt_edgellm::DataType::kINT4));
+    EXPECT_FALSE(canCompileXQAKernel(16, 2, 512, 89, trt_edgellm::DataType::kHALF, trt_edgellm::DataType::kINT4));
+    EXPECT_FALSE(canCompileXQAKernel(16, 2, 64, 89, trt_edgellm::DataType::kHALF, trt_edgellm::DataType::kINT4));
     // Other KV formats keep their rules.
-    EXPECT_TRUE(canCompileXQAKernel(16, 2, 128, 89, nvinfer1::DataType::kHALF, nvinfer1::DataType::kINT8));
-    EXPECT_FALSE(canCompileXQAKernel(16, 2, 256, 89, nvinfer1::DataType::kHALF, nvinfer1::DataType::kINT32));
+    EXPECT_TRUE(canCompileXQAKernel(16, 2, 128, 89, trt_edgellm::DataType::kHALF, trt_edgellm::DataType::kINT8));
+    EXPECT_FALSE(canCompileXQAKernel(16, 2, 256, 89, trt_edgellm::DataType::kHALF, trt_edgellm::DataType::kINT32));
 }
 
 TEST(XQAJitCapabilityTest, PackedK8V4KeyRejectedForOtherHeadDims)
 {
     XQAJitKey key{};
     key.sm = 89;
-    key.dataType = nvinfer1::DataType::kHALF;
-    key.kvDataType = nvinfer1::DataType::kINT4;
+    key.dataType = trt_edgellm::DataType::kHALF;
+    key.kvDataType = trt_edgellm::DataType::kINT4;
     key.headSize = 128;
     key.qHeadsPerKv = 4;
     key.tokensPerPage = 128;
@@ -96,8 +96,8 @@ TEST(XQAJitCapabilityTest, PackedK8V4SpecDecodeKeyIsAccepted)
 {
     XQAJitKey key{};
     key.sm = 89;
-    key.dataType = nvinfer1::DataType::kHALF;
-    key.kvDataType = nvinfer1::DataType::kINT4;
+    key.dataType = trt_edgellm::DataType::kHALF;
+    key.kvDataType = trt_edgellm::DataType::kINT4;
     key.headSize = 256;
     key.qHeadsPerKv = 0;
     key.tokensPerPage = 128;
@@ -197,11 +197,11 @@ TEST(XQAJitSerializationTest, PackedK8V4KeyRoundTripsAndDiffersFromInt8)
 {
     XQAJitKey int8Key = makeKey(false);
     int8Key.sm = 89;
-    int8Key.kvDataType = nvinfer1::DataType::kINT8;
+    int8Key.kvDataType = trt_edgellm::DataType::kINT8;
     int8Key.headSize = 256;
     int8Key.slidingWindow = false;
     XQAJitKey packedKey = int8Key;
-    packedKey.kvDataType = nvinfer1::DataType::kINT4;
+    packedKey.kvDataType = trt_edgellm::DataType::kINT4;
     EXPECT_FALSE(int8Key == packedKey);
 
     std::vector<XQAJitKernel> const kernels{{int8Key, makeCubin(1, 16)}, {packedKey, makeCubin(2, 24)}};
@@ -210,7 +210,7 @@ TEST(XQAJitSerializationTest, PackedK8V4KeyRoundTripsAndDiffersFromInt8)
     ASSERT_EQ(restored.size(), 2U);
     EXPECT_TRUE(restored[0].key == int8Key);
     EXPECT_TRUE(restored[1].key == packedKey);
-    EXPECT_EQ(restored[1].key.kvDataType, nvinfer1::DataType::kINT4);
+    EXPECT_EQ(restored[1].key.kvDataType, trt_edgellm::DataType::kINT4);
     EXPECT_EQ(restored[0].cubin, kernels[0].cubin);
     EXPECT_EQ(restored[1].cubin, kernels[1].cubin);
 }

@@ -100,7 +100,7 @@ int32_t serializedInt(IPluginV3* plugin, char const* name)
 std::vector<DynamicPluginTensorDesc> makeInputs(int32_t h, int32_t hv)
 {
     std::vector<DynamicPluginTensorDesc> in(15);
-    auto set = [&](int32_t index, DataType type, std::vector<int64_t> dims) {
+    auto set = [&](int32_t index, nvinfer1::DataType type, std::vector<int64_t> dims) {
         in[index].desc.type = type;
         in[index].desc.format = TensorFormat::kLINEAR;
         in[index].desc.dims.nbDims = static_cast<int32_t>(dims.size());
@@ -109,17 +109,17 @@ std::vector<DynamicPluginTensorDesc> makeInputs(int32_t h, int32_t hv)
             in[index].desc.dims.d[d] = dims[d];
         }
     };
-    set(0, DataType::kHALF, {-1, h, 128});   // q
-    set(1, DataType::kHALF, {-1, h, 128});   // k
-    set(2, DataType::kHALF, {-1, hv, 128});  // v
-    set(3, DataType::kHALF, {-1, hv});       // a
-    set(4, DataType::kHALF, {-1, hv});       // b
-    set(5, DataType::kFLOAT, {hv});          // a_log
-    set(6, DataType::kHALF, {hv});           // dt_bias
-    set(7, DataType::kFLOAT, {8, hv, 128, 128}); // h0 source (state pool)
+    set(0, nvinfer1::DataType::kHALF, {-1, h, 128});   // q
+    set(1, nvinfer1::DataType::kHALF, {-1, h, 128});   // k
+    set(2, nvinfer1::DataType::kHALF, {-1, hv, 128});  // v
+    set(3, nvinfer1::DataType::kHALF, {-1, hv});       // a
+    set(4, nvinfer1::DataType::kHALF, {-1, hv});       // b
+    set(5, nvinfer1::DataType::kFLOAT, {hv});          // a_log
+    set(6, nvinfer1::DataType::kHALF, {hv});           // dt_bias
+    set(7, nvinfer1::DataType::kFLOAT, {8, hv, 128, 128}); // h0 source (state pool)
     for (int32_t index : {8, 9, 10, 11, 12, 13, 14})
     {
-        set(index, DataType::kINT32, {-1});
+        set(index, nvinfer1::DataType::kINT32, {-1});
     }
     return in;
 }

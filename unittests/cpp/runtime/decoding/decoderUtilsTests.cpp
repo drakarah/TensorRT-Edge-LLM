@@ -359,9 +359,9 @@ rt::DeploymentConfig makeSpecDeployment(rt::SpecDecodeMode mode, int32_t draftin
     draft.kvCacheVPacked = draftPacked;
     deployment.draft = draft;
     rt::SpecDecodeConfig spec;
-    spec.draftingTopK = draftingTopK;
-    spec.maxVerifySize = maxVerifySize;
-    spec.verifySize = std::min(maxVerifySize, 3);
+    spec.draftTopK = draftingTopK;
+    spec.maxVerifyTokens = maxVerifySize;
+    spec.verifyTokenCount = std::min(maxVerifySize, 3);
     deployment.specConfig = spec;
     return deployment;
 }

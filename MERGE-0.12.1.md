@@ -115,3 +115,10 @@ rejected hunks by hand (upstream equivalent wins when one exists).
 - GDN plugin: the fork TC chunked-prefill hunk had landed in upstream's new enqueueDecodeRows; moved back into the padded
   enqueue before runner.run. Upstream's compact/packed-varlen prefill path (enqueueCompact) does NOT use the fork chunk
   kernel yet -> GDN perf port: check which path Qwen4/Qwen3.8 prefill takes and wire the chunk kernel there.
+- tests (pass 3): fork-only tests of pending ports moved to merge-deferred/tests/ (pagedInt8, attentionPluginKvFormat,
+  ringDraftCoordinator, hostKvIndex/PageStore, mambaScratchRows, externalWeightManager); upstream test files the fork had
+  modified for pending ports restored to upstream, fork diffs saved there (*.fork.diff: ropeWriteKv, contextCache
+  Deployment/HybridCoordinator/Manager/hybridSnapshotStorage/resourcePools/reusePlan). Fixed for ported features: sampling,
+  dflash2TreeAccept, xqaJitSerialization (trt_edgellm::DataType), decoderUtils (spec renames), mtpDecoder
+  (kDefaultRowToken), kvCacheManager Grow/PackedV, GDN plugin test (nvinfer1::DataType). Mock dropGraphs removed
+  (fork engineExecutor API; return with the growable-KV port).
