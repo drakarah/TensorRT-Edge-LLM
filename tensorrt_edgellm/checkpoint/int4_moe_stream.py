@@ -57,6 +57,16 @@ def stream_requested() -> bool:
     return os.environ.get("EDGELLM_STREAM_INT4_MOE") == "1"
 
 
+def checkpoint_layer_prefix(model_dir: str) -> str:
+    """Key prefix of the decoder layers in the checkpoint (e.g. ``model.language_model.`` or ``model.``)."""
+    from .loader import _build_shard_map
+    for key in _build_shard_map(model_dir):
+        match = EXPERT_KEY.search(key)
+        if match is not None and not key.startswith("mtp.") and ".mtp." not in key:
+            return key[:match.start() + (1 if match.group(1) else 0)]
+    raise KeyError(f"no routed expert keys in {model_dir}")
+
+
 def external_input_name(layer: int, slot: int) -> str:
     return f"{INPUT_PREFIX}.layers.{layer}.{SLOTS[slot]}"
 

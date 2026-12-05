@@ -94,15 +94,18 @@ def test_plugin_matches_reference(inject):
 
 
 def test_eager_op_matches_module_path():
-    """The plugin's math (eager op) equals Qwen4HyperMixer's ONNX-op path (separate norm, linears, gates)."""
-    from tensorrt_edgellm.config import ModelConfig
-    from tensorrt_edgellm.models.qwen4.modeling_qwen4 import Qwen4HyperMixer
-    cfg = ModelConfig(model_type="qwen4_moe_text", hidden_size=H, num_hidden_layers=1, num_attention_heads=2,
-                      num_key_value_heads=1, intermediate_size=128, head_dim=32, rms_norm_eps=EPS, vocab_size=100,
-                      rope_theta=1e7, max_position_embeddings=128, default_attention_scale=1.0,
-                      qwen4_cfg={"hc_count": HC, "hc_lowrank": R})
+    """The plugin's math (eager op) equals Qwen4ExpGatedResidual's ONNX-op path (separate norm, linears, gates)."""
+    import types
+    from tensorrt_edgellm.models.qwen4_exp.modeling_qwen4_exp_text import Qwen4ExpGatedResidual
+    cfg = types.SimpleNamespace(hc_count=HC, hidden_size=H, hc_lowrank=R, rms_norm_eps=EPS)
     torch.manual_seed(3)
-    m = Qwen4HyperMixer(cfg, "mix", True).cuda()
+    import tensorrt_edgellm.models.qwen4_exp.modeling_qwen4_exp_text as mod
+    real_make_linear = mod.make_linear
+    mod.make_linear = lambda config, i, o, **kw: torch.nn.Linear(i, o, bias=False, dtype=torch.float16)
+    try:
+        m = Qwen4ExpGatedResidual(cfg, "mix", True).cuda()
+    finally:
+        mod.make_linear = real_make_linear
     with torch.no_grad():
         m.hc_norm.weight.copy_((0.2 * torch.randn(W)).half())
         for lin in (m.input_mix_weight_down, m.input_mix_weight_up, m.block_inject_weight):

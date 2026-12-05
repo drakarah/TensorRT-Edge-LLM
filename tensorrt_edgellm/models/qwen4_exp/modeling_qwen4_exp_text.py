@@ -145,12 +145,48 @@ class Qwen4ExpGatedResidual(nn.Module):
         else:
             self.block_inject_weight = None
 
+    def prepare_plugin(self) -> None:
+        """Fork: build the Qwen4HcMixerPlugin operands after the weights are loaded (EDGELLM_QWEN4_HC_PLUGIN=1).
+
+        (1 + w) norm weight, the down and inject weights stacked into one [rank (+ hc), hc * hidden] matrix and the
+        up weight transposed to [rank, hc * hidden], all FP16. The original linears are dropped: the operands are
+        copies, and keeping both doubled the mixer memory of the export.
+        """
+        w_down = self.input_mix_weight_down.weight.detach().to(torch.float16)
+        if self.block_inject_weight is not None:
+            w_down = torch.cat(
+                [w_down, self.block_inject_weight.weight.detach().to(torch.float16)], dim=0)
+        self.register_buffer("plugin_norm_weight",
+                             (1.0 + self.hc_norm.weight.detach().float()).to(torch.float16),
+                             persistent=False)
+        self.register_buffer("plugin_down_inj", w_down.contiguous(), persistent=False)
+        self.register_buffer(
+            "plugin_up_t",
+            self.input_mix_weight_up.weight.detach().to(torch.float16).t().contiguous(),
+            persistent=False)
+        self.use_plugin = True
+        self.has_inject = self.block_inject_weight is not None
+        self.input_mix_weight_down = None
+        self.input_mix_weight_up = None
+        self.block_inject_weight = None
+
     def forward(self, hyper_input: torch.Tensor):
         """Mix the streams into one block input.
 
         Returns ``mixed_input`` alone for the exit mixer, else
         ``(mixed_input, injection_weights)``.
         """
+        if getattr(self, "use_plugin", False):
+            from ..ops import qwen4_hc_mixer, qwen4_hc_mixer_final
+            eps = float(self.hc_norm.variance_epsilon)
+            rank = self.plugin_up_t.shape[0]
+            if not self.has_inject:
+                return qwen4_hc_mixer_final(hyper_input, self.plugin_norm_weight,
+                                            self.plugin_down_inj, self.plugin_up_t,
+                                            self.hc_count, self.hidden_size, rank, eps)
+            return qwen4_hc_mixer(hyper_input, self.plugin_norm_weight,
+                                  self.plugin_down_inj, self.plugin_up_t,
+                                  self.hc_count, self.hidden_size, rank, eps)
         normed = self.hc_norm(hyper_input)
         # The /hc_count temperature keeps the gates off saturation at init; it
         # is a constant at inference and could be folded into the weights.
@@ -924,6 +960,33 @@ class Qwen4ExpCausalLM(nn.Module):
         self.lm_head.weight = nn.Parameter(
             self.model.embed_tokens.weight.detach().clone(),
             requires_grad=False)
+
+    def post_load_finalize(self) -> None:
+        """Fork: EDGELLM_QWEN4_HC_PLUGIN=1 exports every gated-residual mixer as one Qwen4HcMixerPlugin."""
+        import os
+        if os.environ.get("EDGELLM_QWEN4_HC_PLUGIN") == "1":
+            for module in self.modules():
+                if isinstance(module, Qwen4ExpGatedResidual):
+                    module.prepare_plugin()
+
+    @staticmethod
+    def should_skip_checkpoint_key(key: str) -> bool:
+        """With EDGELLM_STREAM_INT4_MOE=1 the routed GPTQ experts are streamed at export, never loaded (fork)."""
+        from ...checkpoint import int4_moe_stream
+        return (int4_moe_stream.stream_requested()
+                and int4_moe_stream.EXPERT_KEY.search(key) is not None)
+
+    def externalize_streamed_weights(self, onnx_path: str,
+                                     model_dir: str) -> list:
+        """Stream the routed INT4 experts into the sidecar after the ONNX export (fork, EDGELLM_STREAM_INT4_MOE=1)."""
+        from ...checkpoint import int4_moe_stream
+        if not int4_moe_stream.stream_requested():
+            return []
+        return int4_moe_stream.externalize_int4_moe_streamed(
+            onnx_path, model_dir,
+            int4_moe_stream.checkpoint_layer_prefix(model_dir),
+            self.config.quant.group_size,
+            self.config.quant.gptq_zero_point_offset)
 
     def materialize_checkpoint_defaults(self, device: str) -> None:
         """Fill in tensors the checkpoint does not carry.
