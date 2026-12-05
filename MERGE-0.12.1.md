@@ -140,3 +140,16 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   GEMM weights). EDGELLM_NGRAM_POOL_F16=1 (3f35fa4): F16 pool, runtime converts FP8 rows x scale at fill.
 - n-gram table 20.5 GB FP8 -> must run --ple-residency cached (default resident cannot fit 30 GB).
 - Expert sidecar reuse (EDGELLM_INT4_MOE_SIDECAR_REUSE, b554413): verified header + layers 0/39 bytes, hard link.
+
+## STATE 2026-12-05 ~13:31 (before compaction)
+- Branch merge/upstream-0.12.1 at 3f35fa4 (+ log commits), local only. Build complete; unit-test targets need one
+  rebuild (fixed sources, not yet compiled) -> then run unitTests (incl. qsaIndexer tests on SM87).
+- RUNNING: qwen4/merge_qwen4.sh (docker exec -d edgellm-dev; log qwen4/merge_qwen4.log; memlog_merge.txt): export
+  onnx_merge (EDGELLM_NGRAM_POOL_F16=1 STREAM_INT4_MOE=1 QWEN4_HC_PLUGIN=1 SIDECAR_REUSE) -> llm_build engine_merge_256k
+  (256k KV, maxInputLen 4096) -> smoke chat.json with --ple-residency cached --ple-cache-slots 1048576.
+  Monitor b88xa0bk4 (stages/errors/OOM). SKIP_EXPORT=1 reruns only build+smoke.
+- NEXT: if build fails, read log after STAGE_EXPORT_EXIT. After smoke OK: python3 qwen4/zero_inits.py
+  onnx_merge/llm/model.onnx (all-zero initializers = unloaded weights); then qwen4/merge_qwen4_vision.sh (user asked
+  for vision: export from /work/qwen4/fp8 --skip-llm, visual_build engine_merge_vis, smoke smoke/vision.json with
+  shapes.png); then KL vs kl/ref_fp32.pt, same-session speed vs engine_256k_hc (fork engine), agentic checks, MTP.
+- Disk ~9 GB free. Pending user questions: push fork commits; earlyoom restore. Never delete without OK.
