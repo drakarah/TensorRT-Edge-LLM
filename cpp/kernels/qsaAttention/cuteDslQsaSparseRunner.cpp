@@ -47,8 +47,10 @@ constexpr int32_t kQsaMaxGroupSize{16};
 
 bool isQsaSm(int32_t smVersion)
 {
-    return smVersion == 100 || smVersion == 101 || smVersion == 103 || smVersion == 110 || smVersion == 120
-        || smVersion == 121;
+    // Fork: SM87 (Jetson Orin). The kernels are Ampere-class (m16n8k16 MMA, cp.async gathers, SM80 SMEM budget);
+    // the sm_87 AOT build matches the FP32 references of qsa_sparse_gqa.py (prefill, chunk prefill, decode) on Orin.
+    return smVersion == 87 || smVersion == 100 || smVersion == 101 || smVersion == 103 || smVersion == 110
+        || smVersion == 120 || smVersion == 121;
 }
 
 //! Populate a [B, S, H] descriptor over a contiguous [B, S, H, D] buffer. The QSA kernels bake
