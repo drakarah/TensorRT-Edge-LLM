@@ -711,6 +711,8 @@ void GuidedDecoder::Impl::ensureCompiler()
     auto const start = std::chrono::steady_clock::now();
 
     std::vector<std::string> const encodedVocab = outputVocabPieces();
+    auto const blankedSpecial = static_cast<int32_t>(
+        std::count_if(encodedVocab.begin(), encodedVocab.end(), [](std::string const& p) { return p.empty(); }));
     int32_t const* const outputToFull = outputToFullVocab.dataPointer<int32_t>();
 
     // Must come from the same source the runtime uses to detect EOS; XGrammar's own
