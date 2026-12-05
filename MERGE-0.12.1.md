@@ -35,7 +35,7 @@ rejected hunks by hand (upstream equivalent wins when one exists).
 - Gemma4: upstream bounds SWA for tree verify natively and has use_swa_kv_cache for the assistant; fork env switches
   EDGELLM_GEMMA4_BOUNDED_KV_QUANT / _SPEC removed from the assistant export; kept in the text model only the
   env-gated capacity slack (off by default) and the contiguous-query SWA kwarg for tree verify. Check against
-  upstream's bounded SWA manager in the C++ stage (slim-gemma4-orin depends on it).
+  upstream's bounded SWA manager in the C++ stage (the Gemma 4 app depends on it).
 - kernelSrcs: version pins = upstream except cupy 14.2.0 (serving image); QSA CuTe kernels keep sm_87 (fork 6400236; upstream
   excludes Orin, so upstream Qwen4 QSA has no Orin kernels without it); GDN prefill = fork's register-resident chunked
   kernel (4.4x on Orin) + upstream's packed_varlen mode ported into it (needs a GPU test); XQA V load keeps the packed
@@ -71,8 +71,8 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   dumps. applyV2RequestControls must become budget-only (upstream applies the presence penalty already).
 - dflashDecoder/dflashV2Stages = upstream + applyV2ReasoningBudget (budget-only). Fork DFlash2 DDTree dropped (upstream DDTree), UBTree/bigram tree + EDGELLM_DFLASH2_DUMP to re-port (fork dflashV2Stages diff in git history 0f52705..feat/qwen4).
 - mtpDecoder = upstream + fork lookup windows (EDGELLM_MTP_LOOKUP*), chain sample-then-compare verify (supportsLosslessSampling in chain), reasoning budget, per-round stats. Dropped: Qwen4 n-gram/4H width (ours), presence (upstream penalties), chunked-prefill/hybrid endpoint hooks (upstream). Parked: EDGELLM_MTP_CHECK_CHAIN_COMMIT, EDGELLM_DUMP_DRAFT_KV_AMAX, packed-V commit skip (K8V4 port).
-- GEMMA4 MTP (slim-gemma4-orin features) PARKED: gemma4MTPDecoder.{h,cpp}, ddtreeKernels.cu, ddtreeKernelTests.cu = upstream.
-  To port with tests on the slim-gemma4 engines (merge-deferred/gemma4mtp/): suffix-cache chain merged into the verify
+- GEMMA4 MTP (Gemma 4 app features) PARKED: gemma4MTPDecoder.{h,cpp}, ddtreeKernels.cu, ddtreeKernelTests.cu = upstream.
+  To port with tests on the Gemma 4 engines (merge-deferred/gemma4mtp/): suffix-cache chain merged into the verify
   tree (06bc3dc, EDGELLM_MTP_SUFFIX*), suffix prompt index (ccda699), sparse assistant logits in the tree builder
   (e0c42fb, logitTokenIds), per-round verify size (95b0039 EDGELLM_MTP_VERIFY_SMALL), path-length caps (009e66e).
   Bounded SWA under tree verify (3203e24) and chunked prefill (fe561b9) are upstream features now.
