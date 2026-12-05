@@ -834,6 +834,32 @@ int32_t GatedDeltaNetPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
     }
 #endif
 
+    // Chunked tensor-core prefill on sm_80-class GPUs; EDGELLM_GDN_CHUNK_PREFILL=0 selects the sequential kernel.
+    // Also falls back to the sequential kernel when its scratch cannot be allocated (e.g. during CUDA graph capture).
+    bool const chunkPhase
+        = phase == rt::ExecutionPhase::kContextPrefill || phase == rt::ExecutionPhase::kContextChunk;
+    if (chunkPhase && seq_len >= kernel::kGDN_CHUNK && mSMVersion >= 80 && mSMVersion < 90 && k_dim == 128
+        && v_dim == 128 && gdnChunkPrefillEnabled())
+    {
+        void* chunkWorkspace = gdnChunkPrefillScratch(kernel::gdnChunkPrefillWorkspaceBytes(n, h, hv), stream);
+        if (chunkWorkspace != nullptr)
+        {
+            cudaError_t const err = kernel::gdnChunkPrefill(static_cast<__half const*>(params.q),
+                static_cast<__half const*>(params.k), static_cast<__half const*>(params.v),
+                static_cast<__half const*>(params.a), static_cast<__half const*>(params.b),
+                static_cast<float const*>(params.A_log), static_cast<__half const*>(params.dt_bias),
+                static_cast<float*>(params.h0_source), static_cast<int32_t const*>(params.state_indices),
+                params.state_pool_rows, static_cast<int32_t const*>(params.context_lengths),
+                static_cast<__half*>(params.o), n, seq_len, h, hv, chunkWorkspace, stream);
+            if (err != cudaSuccess)
+            {
+                LOG_ERROR("gated_delta_net: chunked prefill launch failed: %s", cudaGetErrorString(err));
+                return -1;
+            }
+            return 0;
+        }
+    }
+
     CuteDslGDNRunner runner;
     int ret = runner.run(params, stream);
 
@@ -1001,32 +1027,6 @@ int32_t GatedDeltaNetPlugin::enqueueDecodeRows(void const* const* inputs, void* 
         {
             LOG_ERROR("gated_delta_net: decode metadata copy failed: %s", e.what());
             return -1;
-        }
-    }
-
-    // Chunked tensor-core prefill on sm_80-class GPUs; EDGELLM_GDN_CHUNK_PREFILL=0 selects the sequential kernel.
-    // Also falls back to the sequential kernel when its scratch cannot be allocated (e.g. during CUDA graph capture).
-    bool const chunkPhase
-        = phase == rt::ExecutionPhase::kContextPrefill || phase == rt::ExecutionPhase::kContextChunk;
-    if (chunkPhase && seq_len >= kernel::kGDN_CHUNK && mSMVersion >= 80 && mSMVersion < 90 && k_dim == 128
-        && v_dim == 128 && gdnChunkPrefillEnabled())
-    {
-        void* chunkWorkspace = gdnChunkPrefillScratch(kernel::gdnChunkPrefillWorkspaceBytes(n, h, hv), stream);
-        if (chunkWorkspace != nullptr)
-        {
-            cudaError_t const err = kernel::gdnChunkPrefill(static_cast<__half const*>(params.q),
-                static_cast<__half const*>(params.k), static_cast<__half const*>(params.v),
-                static_cast<__half const*>(params.a), static_cast<__half const*>(params.b),
-                static_cast<float const*>(params.A_log), static_cast<__half const*>(params.dt_bias),
-                static_cast<float*>(params.h0_source), static_cast<int32_t const*>(params.state_indices),
-                params.state_pool_rows, static_cast<int32_t const*>(params.context_lengths),
-                static_cast<__half*>(params.o), n, seq_len, h, hv, chunkWorkspace, stream);
-            if (err != cudaSuccess)
-            {
-                LOG_ERROR("gated_delta_net: chunked prefill launch failed: %s", cudaGetErrorString(err));
-                return -1;
-            }
-            return 0;
         }
     }
 

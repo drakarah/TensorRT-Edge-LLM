@@ -112,3 +112,6 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   (no conflict) into the upstream files -> reverted to upstream; fork hunks saved as
   merge-deferred/ctxcache/*.automerged-fork.diff (host tier demote/promote, lowest-first pools, ringed draft KV, shared
   record prefix) for the context-cache port.
+- GDN plugin: the fork TC chunked-prefill hunk had landed in upstream's new enqueueDecodeRows; moved back into the padded
+  enqueue before runner.run. Upstream's compact/packed-varlen prefill path (enqueueCompact) does NOT use the fork chunk
+  kernel yet -> GDN perf port: check which path Qwen4/Qwen3.8 prefill takes and wire the chunk kernel there.
