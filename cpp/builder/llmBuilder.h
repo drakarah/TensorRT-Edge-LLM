@@ -621,6 +621,7 @@ private:
     std::vector<int64_t> mPerLayerNumKVHeads;      //!< Per-layer KV head count (for heterogeneous models like Gemma4)
     std::vector<int32_t> mPerLayerKVCacheCapacity; //!< 0 = full-only, otherwise SWA-capable window W
     int32_t mTargetModelOutputHiddenDim{0};        //!< Target output hidden dimension
+    int32_t mDraftHiddenStatesDim{0};              //!< Draft hidden-state input width (MTP: may be hc * hidden)
     int32_t mNumDeepstackFeatures{0};              //!< Number of deepstack features (for Qwen3VL)
     // TODO: Use better mechanism to organize model configuration.
     int32_t mNumLinearAttnLayers{0};    //!< Number of recurrent layers (Mamba/GDN/linear-attention)

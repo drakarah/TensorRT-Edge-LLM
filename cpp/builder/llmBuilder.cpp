@@ -576,9 +576,15 @@ bool LLMBuilder::parseConfig()
     // MTP draft consumes one target hidden state. Other draft modes may
     // concatenate multiple target layers; prefer the exported contract when it
     // is present and keep the legacy EAGLE3 hidden_size*3 fallback below.
+    mDraftHiddenStatesDim = mHiddenSize;
     if (isSpecDecodeDraft(mModelConfig, "mtp"))
     {
-        mTargetModelOutputHiddenDim = mHiddenSize;
+        // Qwen4 MTP carries the base model's full hyper-connection residual (hc * hidden_size) in both hidden-state
+        // inputs; the exported config states that width as draft_hidden_states_width.
+        mTargetModelOutputHiddenDim = mModelConfig.contains("draft_hidden_states_width")
+            ? mModelConfig["draft_hidden_states_width"].get<int32_t>()
+            : mHiddenSize;
+        mDraftHiddenStatesDim = mTargetModelOutputHiddenDim;
     }
     else if ((isSpecDecodeDraft(mModelConfig, "eagle3") || isSpecDecodeDraft(mModelConfig, "dflash")
                  || isSpecDecodeDraft(mModelConfig, "dflash2") || isSpecDecodeDraft(mModelConfig, "jetspec")
@@ -1254,7 +1260,7 @@ bool LLMBuilder::setupSpecDecodeProfiles(nvinfer1::IOptimizationProfile& context
 
     if (mBuilderConfig.specDraft)
     {
-        setTokenProfile(binding_names::kDraftModelHiddenStates, mHiddenSize);
+        setTokenProfile(binding_names::kDraftModelHiddenStates, mDraftHiddenStatesDim);
         setTokenProfile(binding_names::kBaseModelHiddenStates, mTargetModelOutputHiddenDim);
     }
 
