@@ -122,3 +122,7 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   dflash2TreeAccept, xqaJitSerialization (trt_edgellm::DataType), decoderUtils (spec renames), mtpDecoder
   (kDefaultRowToken), kvCacheManager Grow/PackedV, GDN plugin test (nvinfer1::DataType). Mock dropGraphs removed
   (fork engineExecutor API; return with the growable-KV port).
+- CUDA tests: xqaAttentionDecoding/xqaTreeAttentionDecoding/gdnTreeChunkKernel -> upstream (fork diffs in
+  merge-deferred/tests: XQA INT8/INT4/multi-block cases return with the KV-quant port); xqaPackedVDecodingTest (KV quant)
+  and ubtreeKernelsTests (UBTree) moved to merge-deferred/tests; int4Fp16GemmCuteDsl sweep passes groupSize 128.
+- qwen3_5 GDN module: fork-Qwen4 string output_gate_act removed (upstream ACT2FN[output_gate_type]).

@@ -512,7 +512,7 @@ TEST(Int4GemmSweep, DISABLED_Table)
         }
         std::vector<DeviceBuffer<uint32_t>> dW(copies);
         std::vector<DeviceBuffer<half>> dS(copies);
-        int32_t const scaleRows = ceilDiv(K, kGroupSize);
+        int32_t const scaleRows = ceilDiv(K, 128);
         std::vector<half> hS(static_cast<size_t>(scaleRows) * N, __float2half(0.02F));
         for (int32_t c = 0; c < copies; ++c)
         {
@@ -554,7 +554,7 @@ TEST(Int4GemmSweep, DISABLED_Table)
                         cudaMemsetAsync(dLocks.ptr, 0, static_cast<size_t>(nTiles) * sizeof(int32_t), nullptr);
                     }
                     return launchVariant(v.bM, 128, 64, v.stages, v.splitK, dA.ptr, dW[c].ptr, dS[c].ptr, dC.ptr,
-                        dLocks.ptr, M, N, K, 1, nullptr);
+                        dLocks.ptr, M, N, K, /*groupSize=*/128, /*swizzle=*/1, nullptr);
                 };
                 if (run(0) != 0)
                 {
