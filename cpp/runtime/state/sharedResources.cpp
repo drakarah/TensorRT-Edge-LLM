@@ -57,19 +57,12 @@ namespace
 //! Fork: map the KV pool on demand starting with this many tokens (EDGELLM_KV_INITIAL_TOKENS, 0 = whole pool).
 int32_t kvInitialMappedTokens()
 {
-    // MERGE NOTE (upstream 0.12.1): the runtime side of on-demand KV growth (ensureTokens before each request, expert
-    // cache release, trimming retained context-cache records) is not ported yet, so a partially mapped pool could be
-    // overrun. Until it is, the variable is ignored and the whole pool is mapped.
-    if (char const* value = std::getenv("EDGELLM_KV_INITIAL_TOKENS"); value != nullptr && std::atoll(value) > 0)
-    {
-        static bool warned = false;
-        if (!warned)
-        {
-            LOG_WARNING("EDGELLM_KV_INITIAL_TOKENS is ignored in this build: on-demand KV growth is not ported yet.");
-            warned = true;
-        }
-    }
-    return 0;
+    // LLMRankRuntime::ensureKvForRequest maps the pool before each request's prefill. KVCacheManager refuses on-demand
+    // mapping for a pool whose pages outlive a request (context-cache retention), so only the identity layout of a
+    // single-slot engine is ever partially mapped.
+    char const* value = std::getenv("EDGELLM_KV_INITIAL_TOKENS");
+    int64_t const tokens = value != nullptr ? std::atoll(value) : 0;
+    return tokens > 0 && tokens <= std::numeric_limits<int32_t>::max() ? static_cast<int32_t>(tokens) : 0;
 }
 
 //! Fork: the draft's own KV pool maps on demand like the base's when EDGELLM_DRAFT_KV_GROWABLE=1 and the base is

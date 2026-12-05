@@ -441,7 +441,8 @@ size_t CausalConv1dPlugin::getWorkspaceSize(DynamicPluginTensorDesc const* input
     {
         return paddedBytes;
     }
-    return std::max(paddedBytes, compactWorkspaceLayout(maxBatch, dim, width - 1).totalBytes);
+    // A dilated conv's packed prefill reads (width - 1) * dilation history columns (fork dilated kernel).
+    return std::max(paddedBytes, compactWorkspaceLayout(maxBatch, dim, (width - 1) * mDilation).totalBytes);
 }
 
 int32_t CausalConv1dPlugin::getAliasedInput([[maybe_unused]] int32_t outputIndex) noexcept
@@ -745,7 +746,7 @@ int32_t CausalConv1dPlugin::enqueueCompact(PluginTensorDesc const* inputDesc, Pl
         int32_t const numPrefillTokens = ragged.contextExecutionRows;
         if (numPrefill > 0)
         {
-            int32_t const historyLen = width - 1;
+            int32_t const historyLen = (width - 1) * mDilation;
             DataType const type = xDesc.type;
 
             auto residentStates = rt::Tensor{outputs[kOUT_CONV_STATE_IDX], rt::Coords{statePoolRows, dim, stateLen},
@@ -779,8 +780,19 @@ int32_t CausalConv1dPlugin::enqueueCompact(PluginTensorDesc const* inputDesc, Pl
             // state; out-of-range slots run without one and are not written back.
             mamba_ssm::invokeGatherConvStateHistory(
                 residentStates, prefillStateIndices, historyStates, historyIndices, hasInitialState, stream);
-            mamba_ssm::invokeCausalConv1dPacked(prefillX, prefillOffsets, historyIndices, hasInitialState, weightTensor,
-                biasOpt, prefillOut, historyStates, /*padSlotId=*/-1, mStride, mPadding, mDilation, stream);
+            if (mDilation > 1)
+            {
+                // Fork: the CuTe DSL packed kernel is dilation 1 only.
+                mamba_ssm::invokeCausalConv1dPackedDilated(
+                    prefillX, prefillOffsets, hasInitialState, historyStates, weightTensor, biasOpt, prefillOut,
+                    mDilation, stream);
+            }
+            else
+            {
+                mamba_ssm::invokeCausalConv1dPacked(prefillX, prefillOffsets, historyIndices, hasInitialState,
+                    weightTensor, biasOpt, prefillOut, historyStates, /*padSlotId=*/-1, mStride, mPadding, mDilation,
+                    stream);
+            }
             mamba_ssm::invokeCapturePackedConvState(
                 prefillX, prefillOffsets, prefillStateIndices, residentStates, stream);
         }

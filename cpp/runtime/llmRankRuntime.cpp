@@ -47,6 +47,7 @@
 #include "runtime/exec/engineExecutor.h"
 #include "runtime/exec/rtxRuntimeCache.h"
 #include "runtime/imageUtils.h"
+#include "runtime/kvGrow.h"
 #include "runtime/llmRuntimeUtils.h"
 #include "runtime/managedKVCacheRequest.h"
 #include "runtime/runtimeSession.h"
@@ -92,6 +93,58 @@ struct CacheBatchRestore
 
 //! Rows of the boundary-fold bounce buffer; a move of any length goes through it in chunks.
 constexpr int64_t kBOUNDARY_FOLD_SCRATCH_ROWS{256};
+
+// ── Fork: on-demand KV mapping (EDGELLM_KV_INITIAL_TOKENS) ───────────────────────────────────────────────────────────
+//! Looks up an exported function of the MoE plugin library, when it is loaded.
+void* moePluginSymbol(char const* name)
+{
+    void* symbol = dlsym(RTLD_DEFAULT, name);
+    if (symbol == nullptr)
+    {
+        // The plugin library may have been loaded with local symbol scope: find the loaded object by its path or name.
+        char const* const envPath = std::getenv("EDGELLM_PLUGIN_PATH");
+        for (char const* candidate : {envPath, "libNvInfer_edgellm_plugin.so.1", "libNvInfer_edgellm_plugin.so"})
+        {
+            void* library = candidate != nullptr ? dlopen(candidate, RTLD_LAZY | RTLD_NOLOAD) : nullptr;
+            if (library != nullptr)
+            {
+                symbol = dlsym(library, name);
+                dlclose(library);
+                if (symbol != nullptr)
+                {
+                    break;
+                }
+            }
+        }
+    }
+    return symbol;
+}
+
+//! Releases expert-cache memory through the MoE plugin library; 0 when it is absent or nothing can go.
+int64_t releaseExpertCacheBytes(int64_t bytes)
+{
+    using Fn = int64_t (*)(int64_t);
+    void* symbol = moePluginSymbol("edgellmMoeReleaseCacheBytes");
+    return symbol != nullptr ? reinterpret_cast<Fn>(symbol)(bytes) : 0;
+}
+
+//! Gives device memory to the expert caches; returns the bytes they took.
+int64_t growExpertCacheBytes(int64_t bytes)
+{
+    using Fn = int64_t (*)(int64_t);
+    void* symbol = moePluginSymbol("edgellmMoeGrowCacheBytes");
+    return symbol != nullptr ? reinterpret_cast<Fn>(symbol)(bytes) : 0;
+}
+
+//! Expert cache bytes freed per further attempt when the first release did not let the KV pool grow, and the attempts allowed.
+constexpr int64_t kKvGrowExtraReleaseBytes = 64LL << 20;
+constexpr int32_t kKvGrowExtraReleases = 4;
+
+//! Tokens by which the mapped KV may exceed the recent peak need before it is trimmed back (EDGELLM_KV_SHRINK_SLACK_TOKENS).
+int64_t kvShrinkSlackTokens()
+{
+    return rt::kvEnvInteger("EDGELLM_KV_SHRINK_SLACK_TOKENS", 16384, 0);
+}
 
 } // namespace
 
@@ -3022,6 +3075,96 @@ ReasoningBudget LLMRankRuntime::makeReasoningBudget(LLMGenerationRequest const& 
     return ReasoningBudget({startId}, {{endId}}, std::move(forced), request.reasoningBudgetTokens, mTokenEndsUtf8);
 }
 
+int32_t LLMRankRuntime::ensureKvForRequest(
+    int32_t longestInput, int32_t maxGenerateLength, DecodingKvHeadroom const& kvHeadroom)
+{
+    int32_t kvLimit = mDeployment.base.maxKVCacheCapacity;
+    rt::KVCacheManager& kv = mSharedResources->cacheManagers[0]->getKVCacheManager();
+    bool const draftOwnsPool = mSharedResources->cacheManagers.size() > 1 && mDeployment.draft.has_value();
+    bool const draftGrowable = draftOwnsPool && mSharedResources->cacheManagers[1]->getKVCacheManager().isGrowable();
+    if (!kv.isGrowable() && !draftGrowable)
+    {
+        return kvLimit;
+    }
+    int64_t const wanted = static_cast<int64_t>(longestInput) + std::max<int64_t>(maxGenerateLength, 0)
+        + kvHeadroom.baseExtraTokens;
+    int64_t const wantedCapped = std::min<int64_t>(mDeployment.base.maxKVCacheCapacity, wanted);
+    int64_t const wantedPages = (wantedCapped + kTOKENS_PER_PAGE - 1) / kTOKENS_PER_PAGE;
+    int32_t const needed
+        = static_cast<int32_t>(std::min<int64_t>(mDeployment.base.maxKVCacheCapacity, wantedPages * kTOKENS_PER_PAGE));
+    int32_t const recentPeak = mKvNeedWindow.record(KvNeedWindow::Clock::now(), needed);
+
+    if (kv.isGrowable())
+    {
+        if (!kv.ensureTokens(needed))
+        {
+            size_t const bytesNeeded = kv.bytesToMap(needed);
+            int32_t const mappedBefore = kv.mappedTokens();
+            KvGrowResult const grown = growKvWithRelease([&kv](int32_t tokens) { return kv.ensureTokens(tokens); },
+                [&kv](int32_t tokens) { return kv.bytesToMap(tokens); }, releaseExpertCacheBytes, needed,
+                static_cast<int32_t>(std::min<int64_t>(needed, wantedCapped)), kKvGrowExtraReleaseBytes,
+                kKvGrowExtraReleases);
+            if (grown.releases > 0 && grown.released > 0)
+            {
+                LOG_INFO("Released %.1f MiB of expert cache in %d step(s) to grow the KV cache to %d tokens.",
+                    grown.released / 1048576.0, grown.releases, needed);
+            }
+            if (grown.outcome != KvGrowOutcome::kFull)
+            {
+                size_t freeBytes = 0;
+                size_t totalBytes = 0;
+                cudaMemGetInfo(&freeBytes, &totalBytes);
+                kvLimit = kv.mappedTokens();
+                LOG_WARNING(
+                    "KV cache needed %d tokens (%.1f MiB more), mapped %d before and %d after releasing %.1f MiB of "
+                    "expert cache; %.1f MiB of device memory free. Limiting this request.",
+                    needed, bytesNeeded / 1048576.0, mappedBefore, kvLimit, grown.released / 1048576.0,
+                    freeBytes / 1048576.0);
+                if (longestInput > kvLimit)
+                {
+                    throw std::runtime_error("EDGELLM_INPUT_TOO_LONG: input length " + std::to_string(longestInput)
+                        + " exceeds the KV cache that could be mapped (" + std::to_string(kvLimit) + " tokens)");
+                }
+            }
+        }
+        else if (static_cast<int64_t>(kv.mappedTokens())
+            > static_cast<int64_t>(std::max(recentPeak, needed)) + kvShrinkSlackTokens())
+        {
+            size_t const freed = kv.shrinkTokens(std::max(recentPeak, needed));
+            int64_t const taken = growExpertCacheBytes(static_cast<int64_t>(freed));
+            LOG_INFO("Trimmed the KV cache to %d tokens, the peak need of the last %zu requests (%.1f MiB freed); the "
+                     "expert cache took %.1f MiB.",
+                kv.mappedTokens(), mKvNeedWindow.size(), freed / 1048576.0, taken / 1048576.0);
+        }
+    }
+    // A draft that owns its KV pool maps it the same way (EDGELLM_DRAFT_KV_GROWABLE): the draft positions never exceed
+    // the base's, so the base need is its need too.
+    if (draftGrowable)
+    {
+        rt::KVCacheManager& draftKv = mSharedResources->cacheManagers[1]->getKVCacheManager();
+        int32_t const draftNeeded = std::min(needed, mDeployment.draft->maxKVCacheCapacity);
+        if (!draftKv.ensureTokens(draftNeeded))
+        {
+            kvLimit = std::min(kvLimit, draftKv.mappedTokens());
+            LOG_WARNING("Draft KV cache needs %.1f MiB more for %d tokens and cannot grow (mapped %d tokens).",
+                draftKv.bytesToMap(draftNeeded) / 1048576.0, draftNeeded, draftKv.mappedTokens());
+            if (longestInput > kvLimit)
+            {
+                throw std::runtime_error("EDGELLM_INPUT_TOO_LONG: input length " + std::to_string(longestInput)
+                    + " exceeds the draft KV cache that could be mapped (" + std::to_string(kvLimit) + " tokens)");
+            }
+        }
+        else if (static_cast<int64_t>(draftKv.mappedTokens())
+            > static_cast<int64_t>(std::max(recentPeak, draftNeeded)) + kvShrinkSlackTokens())
+        {
+            size_t const freed = draftKv.shrinkTokens(std::max(recentPeak, draftNeeded));
+            LOG_INFO("Trimmed the draft KV cache to %d tokens (%.1f MiB freed).", draftKv.mappedTokens(),
+                freed / 1048576.0);
+        }
+    }
+    return kvLimit;
+}
+
 std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGeneration(LLMGenerationRequest const& request,
     LLMGenerationResponse& response, cudaStream_t stream, bool outputThinkerEmbeddings, TokenBroadcastFn tokenBroadcast,
     VisionGatherFn visionGather, int32_t parallelRank)
@@ -3367,6 +3510,18 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
     }
     ManagedKVCacheRequest* const managedRequest = managedKVCacheRequest.has_value() ? &*managedKVCacheRequest : nullptr;
 
+    // Fork: on-demand KV mapping. Before prefill touches a page: the identity page layout of a single-slot pool uses a
+    // dense prefix of pages, which this maps (a pool with retained context-cache pages is never on-demand).
+    int32_t kvLimit = mDeployment.base.maxKVCacheCapacity;
+    {
+        int32_t longestInput = 0;
+        for (std::vector<int32_t> const& tokenIds : context.rawBatchedInputIds)
+        {
+            longestInput = std::max(longestInput, static_cast<int32_t>(tokenIds.size()));
+        }
+        kvLimit = ensureKvForRequest(longestInput, request.maxGenerateLength, kvHeadroom);
+    }
+
     // Conduct the preparation work to handle a new set of sequences, including inputIds packing, input/output tensor
     // preparation, reset the KVCache state, and apply reused prefix KVCache if available.
     std::vector<int32_t> const* const contextCachePrefillStarts
@@ -3409,12 +3564,12 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
         residentInputLengths.push_back(static_cast<int32_t>(tokenIds.size()));
     }
     int32_t clampedMaxGenerateLength = clampMaxGenerateLengthForKVCapacity(residentInputLengths,
-        request.maxGenerateLength, mDeployment.base.maxKVCacheCapacity, kvHeadroom.baseExtraTokens);
+        request.maxGenerateLength, std::min(mDeployment.base.maxKVCacheCapacity, kvLimit), kvHeadroom.baseExtraTokens);
     if (kvHeadroom.draftExtraTokens > 0)
     {
         ELLM_CHECK(mDeployment.draft.has_value(), "Draft KV headroom requires a draft engine");
         clampedMaxGenerateLength = clampMaxGenerateLengthForKVCapacity(residentInputLengths, clampedMaxGenerateLength,
-            mDeployment.draft->maxKVCacheCapacity, kvHeadroom.draftExtraTokens);
+            std::min(mDeployment.draft->maxKVCacheCapacity, kvLimit), kvHeadroom.draftExtraTokens);
     }
     if (mBenchmarkOptions.maxDecodeRounds > 0)
     {

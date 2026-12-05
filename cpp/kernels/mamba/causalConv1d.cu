@@ -475,6 +475,107 @@ bool canImplementPackedVarlen(
 #endif
 }
 
+//! Fork: one thread per (token, channel); the sequence of a token is found by a binary search over cuSeqLens.
+//! Taps that fall before the sequence's first row read the gathered history (or zero without an initial state).
+template <typename T>
+__global__ void causalConv1dPackedDilatedKernel(T const* __restrict__ x, int32_t const* __restrict__ cuSeqLens,
+    int32_t const* __restrict__ hasInitialState, T const* __restrict__ history, T const* __restrict__ weight,
+    T const* __restrict__ bias, T* __restrict__ out, int32_t totalTokens, int32_t numSequences, int32_t dim,
+    int32_t width, int32_t dilation, int32_t historyLen)
+{
+    int32_t const token = static_cast<int32_t>(blockIdx.x);
+    int32_t const channel = static_cast<int32_t>(blockIdx.y * blockDim.x + threadIdx.x);
+    if (token >= totalTokens || channel >= dim)
+    {
+        return;
+    }
+    int32_t lo = 0;
+    int32_t hi = numSequences - 1;
+    while (lo < hi)
+    {
+        int32_t const mid = (lo + hi + 1) / 2;
+        if (cuSeqLens[mid] <= token)
+        {
+            lo = mid;
+        }
+        else
+        {
+            hi = mid - 1;
+        }
+    }
+    int32_t const sequence = lo;
+    int32_t const start = cuSeqLens[sequence];
+    int32_t const position = token - start;
+    bool const initial = hasInitialState[sequence] != 0;
+    float acc = bias != nullptr ? static_cast<float>(bias[channel]) : 0.f;
+    for (int32_t k = 0; k < width; ++k)
+    {
+        int32_t const source = position - (width - 1 - k) * dilation;
+        float value = 0.f;
+        if (source >= 0)
+        {
+            value = static_cast<float>(x[(static_cast<int64_t>(start) + source) * dim + channel]);
+        }
+        else if (initial)
+        {
+            value = static_cast<float>(
+                history[(static_cast<int64_t>(sequence) * dim + channel) * historyLen + historyLen + source]);
+        }
+        acc += static_cast<float>(weight[static_cast<int64_t>(channel) * width + k]) * value;
+    }
+    out[static_cast<int64_t>(token) * dim + channel] = static_cast<T>(acc);
+}
+
+bool canImplementPackedVarlenDilated(int32_t width, int32_t dilation)
+{
+    return dilation > 1 && width >= 2 && width <= kMaxWidth && (width - 1) * dilation + 1 <= kMaxStateLen;
+}
+
+void invokeCausalConv1dPackedDilated(trt_edgellm::rt::Tensor const& x, trt_edgellm::rt::Tensor const& cuSeqLens,
+    trt_edgellm::rt::Tensor const& hasInitialState, trt_edgellm::rt::Tensor const& history,
+    trt_edgellm::rt::Tensor const& weight, trt_edgellm::rt::OptionalInputTensor bias, trt_edgellm::rt::Tensor& out,
+    int32_t dilation, cudaStream_t stream)
+{
+    ELLM_CHECK(x.getShape().getNumDims() == 2 && out.getShape() == x.getShape() && weight.getShape().getNumDims() == 3
+            && history.getShape().getNumDims() == 3 && cuSeqLens.getShape().getNumDims() == 1,
+        "dilated packed conv requires x/out [T, dim], weight [dim, 1, width], history [N, dim, H], cuSeqLens [N + 1].");
+    int32_t const totalTokens = static_cast<int32_t>(x.getShape()[0]);
+    int32_t const dim = static_cast<int32_t>(x.getShape()[1]);
+    int32_t const width = static_cast<int32_t>(weight.getShape()[2]);
+    int32_t const numSequences = static_cast<int32_t>(cuSeqLens.getShape()[0]) - 1;
+    int32_t const historyLen = static_cast<int32_t>(history.getShape()[2]);
+    ELLM_CHECK(canImplementPackedVarlenDilated(width, dilation), "dilated packed conv: unsupported width/dilation.");
+    ELLM_CHECK(numSequences > 0 && weight.getShape()[0] == dim && weight.getShape()[1] == 1
+            && history.getShape()[0] == numSequences && history.getShape()[1] == dim
+            && historyLen == (width - 1) * dilation && hasInitialState.getShape()[0] == numSequences,
+        "dilated packed conv: shapes disagree (history_len must be (width - 1) * dilation).");
+    ELLM_CHECK(x.getDataType() == trt_edgellm::DataType::kHALF && out.getDataType() == trt_edgellm::DataType::kHALF
+            && weight.getDataType() == trt_edgellm::DataType::kHALF
+            && history.getDataType() == trt_edgellm::DataType::kHALF
+            && cuSeqLens.getDataType() == trt_edgellm::DataType::kINT32
+            && hasInitialState.getDataType() == trt_edgellm::DataType::kINT32,
+        "dilated packed conv requires FP16 tensors and INT32 metadata.");
+    half const* biasPtr = nullptr;
+    if (bias.has_value())
+    {
+        ELLM_CHECK(bias->get().getShape() == trt_edgellm::rt::Coords{dim}
+                && bias->get().getDataType() == trt_edgellm::DataType::kHALF,
+            "bias must be FP16 [dim].");
+        biasPtr = bias->get().dataPointer<half>();
+    }
+    if (totalTokens == 0)
+    {
+        return;
+    }
+    int32_t constexpr kThreads{256};
+    dim3 const grid(static_cast<uint32_t>(totalTokens), static_cast<uint32_t>((dim + kThreads - 1) / kThreads));
+    causalConv1dPackedDilatedKernel<half><<<grid, kThreads, 0, stream>>>(x.dataPointer<half>(),
+        cuSeqLens.dataPointer<int32_t>(), hasInitialState.dataPointer<int32_t>(), history.dataPointer<half>(),
+        weight.dataPointer<half>(), biasPtr, out.dataPointer<half>(), totalTokens, numSequences, dim, width, dilation,
+        historyLen);
+    CUDA_CHECK(cudaPeekAtLastError());
+}
+
 //! One thread per (sequence, channel) copies the trailing historyLen columns of a resident row into its dense row
 //! and publishes identity row indices and hasInitialState for the packed kernel. A sequence whose state index is
 //! outside [0, numRows) starts from a zero state, like the padded kernels.

@@ -42,6 +42,7 @@
 #include "runtime/modelArtifacts.h"
 #include "runtime/multiDevice/parallelConfig.h"
 #include "runtime/preprocess/embeddingPreprocessor.h"
+#include "runtime/kvNeedWindow.h"
 #include "runtime/preprocess/gemma4EmbeddingPreprocessor.h"
 #include "runtime/preprocess/qwen4ExpNgramPreprocessor.h"
 #include "runtime/preprocess/stepPreparer.h"
@@ -862,6 +863,14 @@ private:
     std::unique_ptr<ContextCacheCoordinator> mContextCache;
     //! Declared after the context cache so SWA work drains before its lease-owned page references are released.
     std::unique_ptr<BoundedSwaKVPageManager> mBoundedSwaKVPageManager;
+    //! Fork: recent per-request KV needs; the target an on-demand mapped pool is trimmed back to.
+    KvNeedWindow mKvNeedWindow{makeKvNeedWindowFromEnv()};
+
+    //! Fork: map the on-demand KV pools (EDGELLM_KV_INITIAL_TOKENS) for a request of @p longestInput tokens plus
+    //! @p maxGenerateLength and the decoder headroom; trim them back to the recent peak need when they are far larger.
+    //! @return the KV tokens this request may use (the deployment capacity when the pools are fully mapped)
+    //! @throws std::runtime_error (EDGELLM_INPUT_TOO_LONG) when not even the input fits in what could be mapped
+    int32_t ensureKvForRequest(int32_t longestInput, int32_t maxGenerateLength, DecodingKvHeadroom const& kvHeadroom);
 
     //! Admission-scoped MRope staging ([1, maxKVCacheCapacity, rotaryDim]): the admission
     //! preprocess writes here until the batch-one execution copies it to active-row scratch.

@@ -192,6 +192,11 @@ CompactPhaseSupport causalConv1dCompactSupport(
     }
     try
     {
+        // Fork: dilated depthwise convs (Qwen4 n-gram conv, dilation 3) run a plain CUDA packed kernel on any SM.
+        if (mamba_ssm::canImplementPackedVarlenDilated(width, dilation))
+        {
+            return {true, nullptr};
+        }
         if (!mamba_ssm::canImplementPackedVarlen(smVersion, width, dilation))
         {
             return {false, "no packed-varlen causal_conv1d kernel for this SM, width and dilation in this build"};

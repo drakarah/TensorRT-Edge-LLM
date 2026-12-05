@@ -1068,6 +1068,28 @@ def test_compact_phase_matches_separate_prefill_and_decode(
                      max_seq=256,
                      max_state_rows=8,
                      state_len=state_len)
+    _check_compact_matches_separate(repo_root, cfg, label, prefill, decode)
+
+
+@pytest.mark.parametrize("state_len", [9, 10], ids=lambda s: f"state{s}")
+@pytest.mark.parametrize("label,prefill,decode", _CONV_COMPACT_CASES)
+def test_dilated_compact_phase_matches_separate_prefill_and_decode(
+        repo_root, label, prefill, decode, state_len):
+    """Fork: a dilated depthwise conv (width 4, dilation 3: the Qwen4 n-gram
+    conv) runs phase 8 through the plain CUDA packed kernel on every SM and
+    equals separate execution like the dilation-1 layers; state_len 10 keeps a
+    column the dilated taps must ignore."""
+    cfg = ConvConfig(dim=128,
+                     width=4,
+                     dilation=3,
+                     max_batch=_CONV_POOL_ROWS,
+                     max_seq=256,
+                     max_state_rows=8,
+                     state_len=state_len)
+    _check_compact_matches_separate(repo_root, cfg, label, prefill, decode)
+
+
+def _check_compact_matches_separate(repo_root, cfg, label, prefill, decode):
     gen = torch.Generator().manual_seed(6160 + len(prefill) + len(decode))
     query_lengths = [q for _, q, _ in prefill] + [1] * len(decode)
     slots = [slot for slot, _, _ in prefill] + decode
@@ -1151,18 +1173,11 @@ def test_compact_prefill_skips_out_of_range_state_indices(repo_root):
     pytest.param({}, {"use_mtp": True},
                  "256 channels, width 4, dilation 1, spec-verify state",
                  id="spec_verify"),
-    pytest.param({
-        "dim": 128,
-        "dilation": 3,
-        "state_len": 9
-    }, {},
-                 "128 channels, width 4, dilation 3",
-                 id="dilation_3"),
 ])
 def test_compact_phase_rejected_for_unsupported_layer(repo_root, cfg_overrides,
                                                       runner_kwargs, shape,
                                                       capfd):
-    """On every GPU, a spec-verify layer or a dilated convolution rejects
+    """On every GPU, a spec-verify layer rejects
     phase 8 with the unsupported-layer error, which names the layer and its
     shape, without touching the resident state pool."""
     fields = dict(dim=256, width=4, max_batch=8, max_seq=64, max_state_rows=8)
@@ -1189,17 +1204,20 @@ def test_compact_phase_rejected_for_unsupported_layer(repo_root, cfg_overrides,
         "dilation": 3,
         "state_len": 9
     }, {},
-                 False,
+                 "any_sm",
                  id="dilation_3"),
 ])
 def test_build_reports_whether_the_layer_reserved_the_compact_workspace(
         repo_root, capfd, cfg_overrides, runner_kwargs, supported):
     """The engine build reports the layer as reserving the compact
     workspace exactly where it accepts compact execution: a depthwise layer
-    on the packed-varlen conv SMs, a spec-verify or dilated layer nowhere; a
+    on the packed-varlen conv SMs, a dilated one everywhere (fork), a
+    spec-verify layer nowhere; a
     layer that does not reserve it is named in a WARNING."""
     fields = dict(dim=256, width=4, max_batch=8, max_seq=64, max_state_rows=8)
     fields.update(cfg_overrides)
     runner = ConvRunner(repo_root, ConvConfig(**fields), **runner_kwargs)
-    assert_compact_workspace(runner.runner, supported
-                             and _device_sm() in COMPACT_CONV_SMS, capfd)
+    # Fork: a dilated layer runs the plain CUDA packed kernel on every SM.
+    expected = True if supported == "any_sm" else (
+        supported and _device_sm() in COMPACT_CONV_SMS)
+    assert_compact_workspace(runner.runner, expected, capfd)

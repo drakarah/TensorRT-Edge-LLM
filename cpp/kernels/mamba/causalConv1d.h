@@ -88,6 +88,27 @@ void invokeCausalConv1dPacked(trt_edgellm::rt::Tensor const& x, trt_edgellm::rt:
 bool canImplementPackedVarlen(int32_t smVersion, int32_t width, int32_t dilation);
 
 /*!
+ * \brief Fork: packed-varlen depthwise causal conv for dilation > 1 (plain CUDA; the CuTe DSL kernel is dilation 1
+ *        only). Used by the compact (chunked-prefill) path of CausalConv1dPlugin, e.g. Qwen4's n-gram conv (width 4,
+ *        dilation 3). Does not touch the resident state: capture it with invokeCapturePackedConvState.
+ *
+ * x:               [T, dim] FP16 packed rows; out: [T, dim] FP16, not overlapping x
+ * cuSeqLens:       [N + 1] INT32 exclusive prefix sums
+ * hasInitialState: [N] INT32, nonzero when historyStates[n] holds the sequence's preceding inputs
+ * history:         [N, dim, historyLen] FP16, historyLen = (width - 1) * dilation; column historyLen - j holds the
+ *                  input j positions before the sequence's first row
+ * weight:          [dim, 1, width]; bias: [dim] (optional)
+ */
+void invokeCausalConv1dPackedDilated(trt_edgellm::rt::Tensor const& x, trt_edgellm::rt::Tensor const& cuSeqLens,
+    trt_edgellm::rt::Tensor const& hasInitialState, trt_edgellm::rt::Tensor const& history,
+    trt_edgellm::rt::Tensor const& weight, trt_edgellm::rt::OptionalInputTensor bias, trt_edgellm::rt::Tensor& out,
+    int32_t dilation, cudaStream_t stream);
+
+//! \brief Whether invokeCausalConv1dPackedDilated accepts (width, dilation): dilation > 1, width <= 8 and a
+//!        receptive field (width - 1) * dilation + 1 <= 16.
+bool canImplementPackedVarlenDilated(int32_t width, int32_t dilation);
+
+/*!
  * \brief Gather the trailing history columns of selected resident conv states for a packed prefill.
  *
  * residentStates:  [rows, dim, state_len] FP16
