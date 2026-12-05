@@ -146,6 +146,15 @@ void gatherPagedKVToSplit(void const* pool, void* kDst, void* vDst, int32_t cons
     KVPoolQuant poolQuant, float kScale, float vScale, cudaStream_t stream, int32_t zeroFillTailTokens = -1,
     int32_t keepTrailingTokens = -1, bool rawInt8K = false, int32_t numPagesPerPlane = 0);
 
+//! Upstream signature: \p isFp8 selects an FP8 e4m3 pool (dequantised with kScale/vScale), else an FP16 pool.
+inline void gatherPagedKVToSplit(void const* pool, void* kDst, void* vDst, int32_t const* pageTable,
+    int32_t const* kvSeqLens, int32_t maxPagesPerSeq, int32_t batchSize, int32_t seqLen, int32_t numKVHeads,
+    int32_t headDim, size_t elemSize, bool isFp8, float kScale, float vScale, cudaStream_t stream)
+{
+    gatherPagedKVToSplit(pool, kDst, vDst, pageTable, kvSeqLens, maxPagesPerSeq, batchSize, seqLen, numKVHeads,
+        headDim, elemSize, isFp8 ? KVPoolQuant::kFP8 : KVPoolQuant::kNONE, kScale, vScale, stream);
+}
+
 //! Gather a paged NHD K/V pool into the head-major [B,H,S,D] layout consumed by action engines.
 //! Tokens at or beyond each slot's live length are zero-filled, including the tail of a partial page.
 //! Element bytes are copied without conversion, preserving FP16 and one-byte FP8 storage semantics.
