@@ -102,7 +102,7 @@ MTPDecoder::MTPDecoder(DecodingRuntimeContext& runtime, std::filesystem::path co
         int32_t const wanted = std::atoi(env) + 1;
         // ...and the accepted-path buffers, which upstream sizes by maxAcceptedTokensPerRound().
         int32_t const window = std::min({wanted, static_cast<int32_t>(mRuntime.deployment.specConfig->maxVerifyTokens),
-            kernel::kEagleMaxAcceptedPathLength, LookupDraftPolicy::kMaxWindow,
+            kernel::kSpecMaxAcceptedPathLength, LookupDraftPolicy::kMaxWindow,
             mRuntime.deployment.maxAcceptedTokensPerRound()});
         if (mUseTree)
         {
@@ -1123,7 +1123,7 @@ void MTPDecoder::indexLookupTokens(DecodingInferenceContext& context)
 
 bool MTPDecoder::prepareLookupWindow(DecodingInferenceContext& context)
 {
-    if (context.activeBatchSize != 1 || context.hasGuidedDecoding || context.numLogprobs > 0)
+    if (context.activeBatchSize != 1 || context.hasGuidedDecoding || context.maxNumLogprobs() > 0)
     {
         return false;
     }

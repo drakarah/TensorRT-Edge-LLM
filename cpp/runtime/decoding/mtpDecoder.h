@@ -99,6 +99,7 @@ private:
     //! Fork: n-gram lookup windows (EDGELLM_MTP_LOOKUP): index generated tokens, propose a window from the cache.
     bool prepareLookupWindow(DecodingInferenceContext& context);
     void indexLookupTokens(DecodingInferenceContext& context);
+    void observeLookupRound(DecodingInferenceContext& context);
     bool runDraftModelAcceptToken(DecodingInferenceContext& context);
 
     DecodingRuntimeContext& mRuntime;
