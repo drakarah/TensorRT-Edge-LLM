@@ -379,7 +379,7 @@ bool MTPDecoder::decodeStep(DecodingInferenceContext& context)
     if (mLookupMaxLength > 0)
     {
         // A lookup round widens the verify window; every other round, and every error path, runs at the served size.
-        mRuntime.deployment.specConfig->verifySize = mServedVerifySize;
+        mRuntime.deployment.specConfig->verifyTokenCount = mServedVerifySize;
         if (context.generationRound == 0)
         {
             mLookupIndexed = 0;
@@ -393,7 +393,7 @@ bool MTPDecoder::decodeStep(DecodingInferenceContext& context)
         {
             if (self.mLookupMaxLength > 0)
             {
-                self.mRuntime.deployment.specConfig->verifySize = self.mServedVerifySize;
+                self.mRuntime.deployment.specConfig->verifyTokenCount = self.mServedVerifySize;
             }
         }
     } verifySizeGuard{*this};
@@ -1158,7 +1158,7 @@ bool MTPDecoder::prepareLookupWindow(DecodingInferenceContext& context)
         mDraftAttentionMask.rawPointer(), mask.data(), mask.size(), cudaMemcpyHostToDevice, context.stream));
     // pageable host memory: the copies above are staged before they return, so the vectors may go out of scope
 
-    mRuntime.deployment.specConfig->verifySize = window;
+    mRuntime.deployment.specConfig->verifyTokenCount = window;
     mLookupRound = true;
     mRoundWindow = window;
     mRoundMatch = match;

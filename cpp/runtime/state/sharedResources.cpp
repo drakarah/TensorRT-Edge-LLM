@@ -326,7 +326,7 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
     // and conv snapshots; commit applies only the accepted path to persistent state pools.
     {
         ELLM_CHECK(packedVSpeculationSupported(bundle),
-            "Packed V rows support speculative decoding only in MTP chain mode (draftingTopK = 1) with at most "
+            "Packed V rows support speculative decoding only in MTP chain mode (draftTopK = 1) with at most "
             + std::to_string(kPackedVMaxSpecRows)
                 + " verify rows and an unpacked draft pool: the tree commit copies KV rows at the unpacked stride.");
         int32_t const baseMaxIntermediateSeqLen = baseVerifyIntermediateSeqLen(bundle);

@@ -191,8 +191,8 @@ inline bool packedVSpeculationSupported(DeploymentConfig const& deployment)
         return true;
     }
     return !draftPacked && deployment.specDecodeMode() == SpecDecodeMode::kMTP && deployment.specConfig.has_value()
-        && !mtpDraftsTree(deployment.specConfig->draftingTopK)
-        && deployment.specConfig->maxVerifySize <= kPackedVMaxSpecRows;
+        && !mtpDraftsTree(deployment.specConfig->draftTopK)
+        && deployment.specConfig->maxVerifyTokens <= kPackedVMaxSpecRows;
 }
 
 //! Create a `DeploymentConfig` from engine config paths and optional user-side drafting.
