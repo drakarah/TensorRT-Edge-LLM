@@ -1508,6 +1508,11 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
             {
                 mRuntime.preprocess.gemma4Ple->reshapeOutputsTokenMajor(batchSize * verifySize);
             }
+            if (mRuntime.preprocess.qwen4Ngram)
+            {
+                // Capture-time rows are stale buffer contents; replays bind the rows embedRuns writes per verify.
+                mRuntime.preprocess.qwen4Ngram->reshapeOutputsTokenMajor(batchSize * verifySize);
+            }
 
             if (!mUseTree)
             {
