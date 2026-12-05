@@ -22,6 +22,7 @@
 #include "common/logger.h"
 #include "common/stringUtils.h"
 #include "common/tensor.h"
+#include "common/trtInterop.h"
 #include "kernels/moe/moeAlignSumKernels.h"
 #include "kernels/moe/moeMarlinIndicesKernels.h"
 #include "kernels/moe/moeScaledSwiGluKernels.h"
@@ -45,6 +46,7 @@ namespace trt_edgellm
 {
 namespace plugins
 {
+using nvinfer1::DataType;
 
 namespace
 {
@@ -553,26 +555,26 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
         int32_t const numTokens = static_cast<int32_t>(numTokens64);
         int32_t const moeBlockSize = getTunedMoeBlockSize(numTokens64);
 
-        rt::Tensor hiddenStatesTensor(const_cast<void*>(inputs[1]), rt::Coords{hiddenStatesDesc.dims},
-            rt::DeviceType::kGPU, hiddenStatesDesc.type);
+        rt::Tensor hiddenStatesTensor(const_cast<void*>(inputs[1]), rt::toCoords(hiddenStatesDesc.dims),
+            rt::DeviceType::kGPU, fromTrt(hiddenStatesDesc.type));
 
         // Weights arrive as INT8 (view of Marlin int32-packed); Marlin expects INT32
         rt::Tensor gateUpQWeightsTensor(const_cast<void*>(inputs[2]),
             rt::Coords{mNumExperts, mHiddenSize / 16, 2 * (2 * mMoeInterSize)}, rt::DeviceType::kGPU,
-            DataType::kINT32);
+            trt_edgellm::DataType::kINT32);
         rt::Tensor gateUpScalesTensor(
-            const_cast<void*>(inputs[3]), rt::Coords{inputDesc[3].dims}, rt::DeviceType::kGPU, inputDesc[3].type);
+            const_cast<void*>(inputs[3]), rt::toCoords(inputDesc[3].dims), rt::DeviceType::kGPU, fromTrt(inputDesc[3].type));
         rt::Tensor gateUpBiasPrimeTensor(
-            const_cast<void*>(inputs[4]), rt::Coords{inputDesc[4].dims}, rt::DeviceType::kGPU, inputDesc[4].type);
+            const_cast<void*>(inputs[4]), rt::toCoords(inputDesc[4].dims), rt::DeviceType::kGPU, fromTrt(inputDesc[4].type));
 
         rt::Tensor downQWeightsTensor(const_cast<void*>(inputs[5]),
-            rt::Coords{mNumExperts, mMoeInterSize / 16, 2 * mHiddenSize}, rt::DeviceType::kGPU, DataType::kINT32);
+            rt::Coords{mNumExperts, mMoeInterSize / 16, 2 * mHiddenSize}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
         rt::Tensor downScalesTensor(
-            const_cast<void*>(inputs[6]), rt::Coords{inputDesc[6].dims}, rt::DeviceType::kGPU, inputDesc[6].type);
+            const_cast<void*>(inputs[6]), rt::toCoords(inputDesc[6].dims), rt::DeviceType::kGPU, fromTrt(inputDesc[6].type));
         rt::Tensor downBiasPrimeTensor(
-            const_cast<void*>(inputs[7]), rt::Coords{inputDesc[7].dims}, rt::DeviceType::kGPU, inputDesc[7].type);
+            const_cast<void*>(inputs[7]), rt::toCoords(inputDesc[7].dims), rt::DeviceType::kGPU, fromTrt(inputDesc[7].type));
 
-        rt::Tensor outputTensor(outputs[0], rt::Coords{outputDesc[0].dims}, rt::DeviceType::kGPU, outputDesc[0].type);
+        rt::Tensor outputTensor(outputs[0], rt::toCoords(outputDesc[0].dims), rt::DeviceType::kGPU, fromTrt(outputDesc[0].type));
 
         // Get GPU info
         int32_t dev = 0;
@@ -588,8 +590,8 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
         int32_t maxPaddedBlocks = divUp(maxPaddedSlots, moeBlockSize);
 
         // Step 1: top-k routing outputs (router_logits from inputs[0] FP32, cast done in Python)
-        rt::Tensor routerLogitsTensor(const_cast<void*>(inputs[0]), rt::Coords{inputDesc[0].dims}, rt::DeviceType::kGPU,
-            nvinfer1::DataType::kFLOAT);
+        rt::Tensor routerLogitsTensor(const_cast<void*>(inputs[0]), rt::toCoords(inputDesc[0].dims), rt::DeviceType::kGPU,
+            trt_edgellm::DataType::kFLOAT);
         // Selected expert weights and indices per token [numTokens, topK] for routing and aggregation
         float* topkWeightsPtr = static_cast<float*>(
             assignTensorFromWorkspace(alignedWorkspacePtr, {numTokens, mTopK}, DataType::kFLOAT).rawPointer());
@@ -636,9 +638,9 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
 
         // ==================== Step 1: sigmoid top-k routing on router_logits ====================
         rt::Tensor topkWeightsTensor(
-            topkWeightsPtr, {numTokens, mTopK}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
+            topkWeightsPtr, {numTokens, mTopK}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
         rt::Tensor topkIndicesTensor(
-            topkIndicesPtr, {numTokens, mTopK}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+            topkIndicesPtr, {numTokens, mTopK}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
 
         // Sigmoid scores, plain top-k (no groups, no correction bias), optional renormalisation. The routing weights only
         // enter the down GEMM, so the 2^k that undoes the SwiGLU scale is folded into the routed scaling factor
@@ -647,8 +649,8 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
         rt::OptionalInputTensor selectionBias = std::nullopt;
         rt::Tensor biasTensor(
             mHasSelectionBias != 0 ? const_cast<void*>(inputs[8]) : nullptr,
-            rt::Coords{mHasSelectionBias != 0 ? inputDesc[8].dims : inputDesc[0].dims}, rt::DeviceType::kGPU,
-            nvinfer1::DataType::kFLOAT);
+            rt::toCoords(mHasSelectionBias != 0 ? inputDesc[8].dims : inputDesc[0].dims), rt::DeviceType::kGPU,
+            trt_edgellm::DataType::kFLOAT);
         if (mHasSelectionBias != 0)
         {
             selectionBias = biasTensor;
@@ -659,7 +661,7 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
 
         // Reshape hidden_states to 2D for expert GEMMs
         rt::Tensor hiddenStates2D(const_cast<void*>(hiddenStatesTensor.rawPointer()), {numTokens, mHiddenSize},
-            rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+            rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
 
         // ==================== Step 2: Prepare Marlin GEMM Indices ====================
         CUDA_CHECK(cudaMemsetAsync(slotsPerExpertWorkspace, 0, mNumExperts * sizeof(int32_t), stream));
@@ -677,14 +679,14 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
         CUDA_CHECK(cudaGetLastError());
 
         rt::Tensor sortedTokenIdsTensor(
-            sortedTokenIdsPtr, {maxPaddedSlots}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-        rt::Tensor expertIdsTensor(expertIdsPtr, {maxPaddedBlocks}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+            sortedTokenIdsPtr, {maxPaddedSlots}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+        rt::Tensor expertIdsTensor(expertIdsPtr, {maxPaddedBlocks}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
         rt::Tensor numTokensPostPaddedTensor(
-            numTokensPostPaddedPtr, {1}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+            numTokensPostPaddedPtr, {1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
         rt::Tensor topkWeightsFlatTensor(
-            topkWeightsFlatPtr, {maxPaddedSlots}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
+            topkWeightsFlatPtr, {maxPaddedSlots}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
         rt::Tensor marlinWorkspaceTensor(
-            marlinWorkspacePtr, {marlinWorkspaceSize}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+            marlinWorkspacePtr, {marlinWorkspaceSize}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
 
         kernel::launchBuildMarlinIndicesKernel(slotsByExpertWorkspace, slotsPerExpertWorkspace, paddedCountsPtr,
             paddedOffsetsPtr, topkWeightsPtr, sortedTokenIdsPtr, topkWeightsFlatPtr, expertIdsPtr, numTokens, mTopK,
@@ -692,7 +694,7 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
 
         // ==================== Step 3: Gate-Up Projection (Marlin INT4 GEMM) ====================
         rt::Tensor gateUpOutputTensor(
-            gateUpOutputPtr, {totalSlots, 2 * mMoeInterSize}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+            gateUpOutputPtr, {totalSlots, 2 * mMoeInterSize}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
 
         moeAffineW4A16MarlinGemm(hiddenStates2D, gateUpOutputTensor, gateUpQWeightsTensor, gateUpScalesTensor,
             gateUpBiasPrimeTensor, sortedTokenIdsTensor, expertIdsTensor, numTokensPostPaddedTensor,
@@ -701,14 +703,14 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
 
         // ==================== Step 4: SwiGLU, scaled by 2^-k ====================
         rt::Tensor activationOutputTensor(
-            activationOutputPtr, {totalSlots, mMoeInterSize}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+            activationOutputPtr, {totalSlots, mMoeInterSize}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
         moeScaledSwiGlu(gateUpOutputPtr, activationOutputPtr, totalSlots, mMoeInterSize,
             std::ldexp(1.0F, -mActScaleLog2), stream);
         CUDA_CHECK(cudaGetLastError());
 
         // ==================== Step 5: Down Projection (Marlin INT4 GEMM) ====================
         rt::Tensor downOutputTensor(
-            downOutputPtr, {totalSlots, mHiddenSize}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+            downOutputPtr, {totalSlots, mHiddenSize}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
 
         // Routing weights in padded slot order for down GEMM (mulTopkWeights=true)
         float* topkWeightsPaddedPtr = static_cast<float*>(
@@ -717,7 +719,7 @@ int32_t Int4MoeAffinePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTe
         CUDA_CHECK(cudaMemcpyAsync(
             topkWeightsPaddedPtr, topkWeightsPtr, totalSlots * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         rt::Tensor topkWeightsPaddedTensor(
-            topkWeightsPaddedPtr, {maxPaddedSlots}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
+            topkWeightsPaddedPtr, {maxPaddedSlots}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
 
         moeAffineW4A16MarlinGemm(activationOutputTensor, downOutputTensor, downQWeightsTensor, downScalesTensor,
             downBiasPrimeTensor, sortedTokenIdsTensor, expertIdsTensor, numTokensPostPaddedTensor,
