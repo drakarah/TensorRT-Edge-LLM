@@ -119,8 +119,30 @@ class Qwen4HyperMixer(nn.Module):
             module_name=f"{prefix}.block_inject_weight")
                                     if use_combine else None)
 
+    def prepare_plugin(self) -> None:
+        """Build the Qwen4HcMixerPlugin operands after the weights are loaded: (1 + w) norm weight, the down and inject
+        weights stacked into one [rank (+ hc), 4H] matrix, the up weight transposed to [rank, 4H] (FP16)."""
+        w_down = self.input_mix_weight_down.weight.detach().to(torch.float16)
+        if self.block_inject_weight is not None:
+            w_down = torch.cat([w_down, self.block_inject_weight.weight.detach().to(torch.float16)], dim=0)
+        self.register_buffer("plugin_norm_weight",
+                             (1.0 + self.hc_norm.weight.detach().float()).to(torch.float16), persistent=False)
+        self.register_buffer("plugin_down_inj", w_down.contiguous(), persistent=False)
+        self.register_buffer("plugin_up_t",
+                             self.input_mix_weight_up.weight.detach().to(torch.float16).t().contiguous(),
+                             persistent=False)
+        self.use_plugin = True
+
     def forward(self, x: torch.Tensor):
         """x [T, 4H] -> (mixed [T, H], injection [T, 4] or None)."""
+        if getattr(self, "use_plugin", False):
+            from ..ops import qwen4_hc_mixer, qwen4_hc_mixer_final
+            eps = float(self.hc_norm.eps)
+            if self.block_inject_weight is None:
+                return qwen4_hc_mixer_final(x, self.plugin_norm_weight, self.plugin_down_inj, self.plugin_up_t,
+                                            self.hc, self.hidden, self.plugin_up_t.shape[0], eps), None
+            return qwen4_hc_mixer(x, self.plugin_norm_weight, self.plugin_down_inj, self.plugin_up_t, self.hc,
+                                  self.hidden, self.plugin_up_t.shape[0], eps)
         normed = self.hc_norm(x)
         w = F.silu(self.input_mix_weight_down(normed) * (1.0 / self.hc))
         w = torch.sigmoid(self.input_mix_weight_up(w))
@@ -361,6 +383,11 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
                 layer.ple.conv_bias = torch.zeros_like(
                     layer.ple.conv_bias, device=self.ple_conv_weight.device)
         gc.conv_kernel = QWEN4_CONV_WIDTH
+        # Hyper-connection mixers as one plugin each (EDGELLM_QWEN4_HC_PLUGIN=1; default off until engine parity is shown).
+        if os.environ.get("EDGELLM_QWEN4_HC_PLUGIN") == "1":
+            for module in self.modules():
+                if isinstance(module, Qwen4HyperMixer):
+                    module.prepare_plugin()
         self._conv_width_finalized = True
 
     # ------------------------------------------------------------------

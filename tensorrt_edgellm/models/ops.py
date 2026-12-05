@@ -26,6 +26,7 @@ import os
 from typing import List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
@@ -2497,3 +2498,61 @@ def _(
                         head_size,
                         dtype=qkv.dtype,
                         device=qkv.device), torch.empty_like(past_key_value))
+
+
+# ---------------------------------------------------------------------------
+# Qwen4 hyper-connection mixer plugin (Qwen4HcMixerPlugin)
+# ---------------------------------------------------------------------------
+
+
+def _qwen4_hc_mixer_eager(x: torch.Tensor, norm_weight: torch.Tensor,
+                          down_inj: torch.Tensor, up_t: torch.Tensor,
+                          hc: int, hidden: int, rank: int, inject: int,
+                          eps: float):
+    """FP32 reference of the plugin (same math as kernels/qwen4/hcMixerKernels.h)."""
+    lead = x.shape[:-1]
+    xf = x.float().reshape(-1, hc, hidden)
+    normed = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    normed = normed.reshape(-1, hc * hidden) * norm_weight.float()
+    d = normed @ down_inj.float().t()
+    w1 = F.silu(d[:, :rank] / hc)
+    gate = torch.sigmoid(w1 @ up_t.float())
+    mixed = (gate * normed).reshape(-1, hc, hidden).mean(dim=1)
+    mixed = mixed.to(x.dtype).reshape(*lead, hidden)
+    if not inject:
+        return mixed, None
+    inj = (2.0 * torch.sigmoid(d[:, rank:rank + hc] / hc)).to(x.dtype)
+    return mixed, inj.reshape(*lead, hc)
+
+
+@torch.library.custom_op("trt_edgellm::qwen4_hc_mixer", mutates_args=())
+def qwen4_hc_mixer(x: torch.Tensor, norm_weight: torch.Tensor,
+                   down_inj: torch.Tensor, up_t: torch.Tensor, hc: int,
+                   hidden: int, rank: int,
+                   eps: float) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Qwen4 mixer with injection: (mixed [.., hidden], injection [.., hc])."""
+    mixed, inj = _qwen4_hc_mixer_eager(x, norm_weight, down_inj, up_t, hc,
+                                       hidden, rank, 1, eps)
+    return mixed, inj
+
+
+@qwen4_hc_mixer.register_fake
+def _(x, norm_weight, down_inj, up_t, hc, hidden, rank, eps):
+    lead = x.shape[:-1]
+    return x.new_empty(*lead, hidden), x.new_empty(*lead, hc)
+
+
+@torch.library.custom_op("trt_edgellm::qwen4_hc_mixer_final",
+                         mutates_args=())
+def qwen4_hc_mixer_final(x: torch.Tensor, norm_weight: torch.Tensor,
+                         down: torch.Tensor, up_t: torch.Tensor, hc: int,
+                         hidden: int, rank: int, eps: float) -> torch.Tensor:
+    """Qwen4 final mixer (no injection): mixed [.., hidden]."""
+    mixed, _ = _qwen4_hc_mixer_eager(x, norm_weight, down, up_t, hc, hidden,
+                                     rank, 0, eps)
+    return mixed
+
+
+@qwen4_hc_mixer_final.register_fake
+def _(x, norm_weight, down, up_t, hc, hidden, rank, eps):
+    return x.new_empty(*x.shape[:-1], hidden)

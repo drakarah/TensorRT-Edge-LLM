@@ -2386,6 +2386,39 @@ _dflash2_grouped_dynamic_conv_schema = OpSchema(
     ],
 )
 
+
+# ---------------------------------------------------------------------------
+# trt_edgellm::Qwen4HcMixerPlugin
+# ---------------------------------------------------------------------------
+
+_qwen4_hc_mixer_schema = OpSchema(
+    name="Qwen4HcMixerPlugin",
+    domain="trt_edgellm",
+    since_version=_SCHEMA_SINCE_VERSION,
+    doc="Qwen4 hyper-connection mixer: grouped RMSNorm, low-rank gate, stream mean (+ injection weights).",
+    inputs=[
+        OpSchema.FormalParameter(name="x", description="Residual streams [.., hc*hidden]", type_str="T"),
+        OpSchema.FormalParameter(name="norm_weight", description="1 + norm weight [hc*hidden]", type_str="T"),
+        OpSchema.FormalParameter(name="down_inj", description="Down (+ inject) weight [rows, hc*hidden]", type_str="T"),
+        OpSchema.FormalParameter(name="up_t", description="Up weight transposed [rank, hc*hidden]", type_str="T"),
+    ],
+    outputs=[
+        OpSchema.FormalParameter(name="mixed", description="Block input [.., hidden]", type_str="T"),
+        OpSchema.FormalParameter(name="injection",
+                                 description="Injection weights [.., hc] (inject = 1 only)",
+                                 type_str="T",
+                                 param_option=OpSchema.FormalParameterOption.Optional),
+    ],
+    type_constraints=[("T", ["tensor(float16)"], "FP16.")],
+    attributes=[
+        OpSchema.Attribute(name="hc", type=OpSchema.AttrType.INT, description="Streams.", required=True),
+        OpSchema.Attribute(name="hidden", type=OpSchema.AttrType.INT, description="Stream width.", required=True),
+        OpSchema.Attribute(name="rank", type=OpSchema.AttrType.INT, description="Low rank.", required=True),
+        OpSchema.Attribute(name="inject", type=OpSchema.AttrType.INT, description="Injection output.", required=True),
+        OpSchema.Attribute(name="eps", type=OpSchema.AttrType.FLOAT, description="RMSNorm eps.", required=True),
+    ],
+)
+
 # ---------------------------------------------------------------------------
 # Gemma4 Audio Attention Plugin
 # ---------------------------------------------------------------------------
@@ -2698,6 +2731,7 @@ _ALL_CUSTOM_SCHEMAS: tuple[OpSchema, ...] = (
     _dflash_target_kv_cache_update_schema,
     _dflash2_grouped_dynamic_conv_schema,
     _gemma4_audio_attention_plugin_schema,
+    _qwen4_hc_mixer_schema,
 )
 
 _registered_tensorrt_edgellm_schemas: bool = False

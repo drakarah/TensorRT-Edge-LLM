@@ -141,6 +141,12 @@ find_library(
   HINTS ${CUDA_DIR} ${CUDA_TARGET_DIR}
   PATH_SUFFIXES lib lib64)
 
+# cuBLAS: used by the Qwen4 hyper-connection mixer plugin for its large-batch (prefill) GEMMs.
+find_library(
+  CUBLAS_LIB cublas
+  HINTS ${CUDA_DIR} ${CUDA_TARGET_DIR}
+  PATH_SUFFIXES lib lib64)
+
 find_library(
   CUDA_DRIVER_LIB cuda
   HINTS ${CUDA_DIR} ${CUDA_TARGET_DIR}

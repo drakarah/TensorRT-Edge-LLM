@@ -313,7 +313,7 @@ target_include_directories(NvInfer_edgellm_plugin
 target_link_libraries(
   NvInfer_edgellm_plugin
   PRIVATE commonLibraryExt edgellmPluginJit edgellmKernels
-          ${CUDA_DRIVER_LINK_LIB} ${CUDART_LIB})
+          ${CUDA_DRIVER_LINK_LIB} ${CUDART_LIB} ${CUBLAS_LIB})
 add_cross_build_link_options(NvInfer_edgellm_plugin)
 edgellm_apply_qnx_warning_suppressions(NvInfer_edgellm_plugin)
 edgellm_set_hidden_visibility(NvInfer_edgellm_plugin)

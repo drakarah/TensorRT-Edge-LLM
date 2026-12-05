@@ -1841,6 +1841,57 @@ def _dflash2_grouped_dynamic_conv_translation(
 
 
 # ---------------------------------------------------------------------------
+# Qwen4 hyper-connection mixer
+# ---------------------------------------------------------------------------
+
+
+@script()
+def _qwen4_hc_mixer_translation(
+    x: onnxscript.FLOAT16,
+    norm_weight: onnxscript.FLOAT16,
+    down_inj: onnxscript.FLOAT16,
+    up_t: onnxscript.FLOAT16,
+    hc: int,
+    hidden: int,
+    rank: int,
+    eps: float,
+) -> tuple[onnxscript.FLOAT16, onnxscript.FLOAT16]:
+    mixed, inj = _trt_edgellm.Qwen4HcMixerPlugin(x,
+                                                 norm_weight,
+                                                 down_inj,
+                                                 up_t,
+                                                 hc=hc,
+                                                 hidden=hidden,
+                                                 rank=rank,
+                                                 inject=1,
+                                                 eps=eps,
+                                                 _outputs=2)
+    return mixed, inj
+
+
+@script()
+def _qwen4_hc_mixer_final_translation(
+    x: onnxscript.FLOAT16,
+    norm_weight: onnxscript.FLOAT16,
+    down: onnxscript.FLOAT16,
+    up_t: onnxscript.FLOAT16,
+    hc: int,
+    hidden: int,
+    rank: int,
+    eps: float,
+) -> onnxscript.FLOAT16:
+    return _trt_edgellm.Qwen4HcMixerPlugin(x,
+                                           norm_weight,
+                                           down,
+                                           up_t,
+                                           hc=hc,
+                                           hidden=hidden,
+                                           rank=rank,
+                                           inject=0,
+                                           eps=eps)
+
+
+# ---------------------------------------------------------------------------
 # Gemma4 Audio Attention Plugin
 # ---------------------------------------------------------------------------
 
@@ -1965,6 +2016,10 @@ def build_custom_translation_table() -> dict:
         _dflash_target_kv_cache_update_translation,
         torch.ops.trt_edgellm.dflash2_grouped_dynamic_conv.default:
         _dflash2_grouped_dynamic_conv_translation,
+        torch.ops.trt_edgellm.qwen4_hc_mixer.default:
+        _qwen4_hc_mixer_translation,
+        torch.ops.trt_edgellm.qwen4_hc_mixer_final.default:
+        _qwen4_hc_mixer_final_translation,
         # TRT native attention ops (used by Alpamayo)
         torch.ops.trt.rope_onnx.default:
         _rope_onnx_translation,
