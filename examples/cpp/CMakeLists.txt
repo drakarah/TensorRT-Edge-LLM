@@ -30,6 +30,12 @@ target_include_directories(
          $<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/common/windows>)
 target_link_libraries(edgellmApplicationSupport PUBLIC TensorRTEdgeLLM::Core)
 target_link_libraries(edgellmApplicationSupport PRIVATE ${CMAKE_DL_LIBS})
+# Fork: no device link in this host-only static library. Its cmake_device_link.o device-links all of
+# libedgellmCore.a but depends only on its own objects, so it went stale when a Core kernel changed; the stale copy
+# then shadowed the executables' device code ("named symbol not found" for a new kernel instantiation). The
+# applications resolve device symbols themselves (CUDA_RESOLVE_DEVICE_SYMBOLS ON below).
+set_target_properties(edgellmApplicationSupport
+                      PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
 if(COMMAND edgellm_apply_qnx_warning_suppressions)
   edgellm_apply_qnx_warning_suppressions(edgellmApplicationSupport)
 endif()
