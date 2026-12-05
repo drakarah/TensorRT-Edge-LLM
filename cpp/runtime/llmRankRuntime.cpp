@@ -608,6 +608,15 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, DeploymentOpti
 
         // At least one multimodal runner must be available
         ELLM_CHECK(mAudioRunner || mVisionRunner, "No valid multimodal engine found in " + multimodalEngineDir);
+        // Fork: without image_token_id the embedding preprocessor never splices the vision features and MRoPE
+        // positions stay 1-D, so image prompts are answered from the bare <|image_pad|> embedding (a plausible but
+        // invented description). Seen with an LLM exported from a text-only checkpoint config.
+        ELLM_CHECK(!mVisionRunner || mDeployment.base.imageTokenId >= 0,
+            "A vision engine is loaded but the LLM engine config has no image_token_id: image features would be "
+            "ignored. Add image_token_id (and video/vision_start/vision_end ids) to the LLM config.json.");
+        ELLM_CHECK(!mAudioRunner || mDeployment.base.audioTokenId >= 0,
+            "An audio engine is loaded but the LLM engine config has no audio_token_id: audio features would be "
+            "ignored. Add audio_token_id to the LLM config.json.");
 
         std::string const actionDir = multimodalEngineDir + "/action";
         if (std::filesystem::exists(std::filesystem::path(actionDir) / "action.engine"))
