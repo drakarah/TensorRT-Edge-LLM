@@ -63,6 +63,11 @@ public:
     void embed(RaggedExecutionBatch const& batch, std::vector<std::array<int32_t, 2>> const& previous,
         cudaStream_t stream);
 
+    //! As embed() for explicit runs: run k is hostTokens[starts[k] .. starts[k] + lengths[k]) in a buffer of
+    //! physicalTokens rows (speculative verify: the accepted token followed by the chain of drafts per sequence).
+    void embedRuns(int32_t const* hostTokens, std::vector<int32_t> const& starts, std::vector<int32_t> const& lengths,
+        std::vector<std::array<int32_t, 2>> const& previous, int64_t physicalTokens, cudaStream_t stream);
+
     //! The two tokens before each sequence's first executed token (absolute position batch.pastLengths[k]): positions
     //! inside the prompt come from `prompts[k]` (the full original prompt, reused prefix included), later positions from
     //! `live[k]`, whose last entry is the sequence's last executed token in this step. -1 before position 0.

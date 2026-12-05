@@ -1145,6 +1145,8 @@ LLMEngineConfig parseDraftEngineConfig(std::filesystem::path const& configPath)
     // for MTP.
     cfg.baseModelHiddenSize = getRequired<int32_t>(configJson, "base_model_hidden_size");
     requirePositive(cfg.baseModelHiddenSize, "base_model_hidden_size");
+    cfg.draftHiddenStatesWidth = configJson.value("draft_hidden_states_width", cfg.hiddenSize);
+    requirePositive(cfg.draftHiddenStatesWidth, "draft_hidden_states_width");
 
     if (cfg.specDecodeType == SpecDecodeMode::kGemma4MTP)
     {

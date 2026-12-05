@@ -1514,6 +1514,7 @@ _QWEN3_5_MTP_CONFIG_MODEL_TYPES = frozenset({
     "qwen3_5_moe_text",
     "qwen3_omni_next_text",
     "qwen3_omni_next_text_moe",
+    "qwen4_moe_text",
 })
 
 

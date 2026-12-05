@@ -263,19 +263,27 @@ void Qwen4NgramPreprocessor::gatherToken(int64_t const* rows, uint16_t* outHalfB
 void Qwen4NgramPreprocessor::embed(
     RaggedExecutionBatch const& batch, std::vector<std::array<int32_t, 2>> const& previous, cudaStream_t stream)
 {
-    int64_t const physicalTokens = batch.shape.physicalTokens;
-    size_t const numSequences = batch.queryLengths.size();
+    std::vector<int32_t> starts(batch.queryStartOffsets.begin(), batch.queryStartOffsets.begin() + batch.queryLengths.size());
+    std::vector<int32_t> lengths(batch.queryLengths.begin(), batch.queryLengths.end());
+    embedRuns(batch.hostTokenIds.dataPointer<int32_t>(), starts, lengths, previous, batch.shape.physicalTokens, stream);
+}
+
+void Qwen4NgramPreprocessor::embedRuns(int32_t const* hostTokens, std::vector<int32_t> const& starts,
+    std::vector<int32_t> const& lengths, std::vector<std::array<int32_t, 2>> const& previous, int64_t physicalTokens,
+    cudaStream_t stream)
+{
+    size_t const numSequences = lengths.size();
+    ELLM_CHECK(starts.size() == numSequences, "Qwen4 n-gram: one start offset per run is required");
     ELLM_CHECK(physicalTokens > 0 && physicalTokens <= mMaxPhysicalTokens, "Qwen4 n-gram buffer too small for this step");
     ELLM_CHECK(previous.size() == numSequences, "Qwen4 n-gram: one previous-token pair per sequence is required");
     int32_t const dim = embedDim();
-    int32_t const* hostTokens = batch.hostTokenIds.dataPointer<int32_t>();
 
     // Rows of every executed token; padding slots keep -1 and become zero rows.
     mRowScratch.assign(static_cast<size_t>(physicalTokens) * mHeads, -1);
     for (size_t k = 0; k < numSequences; ++k)
     {
-        int32_t const start = batch.queryStartOffsets[k];
-        int32_t const count = batch.queryLengths[k];
+        int32_t const start = starts[k];
+        int32_t const count = lengths[k];
         ELLM_CHECK(start >= 0 && count >= 0 && start + count <= physicalTokens, "Qwen4 n-gram: bad ragged layout");
         computeRowsForRun(hostTokens + start, count, previous[k], mRowScratch.data() + static_cast<size_t>(start) * mHeads);
     }

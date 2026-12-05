@@ -16,6 +16,7 @@
  */
 
 #include "runtime/decoding/mtpDecoder.h"
+#include "runtime/preprocess/qwen4NgramPreprocessor.h"
 #include "common/bindingNames.h"
 #include "common/checkMacros.h"
 #include "common/cudaUtils.h"
@@ -380,6 +381,7 @@ bool MTPDecoder::runDraftModelPrefill(DecodingInferenceContext& context)
 
     int32_t const activeBatchSize = context.activeBatchSize;
     int32_t const draftHiddenSize = mRuntime.deployment.specConfig->draftHiddenSize;
+    int32_t const draftStateWidth = mRuntime.deployment.specConfig->draftHiddenStateWidth;
     int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
     int32_t const inputIdsLength
         = *std::max_element(context.effectivePrefillLengths.begin(), context.effectivePrefillLengths.end());
@@ -390,11 +392,11 @@ bool MTPDecoder::runDraftModelPrefill(DecodingInferenceContext& context)
 
     check::check(mRuntime.preprocess.idsInput.reshape({activeBatchSize, inputIdsLength}), "Tensor reshape failed");
     check::check(
-        mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, inputIdsLength, draftHiddenSize}),
+        mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, inputIdsLength, draftStateWidth}),
         "Tensor reshape failed");
     check::check(
         mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftHiddenSize}),
+    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftStateWidth}),
         "Tensor reshape failed");
     check::check(mRuntime.base.pipelineIO.hostContextLengths.reshape({activeBatchSize}), "Tensor reshape failed");
 
@@ -457,11 +459,11 @@ bool MTPDecoder::runDraftModelPrefill(DecodingInferenceContext& context)
     check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape(
                      {physicalTokens, mRuntime.deployment.specConfig->baseOutputHiddenDim}),
         "Tensor reshape failed");
-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({physicalTokens, draftHiddenSize}),
+    check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({physicalTokens, draftStateWidth}),
         "Tensor reshape failed");
     check::check(
         mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftHiddenSize}),
+    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftStateWidth}),
         "Tensor reshape failed");
 
     bool prefillSuccess = mDraftExecutor->prepare(kPrefillProfile, prefillDims, mDraftTensorMap, context.stream);
@@ -490,6 +492,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
 
     int32_t const activeBatchSize = context.activeBatchSize;
     int32_t const draftHiddenSize = mRuntime.deployment.specConfig->draftHiddenSize;
+    int32_t const draftStateWidth = mRuntime.deployment.specConfig->draftHiddenStateWidth;
     int32_t const baseOutputHiddenDim = mRuntime.deployment.specConfig->baseOutputHiddenDim;
     int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
     // Tree mode drafts the chain with topK=1 mechanics; draftingTopK only sets the
@@ -550,7 +553,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
                      {activeBatchSize, paddedDraftProposalSize, baseOutputHiddenDim}),
         "Tensor reshape failed");
     check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape(
-                     {activeBatchSize, paddedDraftProposalSize, draftHiddenSize}),
+                     {activeBatchSize, paddedDraftProposalSize, draftStateWidth}),
         "Tensor reshape failed");
 
     // Must stay below the reshapes: only the bound region is cleared.
@@ -570,7 +573,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
 
     check::check(mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftTopK, draftVocabSize}),
         "Tensor reshape failed");
-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftTopK, draftHiddenSize}),
+    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftTopK, draftStateWidth}),
         "Tensor reshape failed");
 
     for (int32_t round = 0; round < mRuntime.deployment.specConfig->draftingStep - 1; round++)
@@ -587,7 +590,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
             selectAllTopK(mDraftTokenScoresTable, std::ref(mRuntime.sampling.scores), mRuntime.sampling.indices,
                 draftTopK, mRuntime.sampling.workspace, context.stream);
             check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape(
-                             {activeBatchSize, paddedDraftProposalSize, draftHiddenSize}),
+                             {activeBatchSize, paddedDraftProposalSize, draftStateWidth}),
                 "Tensor reshape failed");
             kernel::assembleDraftTreeInput(mDraftTokenIdsTable, mRuntime.base.pipelineIO.draftHiddenStatesOut,
                 mRuntime.sampling.indices, mRuntime.preprocess.idsInput, mRuntime.base.pipelineIO.draftHiddenStatesIn,
@@ -599,7 +602,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
         check::check(mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftTopK, draftVocabSize}),
             "Tensor reshape failed");
         check::check(
-            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftTopK, draftHiddenSize}),
+            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftTopK, draftStateWidth}),
             "Tensor reshape failed");
         check::check(
             mRuntime.base.pipelineIO.inputsEmbeds.reshape({activeBatchSize, paddedDraftProposalSize, draftHiddenSize}),
@@ -631,12 +634,12 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
             mRuntime.base.pipelineIO.inputsEmbeds.reshape({proposalTokens, draftHiddenSize}), "Tensor reshape failed");
         check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape({proposalTokens, baseOutputHiddenDim}),
             "Tensor reshape failed");
-        check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({proposalTokens, draftHiddenSize}),
+        check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({proposalTokens, draftStateWidth}),
             "Tensor reshape failed");
         check::check(mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize * draftTopK, draftVocabSize}),
             "Tensor reshape failed");
         check::check(
-            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize * draftTopK, draftHiddenSize}),
+            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize * draftTopK, draftStateWidth}),
             "Tensor reshape failed");
         check::check(mRuntime.base.pipelineIO.specDecodePositionIds.reshape({proposalTokens}), "Tensor reshape failed");
         check::check(mRuntime.base.pipelineIO.packedAttentionMask.reshape(
@@ -657,7 +660,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
             copyLogitsRowToStack(/*depthRow=*/round + 2);
         }
         check::check(
-            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize * draftTopK, draftHiddenSize}),
+            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize * draftTopK, draftStateWidth}),
             "Tensor reshape failed");
         check::check(
             mRuntime.sampling.indices.reshape({activeBatchSize * draftTopK, draftTopK}), "Tensor reshape failed");
@@ -803,6 +806,31 @@ bool MTPDecoder::runBaseModelVerification(DecodingInferenceContext& context)
     if (mRuntime.preprocess.gemma4Ple)
     {
         mRuntime.preprocess.gemma4Ple->embed(mRuntime.preprocess.idsInput, context.stream);
+    }
+    if (mRuntime.preprocess.qwen4Ngram)
+    {
+        // Qwen4 n-gram rows of the verify tokens: per sequence the accepted token followed by its chain of drafts. A
+        // tree's n-gram context would be its ancestors, not the linear predecessors: chain mode only.
+        ELLM_CHECK(!mUseTree, "Qwen4 MTP supports chain drafting only (the n-gram embedding needs linear predecessors)");
+        int32_t const verifySize = mRuntime.deployment.specConfig->verifySize;
+        std::vector<int32_t> hostIds(static_cast<size_t>(activeBatchSize) * verifySize);
+        CUDA_CHECK(cudaMemcpyAsync(hostIds.data(), mRuntime.preprocess.idsInput.rawPointer(),
+            hostIds.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, context.stream));
+        CUDA_CHECK(cudaStreamSynchronize(context.stream));
+        // previousTokens() needs the absolute position of each sequence's last live token (the accepted token that
+        // opens the verify run): full prompt length + generated count - 1.
+        RaggedExecutionBatch anchor;
+        std::vector<int32_t> starts(activeBatchSize), lengths(activeBatchSize, verifySize);
+        for (int32_t k = 0; k < activeBatchSize; ++k)
+        {
+            starts[k] = k * verifySize;
+            anchor.queryLengths.push_back(1);
+            anchor.pastLengths.push_back(static_cast<int32_t>(context.rawBatchedInputIds[k].size())
+                + context.currentGenerateLengths[k] - 1);
+        }
+        mRuntime.preprocess.qwen4Ngram->embedRuns(hostIds.data(), starts, lengths,
+            Qwen4NgramPreprocessor::previousTokens(context.rawBatchedInputIds, context.tokenIds, anchor),
+            static_cast<int64_t>(activeBatchSize) * verifySize, context.stream);
     }
 
     int32_t const selectTokenSize = activeBatchSize * mRuntime.deployment.specConfig->verifySize;
@@ -1203,16 +1231,17 @@ bool MTPDecoder::runDraftModelAcceptToken(DecodingInferenceContext& context)
 
     int32_t const activeBatchSize = context.activeBatchSize;
     int32_t const draftHiddenSize = mRuntime.deployment.specConfig->draftHiddenSize;
+    int32_t const draftStateWidth = mRuntime.deployment.specConfig->draftHiddenStateWidth;
     int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
     int64_t const inputIdsLength = mAcceptedTokenIds.getShape()[1];
 
     check::check(mRuntime.preprocess.idsInput.reshape({activeBatchSize, inputIdsLength}), "Tensor reshape failed");
     check::check(
-        mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, inputIdsLength, draftHiddenSize}),
+        mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, inputIdsLength, draftStateWidth}),
         "Tensor reshape failed");
     check::check(
         mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftHiddenSize}),
+    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftStateWidth}),
         "Tensor reshape failed");
 
     decoder_utils::zeroActiveRegion(mRuntime.base.pipelineIO.draftHiddenStatesIn, context.stream);
@@ -1261,7 +1290,7 @@ bool MTPDecoder::runDraftModelAcceptToken(DecodingInferenceContext& context)
     check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape(
                      {physicalTokens, mRuntime.deployment.specConfig->baseOutputHiddenDim}),
         "Tensor reshape failed");
-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({physicalTokens, draftHiddenSize}),
+    check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({physicalTokens, draftStateWidth}),
         "Tensor reshape failed");
     check::check(mRuntime.base.pipelineIO.specDecodePositionIds.reshape({physicalTokens}), "Tensor reshape failed");
     check::check(mRuntime.base.pipelineIO.packedAttentionMask.reshape(
@@ -1313,6 +1342,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
     int32_t const paddedDraftProposalSize = mRuntime.deployment.specConfig->draftingStep * draftTopK;
     int32_t const draftingStep = mRuntime.deployment.specConfig->draftingStep;
     int32_t const draftHiddenSize = mRuntime.deployment.specConfig->draftHiddenSize;
+    int32_t const draftStateWidth = mRuntime.deployment.specConfig->draftHiddenStateWidth;
     int32_t const baseOutputHiddenDim = mRuntime.deployment.specConfig->baseOutputHiddenDim;
     int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
 
@@ -1331,7 +1361,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
                              {batchSize, paddedDraftProposalSize, baseOutputHiddenDim}),
                 "Tensor reshape failed");
             check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape(
-                             {batchSize, paddedDraftProposalSize, draftHiddenSize}),
+                             {batchSize, paddedDraftProposalSize, draftStateWidth}),
                 "Tensor reshape failed");
             check::check(mDraftProposalSize.reshape({batchSize}), "Tensor reshape failed");
             check::check(mDraftAttentionMask.reshape({batchSize, paddedDraftProposalSize, paddedDraftProposalSize}),
@@ -1341,7 +1371,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
                 "Tensor reshape failed");
             check::check(mRuntime.base.pipelineIO.outputLogits.reshape({batchSize, draftTopK, draftVocabSize}),
                 "Tensor reshape failed");
-            check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize, draftTopK, draftHiddenSize}),
+            check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize, draftTopK, draftStateWidth}),
                 "Tensor reshape failed");
             check::check(
                 mRuntime.base.pipelineIO.inputsEmbeds.reshape({batchSize, paddedDraftProposalSize, draftHiddenSize}),
@@ -1365,12 +1395,12 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
                 "Tensor reshape failed");
             check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape({proposalTokens, baseOutputHiddenDim}),
                 "Tensor reshape failed");
-            check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({proposalTokens, draftHiddenSize}),
+            check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({proposalTokens, draftStateWidth}),
                 "Tensor reshape failed");
             check::check(mRuntime.base.pipelineIO.outputLogits.reshape({batchSize * draftTopK, draftVocabSize}),
                 "Tensor reshape failed");
             check::check(
-                mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize * draftTopK, draftHiddenSize}),
+                mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize * draftTopK, draftStateWidth}),
                 "Tensor reshape failed");
             check::check(
                 mRuntime.base.pipelineIO.specDecodePositionIds.reshape({proposalTokens}), "Tensor reshape failed");
@@ -1393,7 +1423,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
         {
             check::check(
                 mRuntime.base.pipelineIO.outputLogits.reshape({batchSize, draftVocabSize}), "Tensor reshape failed");
-            check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize, draftHiddenSize}),
+            check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize, draftStateWidth}),
                 "Tensor reshape failed");
             // Tree mode caps the accepted path length at verifySize (see runBaseModelVerification).
             int32_t const maxAcceptDepth
@@ -1404,7 +1434,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
                     mRuntime.base.pipelineIO.baseHiddenStates.reshape({batchSize, acceptLength, baseOutputHiddenDim}),
                     "Tensor reshape failed");
                 check::check(
-                    mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({batchSize, acceptLength, draftHiddenSize}),
+                    mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({batchSize, acceptLength, draftStateWidth}),
                     "Tensor reshape failed");
                 check::check(mAcceptLength.reshape({batchSize}), "Tensor reshape failed");
                 std::vector<int32_t> acceptLengthsVec(batchSize, acceptLength);
@@ -1434,7 +1464,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
                     "Tensor reshape failed");
                 check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape({acceptTokens, baseOutputHiddenDim}),
                     "Tensor reshape failed");
-                check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({acceptTokens, draftHiddenSize}),
+                check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({acceptTokens, draftStateWidth}),
                     "Tensor reshape failed");
                 check::check(
                     mRuntime.base.pipelineIO.specDecodePositionIds.reshape({acceptTokens}), "Tensor reshape failed");

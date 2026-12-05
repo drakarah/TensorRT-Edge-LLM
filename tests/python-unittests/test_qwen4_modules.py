@@ -222,3 +222,37 @@ def test_gdn_output_gate_is_sigmoid_for_qwen4_and_silu_by_default():
     layer = Qwen4DecoderLayer(cfg, gc, 0, "gdn", has_ple=False)
     assert layer.linear_attn.output_gate_act == "sigmoid"
     assert torch.allclose(layer.linear_attn._output_gate(z), torch.sigmoid(z))
+
+
+def test_mtp_input_fusion_matches_sglang_formula():
+    """Qwen4 MTP input fusion vs SGLang Qwen4ExpForCausalLMMTP._fuse_residual_linear_shared: e = fc_embedding(gnorm(emb))
+    broadcast over the streams, plus fc_hidden applied per stream to gnorm_{4H}(hidden) (one norm over all 4 streams)."""
+    from tensorrt_edgellm.models.qwen4.modeling_qwen4_mtp import Qwen4MtpDraftModel
+    cfg = _cfg()
+    cfg.qwen4_cfg.update({"indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 16})
+    torch.manual_seed(5)
+    m = Qwen4MtpDraftModel.__new__(Qwen4MtpDraftModel)
+    torch.nn.Module.__init__(m)
+    from tensorrt_edgellm.models.qwen4.modeling_qwen4_mtp import GemmaRMSNorm
+    m.hc = HC
+    m.pre_fc_norm_embedding = GemmaRMSNorm(H, EPS)
+    m.pre_fc_norm_hidden = GemmaRMSNorm(HC * H, EPS)
+    m.fc_embedding = torch.nn.Linear(H, H, bias=False)
+    m.fc_hidden = torch.nn.Linear(H, H, bias=False)
+    with torch.no_grad():
+        m.pre_fc_norm_embedding.weight.copy_(0.1 * torch.randn(H))
+        m.pre_fc_norm_hidden.weight.copy_(0.1 * torch.randn(HC * H))
+    m = m.float()
+    T = 5
+    emb = torch.randn(T, H)
+    hidden = 30 * torch.randn(T, HC * H)
+    hidden[2] = 0.0  # all-zero residual row: the norm must stay finite
+    got = m.fuse_inputs(emb, hidden)
+
+    def gnorm(x, w):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * (1 + w)
+    e = m.fc_embedding(gnorm(emb, m.pre_fc_norm_embedding.weight))
+    h = gnorm(hidden, m.pre_fc_norm_hidden.weight).view(T, HC, H)
+    ref = (e.unsqueeze(-2) + m.fc_hidden(h)).view(T, HC * H)
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)

@@ -89,6 +89,9 @@ struct SpecDecodeConfig
     //! spec-decode strategies; the actual value differs per strategy (EAGLE-3
     //! draft has its own independent hidden size; MTP draft equals base hidden size).
     int32_t draftHiddenSize{};
+    //! Width of the draft's hidden_states_from_draft input and hidden_states output (= draftHiddenSize except for
+    //! drafts that carry a wider residual, e.g. Qwen4 MTP: 4 x hidden).
+    int32_t draftHiddenStateWidth{};
     int32_t maxVerifySize{};        //!< Max seq_len the base engine accepts for proposal verification
     int32_t maxDraftProposalSize{}; //!< Max seq_len the draft engine accepts for proposal generation
 

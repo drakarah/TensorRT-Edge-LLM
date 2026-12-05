@@ -320,6 +320,7 @@ TensorRegistry buildRegistryForSpecDecodeDraft(DeploymentConfig const& bundle)
 
     LLMEngineConfig const& cfg = *bundle.draft;
     int32_t const draftHiddenSize = bundle.specConfig->draftHiddenSize;
+    int32_t const draftStateWidth = bundle.specConfig->draftHiddenStateWidth;
     int32_t const baseOutputHiddenDim = bundle.specConfig->baseOutputHiddenDim;
     int32_t const draftVocabSize = cfg.outputVocabSize;
 
@@ -338,7 +339,7 @@ TensorRegistry buildRegistryForSpecDecodeDraft(DeploymentConfig const& bundle)
 
     // hidden_states_from_draft: [physicalTokens, draftHiddenSize] HALF
     reg.addTensor({binding_names::kDraftModelHiddenStates, TensorIO::kInput, nvinfer1::DataType::kHALF,
-        {sym(&InferenceDims::seqLen), fixed(draftHiddenSize)}});
+        {sym(&InferenceDims::seqLen), fixed(draftStateWidth)}});
 
     addKVPageTableSpec(reg, cfg);
 
@@ -371,7 +372,7 @@ TensorRegistry buildRegistryForSpecDecodeDraft(DeploymentConfig const& bundle)
 
     // hidden_states (output): [selectedRows, draftHiddenSize] HALF
     reg.addTensor({binding_names::kOutputHiddenStates, TensorIO::kOutput, nvinfer1::DataType::kHALF,
-        {sym(&InferenceDims::selectLen), fixed(draftHiddenSize)}});
+        {sym(&InferenceDims::selectLen), fixed(draftStateWidth)}});
 
     // ---------------------------------------------------------------
     // KV cache (draft engine always uses plugin path)

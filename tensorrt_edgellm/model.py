@@ -111,11 +111,13 @@ _QWEN3_5_MTP_BASE_MODEL_TYPES = frozenset({
     "qwen3_5_moe",
     "qwen3_5_moe_text",
     "qwen3_omni_next_text_moe",
+    "qwen4_moe_text",
 })
 _QWEN3_5_MTP_DRAFT_MODEL_TYPES = frozenset({
     "qwen3_5_text",
     "qwen3_5_moe_text",
     "qwen3_omni_next_text_moe",
+    "qwen4_moe_text",
 })
 
 
@@ -524,6 +526,9 @@ class AutoModel:
                 from .models.qwen3_omni_next import \
                     Qwen3OmniNextMoeMtpDraftModel
                 model_class = Qwen3OmniNextMoeMtpDraftModel
+            elif draft_model_type == "qwen4_moe_text":
+                from .models.qwen4.modeling_qwen4_mtp import Qwen4MtpDraftModel
+                model_class = Qwen4MtpDraftModel
             elif draft_model_type == "qwen3_5_moe_text":
                 from .models.qwen3_5_moe import Qwen3_5MoeMtpDraftModel
                 model_class = Qwen3_5MoeMtpDraftModel

@@ -717,9 +717,12 @@ def build_runtime_llm_config_dict(
     if config.is_mtp_draft:
         # draft_vocab_size stays the full vocab; reduced_vocab_size, if set,
         # narrows only the logits width. Base hidden states use hidden_size.
+        # Qwen4: the draft reads and emits the 4-stream residual (hc x hidden); its token embedding stays hidden wide.
+        hc_width = (config.qwen4_cfg or {}).get("hc_count", 1) * config.hidden_size
         out.update({
             "draft_vocab_size": config.vocab_size,
-            "base_model_hidden_size": config.hidden_size,
+            "base_model_hidden_size": hc_width,
+            "draft_hidden_states_width": hc_width,
         })
 
     if config.gemma4_mtp_base:

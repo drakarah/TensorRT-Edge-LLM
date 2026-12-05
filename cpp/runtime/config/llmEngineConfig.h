@@ -212,6 +212,9 @@ struct LLMEngineConfig
     //! `base.hiddenSize` for MTP. The deployment factory copies this into
     //! `DeploymentConfig::specDecode->baseOutputHiddenDim`.
     int32_t baseModelHiddenSize{0};
+    //! Width of the draft engine's own hidden-state input/output (hidden_states_from_draft, hidden_states). Defaults to
+    //! hiddenSize; Qwen4's MTP draft carries the 4-stream residual (4 x hidden). From draft_hidden_states_width.
+    int32_t draftHiddenStatesWidth{0};
 
     //! Cached draft proposal block size for DFlash/JetSpec/DSpark. Parsed from the
     //! mode-specific config object (`dflash_config`, `jetspec_config`, or `dspark_config`).

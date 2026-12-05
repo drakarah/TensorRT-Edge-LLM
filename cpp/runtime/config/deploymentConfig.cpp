@@ -460,6 +460,8 @@ DeploymentConfig createDeploymentConfig(std::filesystem::path const& baseConfigP
         // derive from base.hiddenSize directly — that's correct only for EAGLE-3.
         specConfig.baseOutputHiddenDim = cfg.draft->baseModelHiddenSize;
         specConfig.draftHiddenSize = cfg.draft->hiddenSize;
+        specConfig.draftHiddenStateWidth
+            = cfg.draft->draftHiddenStatesWidth > 0 ? cfg.draft->draftHiddenStatesWidth : cfg.draft->hiddenSize;
         specConfig.maxVerifySize = cfg.base.maxVerifyTreeSize;
         specConfig.maxDraftProposalSize = cfg.draft->maxDraftTreeSize;
         specConfig.draftingTopK = draftingConfig->draftingTopK;

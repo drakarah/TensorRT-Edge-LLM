@@ -50,7 +50,7 @@ import torch.nn.functional as F
 from ...config import LAYER_GDN, GdnConfig, ModelConfig
 from ..default.modeling_default import OnnxSpec
 from ..linear import make_linear
-from ..ops import causal_conv1d
+from ..ops import causal_conv1d, causal_conv1d_with_intermediate
 from ..qwen3_5.modeling_qwen3_5_text import (GatedAttention, GdnMixer,
                                              Qwen3_5CausalLM)
 from ..qwen3_moe.modeling_qwen3_moe import Qwen3SparseMoeBlock
@@ -229,6 +229,16 @@ class Qwen4PLE(nn.Module):
         gated = (torch.sigmoid(gate).to(value.dtype).unsqueeze(-1) *
                  value.unsqueeze(-2)).reshape(T, self.hc * self.hidden)
         gated_normed = self.norm_conv(gated)
+        if kw.get("collect_intermediate_states"):
+            conv_out, conv_state_out, intermediate = causal_conv1d_with_intermediate(
+                gated_normed, conv_weight, self.conv_bias, conv_state, kw["query_lengths"], kw["query_start_offsets"],
+                kw["state_indices"], stride=1, padding=conv_weight.shape[-1] - 1, dilation=1,
+                groups=self.hc * self.hidden, execution_phase_marker=kw["execution_phase_marker"],
+                context_sequence_count_carrier=kw["context_sequence_count_carrier"],
+                tree_parent_ids=kw.get("tree_parent_ids"), tree_depths=kw.get("tree_depths"),
+                use_ddtree_state=kw.get("tree_parent_ids") is not None)
+            self._last_intermediate_conv = intermediate
+            return gated + F.silu(conv_out), conv_state_out
         conv_out, conv_state_out, _ = causal_conv1d(
             gated_normed,
             conv_weight,
@@ -300,13 +310,15 @@ class Qwen4DecoderLayer(nn.Module):
             hidden = hidden + add
         mixed, inj = self.attn_hyper_connection(hidden)
         if self.layer_type == LAYER_GDN:
-            (out, conv_out, rec_out, _,
-             _) = self.linear_attn.forward_ragged(
+            (out, conv_out, rec_out, int_conv,
+             int_rec) = self.linear_attn.forward_ragged(
                  mixed, kw["conv_state"], kw["recurrent_state"],
                  kw["query_start_offsets"], kw["query_lengths"],
                  kw["state_indices"], kw["execution_phase_marker"],
-                 kw["context_sequence_count_carrier"])
-            state = (conv_out, rec_out)
+                 kw["context_sequence_count_carrier"],
+                 tree_parent_ids=kw.get("tree_parent_ids"), tree_depths=kw.get("tree_depths"),
+                 use_intermediate_state=bool(kw.get("collect_intermediate_states")))
+            state = (conv_out, rec_out, int_conv, int_rec)
         else:
             out, present_kv = self.self_attn.forward_ragged(
                 mixed, kw["past_key_value"], kw["rope_rotary_cos_sin"],
@@ -315,7 +327,12 @@ class Qwen4DecoderLayer(nn.Module):
                 kw["attention_sequence_lengths"], kw["state_indices"],
                 kw["execution_phase_marker"],
                 kw["context_sequence_count_carrier"], kw["kv_page_table"],
-                kw.get("skip_softmax_scale"))
+                kw.get("skip_softmax_scale"),
+                attention_position_ids=kw.get("attention_position_ids"),
+                packed_attention_mask=kw.get("packed_attention_mask"),
+                tree_parent_ids=kw.get("tree_parent_ids"),
+                tree_depths=kw.get("tree_depths"),
+                valid_tree_counts=kw.get("valid_tree_counts"))
             state = (present_kv, )
         out = out.reshape(hidden.shape[0], -1)
         if "mixer" in _DEBUG_ZERO:
@@ -403,7 +420,14 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
                        state_indices, execution_phase_marker,
                        context_sequence_count_carrier, kv_page_table,
                        logits_indices, conv_states, recurrent_states,
-                       skip_softmax_scale, ngram_embeds, ple_conv_state):
+                       skip_softmax_scale, ngram_embeds, ple_conv_state,
+                       attention_position_ids=None, packed_attention_mask=None,
+                       tree_parent_ids=None, tree_depths=None, valid_tree_counts=None):
+        """Plain engine: (logits, kv, conv, rec, ple_conv). MTP base (config.mtp_base): additionally the 4-wide residual of
+        every token before the final mixer (the MTP head's input) and the per-token intermediate conv/recurrent states of
+        the GDN layers and the PLE conv (speculative verify rollback)."""
+        from ..qwen3_5.modeling_qwen3_5_text import _is_mtp_base_export
+        spec = _is_mtp_base_export(self.config)
         common = dict(
             rope_rotary_cos_sin=rope_rotary_cos_sin,
             positions=positions,
@@ -419,7 +443,15 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
             ngram_embeds=ngram_embeds,
             ple_conv_state=ple_conv_state,
             ple_conv_weight=getattr(self, "ple_conv_weight", None),
+            attention_position_ids=attention_position_ids,
+            packed_attention_mask=packed_attention_mask,
+            tree_parent_ids=tree_parent_ids,
+            tree_depths=tree_depths,
+            valid_tree_counts=valid_tree_counts,
+            collect_intermediate_states=spec,
         )
+        int_conv: List[torch.Tensor] = []
+        int_rec: List[torch.Tensor] = []
         hidden = inputs_embeds.repeat(1, self.model.hc)
         present_kv: List[torch.Tensor] = []
         present_conv: List[torch.Tensor] = []
@@ -429,13 +461,15 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
         g_idx = 0
         for layer, lt in zip(self.model.layers, self.model.layer_types):
             if lt == LAYER_GDN:
-                hidden, (c, r), p = layer.forward_ragged(
+                hidden, (c, r, ic, ir), p = layer.forward_ragged(
                     hidden,
                     conv_state=conv_states[g_idx],
                     recurrent_state=recurrent_states[g_idx],
                     **common)
                 present_conv.append(c)
                 present_rec.append(r)
+                int_conv.append(ic)
+                int_rec.append(ir)
                 g_idx += 1
             else:
                 hidden, (kv, ), p = layer.forward_ragged(
@@ -447,7 +481,11 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
         selected = torch.index_select(hidden, 0, logits_indices)
         mixed, _ = self.model.hyper_connection_mixer(selected)
         logits = self.lm_head(mixed).to(torch.float32)
-        return logits, present_kv, present_conv, present_rec, ple_conv_out
+        if not spec:
+            return logits, present_kv, present_conv, present_rec, ple_conv_out
+        ple_layer = next(l for l in self.model.layers if l.ple is not None)
+        int_conv.append(ple_layer.ple._last_intermediate_conv)  # conv-only slot Ng comes after the GDN layers
+        return logits, hidden, present_kv, present_conv, present_rec, ple_conv_out, int_conv, int_rec
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -504,11 +542,18 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
         # present_conv_state_{Ng} sits after the GDN conv states.
         insert_at = output_names.index(f"present_conv_state_{Ng - 1}") + 1
         output_names.insert(insert_at, f"present_conv_state_{Ng}")
+        from ..qwen3_5.modeling_qwen3_5_text import _is_mtp_base_export
+        spec = _is_mtp_base_export(config)
+        if spec:  # the PLE conv's per-token intermediate state follows the GDN ones
+            at = output_names.index(f"intermediate_conv_state_{Ng - 1}") + 1
+            output_names.insert(at, f"intermediate_conv_state_{Ng}")
         dyn = list(base.dynamic_shapes)
         conv0 = base.input_names.index("conv_state_0")
         dyn.append({0: dyn[0][0]})  # ngram_embeds: physical tokens
         dyn.append({0: dyn[conv0][0]})  # same state_pool dim as the GDN states
-        wrapped = _make_qwen4_wrapper(self, Na, Ng)
+        tree_inputs = [n for n in ("attention_position_ids", "packed_attention_mask", "tree_parent_ids",
+                                   "tree_depths", "valid_tree_counts") if n in base.input_names]
+        wrapped = _make_qwen4_wrapper(self, Na, Ng, spec=spec, tree_inputs=tree_inputs)
         wrapped.eval()
         return OnnxSpec(wrapped=wrapped,
                         args=args,
@@ -517,7 +562,9 @@ class Qwen4CausalLM(Qwen3_5CausalLM):
                         dynamic_shapes=dyn)
 
 
-def _make_qwen4_wrapper(model: nn.Module, Na: int, Ng: int, with_ple: bool = True) -> nn.Module:
+def _make_qwen4_wrapper(model: nn.Module, Na: int, Ng: int, with_ple: bool = True, spec: bool = False,
+                        tree_inputs: "List[str] | None" = None) -> nn.Module:
+    tree_inputs = list(tree_inputs or [])
     params = (["inputs_embeds"] + [f"past_key_values_{i}" for i in range(Na)] +
               [
                   "rope_rotary_cos_sin", "positions", "query_start_offsets",
@@ -526,8 +573,34 @@ def _make_qwen4_wrapper(model: nn.Module, Na: int, Ng: int, with_ple: bool = Tru
                   "execution_phase_marker", "context_sequence_count_carrier",
                   "kv_page_table", "logits_indices"
               ] + [f"conv_state_{i}" for i in range(Ng)] +
-              [f"recurrent_state_{i}" for i in range(Ng)] + ["skip_softmax_scale"] +
+              [f"recurrent_state_{i}" for i in range(Ng)] + ["skip_softmax_scale"] + tree_inputs +
               (["ngram_embeds", "ple_conv_state"] if with_ple else []))
+    if spec:
+        assert with_ple, "MTP base export needs the PLE layer"
+        tree_kw = "".join(f", {n}={n}" for n in tree_inputs)
+        kv = "({},)".format(", ".join(f"past_key_values_{i}" for i in range(Na))) if Na else "()"
+        cs = "({},)".format(", ".join(f"conv_state_{i}" for i in range(Ng)))
+        rs = "({},)".format(", ".join(f"recurrent_state_{i}" for i in range(Ng)))
+        body = (
+            f"    logits, hidden, pkv, pconv, prec, pple, iconv, irec = self._model.forward_ragged(\n"
+            f"        inputs_embeds, {kv}, rope_rotary_cos_sin, positions, query_start_offsets, query_lengths,\n"
+            f"        past_lengths, attention_sequence_lengths, state_indices, execution_phase_marker,\n"
+            f"        context_sequence_count_carrier, kv_page_table, logits_indices, {cs}, {rs},\n"
+            f"        skip_softmax_scale, ngram_embeds, ple_conv_state{tree_kw})\n"
+            f"    return ((logits, hidden) + tuple(pkv) + tuple(pconv) + (pple,) + tuple(prec)\n"
+            f"            + tuple(iconv) + tuple(irec))\n")
+        src = "def _forward(self, {}):\n{}".format(", ".join(params), body)
+        globs: dict = {}
+        exec(src, globs)  # noqa: S102
+
+        class _SpecWrapper(nn.Module):
+
+            def __init__(self, m: nn.Module) -> None:
+                super().__init__()
+                self._model = m
+
+        _SpecWrapper.forward = globs["_forward"]
+        return _SpecWrapper(model)
     kv = "({},)".format(", ".join(f"past_key_values_{i}"
                                   for i in range(Na))) if Na else "()"
     cs = "({},)".format(", ".join(f"conv_state_{i}" for i in range(Ng)))
