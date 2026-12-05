@@ -752,13 +752,14 @@ TEST_F(MtpChainJumpForwardTest, RefusesJumpForwardUnderInFlightBatching)
     EXPECT_EQ(countOf(debugLog, kRanWithJumpForward), 0U) << debugLog;
 }
 
-// Given a jumpable MTP chain deployment, which keeps a non-greedy request and decodes it greedily, the grammar
-//      `[xq][yz]hello`, a draft chain y, z, z under the root `x`, and a base that predicts `y` at the root and `z` at
-//      every other row
+// Given a jumpable MTP chain deployment, which keeps a non-greedy request and verifies its chain by probability
+//      (lossless sampled chain MTP; the tree layout stays greedy), the grammar `[xq][yz]hello`, a draft chain y, z, z
+//      under the root `x`, and a base that predicts `y` at the root and `z` at every other row
 // When a guided request that samples at temperature 0.7 with top-4 asks for jump-forward, and the same request greedy
-// Then the sampled request warns once that its sampling is overridden to greedy, is not refused, and decodes what the
-//      greedy request decodes with the same one jump of five forced tokens
-TEST_F(MtpChainJumpForwardTest, GrantsJumpForwardToANonGreedyRequestItDecodesGreedily)
+// Then the greedy request makes one jump of five forced tokens; the sampled request keeps its sampling (no greedy
+//      override), is refused once with a warning naming non-greedy sampling, makes no jump, and still ends in the
+//      grammar's forced `hello` and the EOS
+TEST_F(MtpChainJumpForwardTest, RefusesJumpForwardToANonGreedyRequestItKeeps)
 {
     using ::testing::_;
     auto const makeRuntimeForcingY = [&]() {
@@ -782,12 +783,16 @@ TEST_F(MtpChainJumpForwardTest, GrantsJumpForwardToANonGreedyRequestItDecodesGre
 
     ASSERT_EQ(on.response.outputIds.size(), 1U);
     ASSERT_EQ(reference.response.outputIds.size(), 1U);
-    EXPECT_EQ(on.response.outputIds[0], reference.response.outputIds[0]);
-    EXPECT_EQ(countOf(on.warnings, "overriding sampling params to greedy"), 1U) << on.warnings;
-    EXPECT_EQ(countOf(on.warnings, kRefusal), 0U) << on.warnings;
+    auto const& ids = on.response.outputIds[0];
+    auto const& ref = reference.response.outputIds[0];
+    ASSERT_EQ(ids.size(), ref.size()) << "two grammar tokens, the forced hello and the EOS";
+    EXPECT_EQ(std::vector<int32_t>(ids.begin() + 2, ids.end()), std::vector<int32_t>(ref.begin() + 2, ref.end()));
+    EXPECT_EQ(countOf(on.warnings, "overriding sampling params to greedy"), 0U) << on.warnings;
+    EXPECT_EQ(countOf(on.warnings, kRefusal), 1U) << on.warnings;
+    EXPECT_NE(on.warnings.find("non-greedy sampling under speculative decoding"), std::string::npos) << on.warnings;
     constexpr char const* kOneJump{"jump-forward: jumps=1 forced=5 rolledBack=0 chunkSteps=1"};
     EXPECT_NE(reference.debugLog.find(kOneJump), std::string::npos) << reference.debugLog;
-    EXPECT_NE(on.debugLog.find(kOneJump), std::string::npos) << on.debugLog;
+    EXPECT_EQ(on.debugLog.find("jump-forward: jumps=1"), std::string::npos) << on.debugLog;
 }
 
 } // namespace

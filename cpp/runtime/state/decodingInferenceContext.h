@@ -346,6 +346,10 @@ struct DecodingInferenceContext
     //! prefill so MTPDecoder::initializeForGeneration runs the draft prefill pre-publication (default MTP keeps its
     //! decode-round-0 draft prefill when this is false).
     bool hybridSpecEndpointReuse{false};
+    //! Fork: set by the blocking chunked prefill (a prompt longer than one engine pass) on an MTP deployment while it
+    //! runs the draft prefill after every base pass, on that pass's rows (the shared hidden-state buffer holds only the
+    //! current pass). Like hybridSpecEndpointReuse it makes MTPDecoder::initializeForGeneration run the draft prefill.
+    bool draftPrefillPerPass{false};
     //! Guards the speculative draft prefill so it runs exactly once, whether triggered pre-publication (Hybrid+spec
     //! endpoint reuse) or in decode round 0 (default speculative path).
     bool speculativeDraftPrefillComplete{false};

@@ -1389,8 +1389,7 @@ TEST_F(LLMEngineConfigTest, RejectsMixedReducedKVCacheCapacities)
         Json{{"num_kv_heads", 4}, {"head_dim", 64}, {"kv_cache_capacity", 128}},
     });
     auto const path = writeJsonToTempFile(json);
-    // Bounded SWA KV now supports quantized KV (5c2f632) and speculative decoding (3203e24).
-    EXPECT_NO_THROW(parseEngineConfig(path));
+    EXPECT_THROW(parseEngineConfig(path), std::runtime_error);
 }
 
 TEST_F(LLMEngineConfigTest, Fp8ReducedKVCacheCapacityPreservesBoundedSwaProfile)

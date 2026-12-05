@@ -875,7 +875,7 @@ private:
     //! Fork: whether a prompt longer than maxSupportedInputLength can be prefilled in passes (runChunkedBaseModelPrefill).
     bool canChunkPrefill(DecodingInferenceContext const& context, DecodingStrategy const& strategy) const noexcept;
     //! Fork: prefill context.tokenIds[0] in passes of at most maxSupportedInputLength tokens; only the last samples.
-    bool runChunkedBaseModelPrefill(DecodingInferenceContext& context);
+    bool runChunkedBaseModelPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy);
 
     //! Admission-scoped MRope staging ([1, maxKVCacheCapacity, rotaryDim]): the admission
     //! preprocess writes here until the batch-one execution copies it to active-row scratch.

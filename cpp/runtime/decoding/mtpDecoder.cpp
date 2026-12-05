@@ -305,7 +305,7 @@ bool MTPDecoder::initializeForGeneration(DecodingInferenceContext& context)
     // materialized state lengths (the coordinator's HybridSpecPolicy asserts non-null). The draft prefill only runs
     // when a hybrid checkpoint was actually restored — bypass and cold-cache requests skip it.
     mCommonStateTracker.initialize(context);
-    if (!context.hybridSpecEndpointReuse)
+    if (!context.hybridSpecEndpointReuse && !context.draftPrefillPerPass)
     {
         return true;
     }

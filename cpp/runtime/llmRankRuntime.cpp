@@ -3082,12 +3082,16 @@ bool LLMRankRuntime::canChunkPrefill(
     // any prompt longer than maxInputLen). A later pass continues from the KV and the recurrent/conv state the earlier
     // one left in the resident slot, exactly like upstream's two-chunk hybrid-spec prefill. Plain decoding, one
     // sequence, no context-cache / bounded-SWA request, no media in the prompt (media embeddings are spliced per pass
-    // by absolute index). EDGELLM_CHUNKED_PREFILL=0 restores the refusal.
+    // by absolute index). Speculative decoding: MTP only, whose draft prefill runs after every base pass on that pass's
+    // rows (runChunkedBaseModelPrefill); the other drafters read the whole prompt's hidden states at once.
+    // EDGELLM_CHUNKED_PREFILL=0 restores the refusal.
     static bool const enabled = [] {
         char const* value = std::getenv("EDGELLM_CHUNKED_PREFILL");
         return value == nullptr || value[0] != '0';
     }();
-    if (!enabled || context.activeBatchSize != 1 || strategy.isSpeculative() || mContextCache != nullptr
+    bool const perPassDraft = strategy.isSpeculative() && strategy.kind() == DecodingStrategyKind::kMTP;
+    if (!enabled || context.activeBatchSize != 1 || (strategy.isSpeculative() && !perPassDraft)
+        || mContextCache != nullptr
         || mBoundedSwaKVPageManager != nullptr || mDeployment.base.isDiffusionBackbone
         || context.rawBatchedInputIds.empty())
     {
@@ -3099,7 +3103,7 @@ bool LLMRankRuntime::canChunkPrefill(
         [&media](int32_t token) { return std::find(media.begin(), media.end(), token) != media.end(); });
 }
 
-bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& context)
+bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy)
 {
     std::vector<int32_t> const completeSuffix = context.tokenIds[0];
     int32_t const suffixLength = context.effectivePrefillLengths[0];
@@ -3107,6 +3111,22 @@ bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& contex
     ELLM_CHECK(maxPassLength > 0 && suffixLength <= static_cast<int32_t>(completeSuffix.size()),
         "Chunked prefill: invalid suffix or max input length");
     LOG_INFO("Chunked prefill: %d tokens in passes of at most %d", suffixLength, maxPassLength);
+    // MTP: the draft layer needs the base hidden state of every prompt position, and the shared hidden-state buffer
+    // holds only the current pass, so the draft prefill runs after each pass on positions [begin, begin + length) with
+    // the tokens [begin + 1, begin + length]: the successor of a pass's last position is the next pass's first token,
+    // or the sampled one. The last pass's draft outputs stay pending for decode round 0's proposal.
+    bool const perPassDraft = strategy.isSpeculative() && strategy.kind() == DecodingStrategyKind::kMTP;
+    ELLM_CHECK(!perPassDraft || context.committedLengths[0] == 0,
+        "Chunked MTP prefill after a reused prefix is not supported");
+    struct PerPassScope
+    {
+        DecodingInferenceContext& context;
+        ~PerPassScope()
+        {
+            context.draftPrefillPerPass = false;
+        }
+    } const perPassScope{context};
+    context.draftPrefillPerPass = perPassDraft;
     int32_t begin = 0;
     for (int32_t length = 0; begin < suffixLength; begin += length)
     {
@@ -3122,6 +3142,25 @@ bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& contex
         if (!runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/lastPass))
         {
             return false;
+        }
+        if (perPassDraft)
+        {
+            int32_t const successor = lastPass ? context.tokenIds[0].back() : completeSuffix[begin + length];
+            // The draft prefill restages the shared pinned token buffer.
+            CUDA_CHECK(cudaStreamSynchronize(context.stream));
+            std::vector<int32_t> draftTokens(completeSuffix.begin() + begin, completeSuffix.begin() + begin + length);
+            draftTokens.push_back(successor); // the draft prefill skips the first entry: slot k pairs hidden k with token k + 1
+            context.tokenIds[0] = std::move(draftTokens);
+            context.effectivePrefillLengths[0] = length;
+            context.speculativeDraftPrefillComplete = false;
+            if (!strategy.initializeForGeneration(context))
+            {
+                return false;
+            }
+            if (lastPass)
+            {
+                context.tokenIds[0].assign(1, successor); // the sampled token, restored below
+            }
         }
         if (!lastPass)
         {
@@ -3749,7 +3788,7 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
     else if (context.effectivePrefillLengths[0] > mDeployment.base.maxSupportedInputLength
         && canChunkPrefill(context, decodingStrategy))
     {
-        prefillStatus = runChunkedBaseModelPrefill(context);
+        prefillStatus = runChunkedBaseModelPrefill(context, decodingStrategy);
     }
     else
     {

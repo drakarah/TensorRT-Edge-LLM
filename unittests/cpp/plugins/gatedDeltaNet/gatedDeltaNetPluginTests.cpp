@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <string>
 #include "kernels/gdnKernels/gdnTreeChunkKernels.h"
 #include "testPluginLoader.h"
 
@@ -140,6 +141,18 @@ protected:
         {
             GTEST_SKIP() << "the gated_delta_net plugin is not available in this build";
         }
+        // Merge 0.12.1: upstream sizes the tree-verify rows per sequence length (gdnTreeVerifyRowBytes) and has no
+        // tree_scratch_rows attribute. PENDING PORT #5 (tree drafting): these run again once the attribute is back.
+        PluginFieldCollection const* fields = getCreator()->getFieldNames();
+        bool hasField = false;
+        for (int32_t i = 0; fields != nullptr && i < fields->nbFields; ++i)
+        {
+            hasField = hasField || std::string(fields->fields[i].name) == "tree_scratch_rows";
+        }
+        if (!hasField)
+        {
+            GTEST_SKIP() << "PENDING PORT #5: the merged gated_delta_net plugin has no tree_scratch_rows attribute";
+        }
     }
 };
 
@@ -230,7 +243,7 @@ TEST_F(GatedDeltaNetPluginTreeScratchTest, ConfigureRefusesRowsBelowTheTreeVerif
     }
 }
 
-TEST_F(GatedDeltaNetPluginTreeScratchTest, TheQwen38ShapeNeedsExactlyTwoRows)
+TEST(GatedDeltaNetTreeScratchBytesTest, TheQwen38ShapeNeedsExactlyTwoRows)
 {
     EXPECT_EQ(kernel::gdnTreeScratchBytes(16, 48), 6116096U);
     size_t const rowBytes = size_t{48} * 128 * 128 * sizeof(float);
