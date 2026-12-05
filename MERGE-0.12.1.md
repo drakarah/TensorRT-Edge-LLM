@@ -264,3 +264,11 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   checks; (d) decode gap profile (port #4); then KV quant, Gemma4 MTP, UBTree (#5, incl. tree_scratch_rows), small
   items, CyberTiel. Remaining unit-test groups when relevant.
 - Open for user: push fork commits; restore earlyoom.
+
+### 2026-12-05 ~17:35 (container clock) — pushed; MTP on the merged tree started
+- User OK: pushed feat/qwen4 and merge/upstream-0.12.1 to fork (new branches, tracking). Notes scrubbed of the private
+  app's repo name first (6a1bf9d; earlier commits in history still mention it by name, no link).
+- User OK: deleted fork exports onnx_hc + onnx_mtp (engines engine_256k_hc / engine_mtp kept). merge_qwen4.sh sidecar
+  reuse now points at onnx_merge/llm/external_int4_moe_weights.safetensors (same inode). Free 11 GB.
+- ckpt_up_mtp = ckpt_up hard links + gptq_mtp experts + 29 FP16 mtp.* tensors (mk_ckpt_up_mtp.py). Pipeline
+  merge_qwen4_mtp.sh: export --mtp -> onnx_merge_mtp, engine_merge_mtp (verify 4 / draft 4), smoke chat + needle_8k.
