@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <limits>
 
 namespace trt_edgellm
@@ -95,6 +96,12 @@ cudaError_t convertRows(void const* rows, int32_t const* slots, void* pool, int6
     case trt_edgellm::DataType::kBF16:
         pleScatterConvertKernel<__nv_bfloat16, kContiguous><<<blocks, 128, 0, stream>>>(
             static_cast<__nv_bfloat16 const*>(rows), slots, output, rowCount, rowWidth, scale);
+        break;
+    case trt_edgellm::DataType::kFP8:
+        // Fork: FP8 E4M3 table into an F16 pool (EDGELLM_NGRAM_POOL_F16, pre-Blackwell: TensorRT rejects an FP8
+        // DequantizeLinear next to INT8 weights without strong typing). FP8 -> FP16 is exact, then the table scale.
+        pleScatterConvertKernel<__nv_fp8_e4m3, kContiguous><<<blocks, 128, 0, stream>>>(
+            static_cast<__nv_fp8_e4m3 const*>(rows), slots, output, rowCount, rowWidth, scale);
         break;
     case trt_edgellm::DataType::kFLOAT:
         pleScatterConvertKernel<float, kContiguous>

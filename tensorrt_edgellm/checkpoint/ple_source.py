@@ -342,6 +342,16 @@ def ngram_hash_constant_keys(model_dir):
     return keys
 
 
+def ngram_pool_f16_requested() -> bool:
+    """Fork: ``EDGELLM_NGRAM_POOL_F16=1`` keeps an FP8 n-gram table in an F16 row pool.
+
+    Pre-Blackwell TensorRT rejects the FP8 ``DequantizeLinear`` of the pool gather in a network that also carries
+    INT8 tensors (the INT4 GEMM weights) unless it is strongly typed, which needs Blackwell. The runtime converts the
+    FP8 rows (times the checkpoint scale) into the F16 pool when it fills it; the pool holds twice the bytes."""
+    import os
+    return os.environ.get("EDGELLM_NGRAM_POOL_F16") == "1"
+
+
 def make_ngram_pool_metadata(model_dir, embed_dim, heads):
     """Describe the sharded n-gram table as ``ple_pool`` metadata.
 
@@ -380,6 +390,9 @@ def make_ngram_pool_metadata(model_dir, embed_dim, heads):
     fp8 = dtype == "F8_E4M3"
     if fp8 and (not math.isfinite(scale) or scale <= 0):
         raise ValueError(f"Invalid n-gram dequantization scale: {scale}")
+    source_scale = 1.0
+    if fp8 and ngram_pool_f16_requested():
+        fp8, source_scale = False, scale
     return {
         "row_count": row_count,
         "row_width": row_width,
@@ -390,7 +403,7 @@ def make_ngram_pool_metadata(model_dir, embed_dim, heads):
         "source": {
             "dtype": dtype,
             "bytes": total_bytes,
-            "scale": 1.0,
+            "scale": source_scale,
             "shards": shards,
         },
     }
