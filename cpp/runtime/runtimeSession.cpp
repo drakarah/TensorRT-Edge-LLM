@@ -568,7 +568,28 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     // checks the same length). A context cache refuses it before leasing (kOverlongPrefill); without
     // one, the reservation is given back. Either way the request is refused with nothing resident.
     int32_t const contextLength = promptLength - intent.seed.prefillStart;
-    if (reservation == AdmitDecision::kOverlongPrefill || contextLength > base.maxSupportedInputLength)
+    // Fork: an uncached part longer than S_in needs no single engine pass when
+    //  - a compact session prefills it in planner chunks of at most S_in tokens across steps (mixed and prefillFirst
+    //    alike), unless the sequence is single-cohort or guided (those run a whole-prompt context step), or
+    //  - a session without compact execution runs a whole-prompt context step (prefillSlotInPlace), which prefills
+    //    it in passes like the blocking path: no context cache lease, no speculative strategy, no media
+    //    (LLMRankRuntime::canChunkPrompt).
+    // A capture reads one pass's rows and keeps the limit, as does a context cache's own refusal (kOverlongPrefill).
+    // EDGELLM_CHUNKED_PREFILL=0 restores the refusal everywhere.
+    static bool const chunkedPrefillEnabled = [] {
+        char const* value = std::getenv("EDGELLM_CHUNKED_PREFILL");
+        return value == nullptr || value[0] != '0';
+    }();
+    bool const chunkedAcrossSteps = mCompact && !exclusive;
+    // A compact session's planner caps every context chunk at S_in, so the whole-prompt context step only exists
+    // without compact execution (the request engine then runs the pending admission's whole prompt in one step).
+    bool const chunkedInContextStep = !mCompact && !mManagedRequest.has_value()
+        && !batchWide.strategy->isSpeculative()
+        && mRuntime.canChunkPrompt(intent.seed.promptTokenIds, *batchWide.strategy);
+    bool const chunkable
+        = chunkedPrefillEnabled && capture == nullptr && (chunkedAcrossSteps || chunkedInContextStep);
+    if (reservation == AdmitDecision::kOverlongPrefill
+        || (contextLength > base.maxSupportedInputLength && !chunkable))
     {
         if (reservation == AdmitDecision::kAdmitted)
         {

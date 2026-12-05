@@ -495,6 +495,60 @@ TEST_F(RuntimeSessionTest, NoGrammarInheritedAcrossSessions)
     EXPECT_EQ(driver.outcomes().at(4).outputIds.front(), (std::vector<int32_t>{kEos}));
 }
 
+// Fork: chunked prefill in a session without compact execution (batch-1 engines on the Orin run these).
+// Given a vanilla and a hybrid deployment whose engine takes 32 tokens per pass, and a 50-token prompt
+// When it is admitted and its context step runs
+// Then it is not refused as too long, the context step reports the whole prompt to the ledger (every later decode
+//      step's past length matches), and it generates what the blocking path generates
+TEST_F(RuntimeSessionTest, APromptLongerThanTheInputLengthIsPrefilledInPassesByItsContextStep)
+{
+    constexpr int32_t kPromptLength{50};
+    constexpr int64_t kGenerate{4};
+    std::vector<int32_t> prompt(kPromptLength);
+    for (int32_t i = 0; i < kPromptLength; ++i)
+    {
+        prompt[static_cast<size_t>(i)] = 20 + (i * 7) % 31;
+    }
+    for (bool const hybrid : {false, true})
+    {
+        SCOPED_TRACE(hybrid ? "hybrid" : "vanilla");
+        Json const config = hybrid ? makeTinyHybridConfig() : makeTinyVanillaConfig();
+        ASSERT_LT(config["builder_config"]["max_input_len"].get<int32_t>(), kPromptLength);
+        auto const dir = hybrid ? writeModelDir("runtimeSessionLongPromptHybrid", config) : mModelDir;
+        rt::LLMGenerationRequest const request = makeTokenizedRequest(prompt, kGenerate);
+
+        std::vector<int32_t> reference;
+        {
+            rt::LLMInferenceRuntime blocking{makeVanillaArtifacts(dir, makeFakeEngine(config), mStream), dir.string(),
+                /*multimodalEngineDir=*/"", {}, std::nullopt, mStream};
+            rt::LLMGenerationResponse response;
+            ASSERT_TRUE(blocking.handleRequest(request, response, mStream));
+            ASSERT_EQ(response.outputIds.size(), 1U);
+            reference = response.outputIds.front();
+        }
+        ASSERT_FALSE(reference.empty());
+
+        rt::LLMInferenceRuntime runtime{makeVanillaArtifacts(dir, makeFakeEngine(config), mStream), dir.string(),
+            /*multimodalEngineDir=*/"", {}, std::nullopt, mStream};
+        std::unique_ptr<rt::RuntimeSession> session = runtime.openSession(mStream);
+        ASSERT_NE(session, nullptr);
+        SessionDriver driver(*session);
+        rt::AdmissionResult const admitted = driver.admit(request, 1);
+        ASSERT_EQ(admitted.status, rt::AdmissionResult::Status::kAdmitted);
+        rt::StepResult const context = driver.context();
+        ASSERT_TRUE(context.ok);
+        ASSERT_EQ(context.execution.size(), 1U);
+        EXPECT_EQ(context.execution[0].pastLength, 0);
+        EXPECT_EQ(context.execution[0].queryLength, kPromptLength) << "one context step over the whole prompt";
+        for (int32_t step = 0; step < 2 * kGenerate && !session->idle(); ++step)
+        {
+            ASSERT_TRUE(driver.decode().ok) << "decode step " << step;
+        }
+        ASSERT_EQ(driver.outcomes().count(1), 1U);
+        EXPECT_EQ(driver.outcomes().at(1).outputIds.front(), reference);
+    }
+}
+
 // Given requests the session never serves, that this deployment cannot take, that must run alone,
 //       or whose batch-wide parameters differ from the residents'
 // When they are offered
@@ -525,8 +579,10 @@ TEST_F(RuntimeSessionTest, RefusesWhatItDoesNotServe)
     EXPECT_THROW(session->admit(makeGreedyRequest("a", 2), /*requestId=*/0), std::runtime_error);
 
     // Longer than the engine was built for: refused before anything is reserved, and the message
-    // carries the marker the server keys on.
-    std::vector<int32_t> tooLong(33, 1);
+    // carries the marker the server keys on. (Fork: a prompt over max_input_len but within the KV capacity is
+    // prefilled in passes -- APromptLongerThanTheInputLengthIsPrefilledInPassesByItsContextStep -- so the refused
+    // prompt here is over the 64-token KV capacity.)
+    std::vector<int32_t> tooLong(65, 1);
     try
     {
         session->admit(makeTokenizedRequest(std::move(tooLong), 2), 6);

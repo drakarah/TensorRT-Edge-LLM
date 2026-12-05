@@ -588,6 +588,52 @@ TEST_F(CompactSessionTest, RefusesPlansBreakingCompactRules)
 // When a request is admitted with a hidden-state capture, and then without one
 // Then the capture is refused as an invalid argument with nothing seated, since no prompt chunk writes the window; the
 //      same request without the capture is admitted
+// Fork: chunked prefill of a prompt longer than the engine's input length (S_in = 32 here).
+// Given a compact deployment (vanilla, and hybrid with recurrent + conv state), and a 50-token prompt
+// When it is admitted into a compact session and prefilled as a 32-token chunk and then the 18-token rest
+// Then the admission is not refused as too long, the first chunk produces no token, and the sequence generates what
+//      the blocking path generates for the same prompt (which prefills it in engine passes of at most S_in)
+TEST_F(CompactSessionTest, APromptLongerThanTheInputLengthPrefillsInChunksAcrossSteps)
+{
+    constexpr int32_t kPromptLength{50};
+    constexpr int32_t kFirstChunk{32};
+    std::vector<int32_t> prompt(kPromptLength);
+    for (int32_t i = 0; i < kPromptLength; ++i)
+    {
+        prompt[static_cast<size_t>(i)] = 20 + (i * 7) % 31;
+    }
+    for (bool const hybrid : {false, true})
+    {
+        SCOPED_TRACE(hybrid ? "hybrid" : "vanilla");
+        Json const config = hybrid ? makeCompactHybridConfig() : makeCompactVanillaConfig();
+        ASSERT_LT(config["builder_config"]["max_input_len"].get<int32_t>(), kPromptLength);
+        auto const dir = hybrid ? writeModelDir("compactSessionLongPromptHybrid", config) : mModelDir;
+        rt::LLMGenerationRequest const request = budgetedRequest(prompt, kMaxGenerateLength);
+
+        std::vector<int32_t> reference;
+        {
+            auto blocking = makeRuntimeOver(makeFakeEngine(config), dir);
+            rt::LLMGenerationResponse response;
+            ASSERT_TRUE(blocking.handleRequest(request, response, mStream));
+            ASSERT_EQ(response.outputIds.size(), 1U);
+            reference = response.outputIds.front();
+        }
+        ASSERT_EQ(reference.size(), static_cast<size_t>(kMaxGenerateLength));
+
+        auto runtime = makeRuntimeOver(makeCompactFake(config), dir);
+        auto session = openCompactSession(runtime);
+        CompactDriver driver(*session);
+        rt::ResidentRef const p = driver.admit(request, 1);
+        rt::StepResult const first = driver.run({driver.chunk(p, kFirstChunk)});
+        ASSERT_TRUE(first.ok);
+        EXPECT_TRUE(producers(first).empty()) << "a non-final chunk produces no token";
+        ASSERT_TRUE(driver.run({driver.rest(p)}).ok);
+        driver.drain();
+        EXPECT_EQ(driver.outcomes().at(1), rt::FinishReason::kLength);
+        EXPECT_EQ(driver.output(1), reference);
+    }
+}
+
 TEST_F(CompactSessionTest, RefusesAHiddenStateCapture)
 {
     auto engine = makeCompactFake(makeCompactVanillaConfig());

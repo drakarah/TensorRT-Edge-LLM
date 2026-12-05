@@ -2750,6 +2750,29 @@ bool LLMRankRuntime::prefillSlotInPlace(DecodingInferenceContext& context, Decod
             lookupPolicy != ContextCacheLookupPolicy::kBypass, lookupPolicy != ContextCacheLookupPolicy::kBypass);
     if (!hybridSpecEndpointReuse)
     {
+        // Fork: a seated prompt longer than one engine pass (single-cohort sessions: batch-1 engines, guided
+        // sequences) is prefilled in passes like the blocking path's. Not with a context-cache lease or a capture
+        // (both key on one pass), nor a speculative strategy (seatRow drafts over the whole prompt's hidden states).
+        if (context.effectivePrefillLengths[0] > mDeployment.base.maxSupportedInputLength
+            && managedKVCacheRequest == nullptr && capture == nullptr && !strategy.isSpeculative()
+            && canChunkPrefill(context, strategy))
+        {
+            int32_t const pastLength = context.committedLengths[0];
+            if (!runChunkedBaseModelPrefill(context, strategy))
+            {
+                return false;
+            }
+            // The passes each recorded their own step; the record still describes the one context step the caller
+            // scheduled, over the whole uncommitted prompt.
+            ELLM_CHECK(context.scheduledStep.sequences.size() == 1, "A seated prefill records one sequence.");
+            ScheduledSequence& record = context.scheduledStep.sequences.front();
+            std::vector<int32_t> const& tokens = context.tokenIds[0];
+            record.pastLength = pastLength;
+            record.queryLength = context.committedLengths[0] - pastLength;
+            record.queryTokens
+                = HostTokenRange{tokens.data(), static_cast<int32_t>(tokens.size()), 0, record.queryLength};
+            return strategy.seatRow(context, row);
+        }
         if (!runBaseModelPrefill(
                 context, managedKVCacheRequest, /*sampleOutput=*/true, /*admissionSequenceIndex=*/row, capture))
         {
@@ -3075,32 +3098,35 @@ ReasoningBudget LLMRankRuntime::makeReasoningBudget(LLMGenerationRequest const& 
     return ReasoningBudget({startId}, {{endId}}, std::move(forced), request.reasoningBudgetTokens, mTokenEndsUtf8);
 }
 
-bool LLMRankRuntime::canChunkPrefill(
-    DecodingInferenceContext const& context, DecodingStrategy const& strategy) const noexcept
+bool LLMRankRuntime::canChunkPrompt(std::vector<int32_t> const& prompt, DecodingStrategy const& strategy) const noexcept
 {
     // Fork (dropped in the 0.12.1 merge as if upstream's IFB prompt chunking covered it; it does not: upstream refuses
     // any prompt longer than maxInputLen). A later pass continues from the KV and the recurrent/conv state the earlier
-    // one left in the resident slot, exactly like upstream's two-chunk hybrid-spec prefill. Plain decoding, one
-    // sequence, no context-cache / bounded-SWA request, no media in the prompt (media embeddings are spliced per pass
-    // by absolute index). Speculative decoding: MTP only, whose draft prefill runs after every base pass on that pass's
-    // rows (runChunkedBaseModelPrefill); the other drafters read the whole prompt's hidden states at once.
+    // one left in the resident slot, exactly like upstream's two-chunk hybrid-spec prefill. Plain decoding, no
+    // context-cache / bounded-SWA request, no media in the prompt (media embeddings are spliced per pass by absolute
+    // index). Speculative decoding: MTP only, whose draft prefill runs after every base pass on that pass's rows
+    // (runChunkedBaseModelPrefill); the other drafters read the whole prompt's hidden states at once.
     // EDGELLM_CHUNKED_PREFILL=0 restores the refusal.
     static bool const enabled = [] {
         char const* value = std::getenv("EDGELLM_CHUNKED_PREFILL");
         return value == nullptr || value[0] != '0';
     }();
     bool const perPassDraft = strategy.isSpeculative() && strategy.kind() == DecodingStrategyKind::kMTP;
-    if (!enabled || context.activeBatchSize != 1 || (strategy.isSpeculative() && !perPassDraft)
-        || mContextCache != nullptr
-        || mBoundedSwaKVPageManager != nullptr || mDeployment.base.isDiffusionBackbone
-        || context.rawBatchedInputIds.empty())
+    if (!enabled || (strategy.isSpeculative() && !perPassDraft) || mContextCache != nullptr
+        || mBoundedSwaKVPageManager != nullptr || mDeployment.base.isDiffusionBackbone)
     {
         return false;
     }
     std::vector<int32_t> const media = mediaTokenIds();
-    std::vector<int32_t> const& prompt = context.rawBatchedInputIds[0];
     return std::none_of(prompt.begin(), prompt.end(),
         [&media](int32_t token) { return std::find(media.begin(), media.end(), token) != media.end(); });
+}
+
+bool LLMRankRuntime::canChunkPrefill(
+    DecodingInferenceContext const& context, DecodingStrategy const& strategy) const noexcept
+{
+    return context.activeBatchSize == 1 && !context.rawBatchedInputIds.empty()
+        && canChunkPrompt(context.rawBatchedInputIds[0], strategy);
 }
 
 bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy)

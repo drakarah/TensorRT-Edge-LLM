@@ -874,6 +874,8 @@ private:
 
     //! Fork: whether a prompt longer than maxSupportedInputLength can be prefilled in passes (runChunkedBaseModelPrefill).
     bool canChunkPrefill(DecodingInferenceContext const& context, DecodingStrategy const& strategy) const noexcept;
+    //! Fork: whether @p prompt (one sequence) may be prefilled in passes of at most maxSupportedInputLength.
+    bool canChunkPrompt(std::vector<int32_t> const& prompt, DecodingStrategy const& strategy) const noexcept;
     //! Fork: prefill context.tokenIds[0] in passes of at most maxSupportedInputLength tokens; only the last samples.
     bool runChunkedBaseModelPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy);
 
