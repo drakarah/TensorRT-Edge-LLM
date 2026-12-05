@@ -901,7 +901,7 @@ static void embeddingLookupImpl(rt::Tensor const& inputIds, rt::Tensor const& em
             false, "FP8 multimodal embedding lookup is unavailable: build does not support FP8 (SUPPORTS_FP8=0)");
 #endif
     }
-    else if (embeddingTable.getDataType() == nvinfer1::DataType::kINT8)
+    else if (embeddingTable.getDataType() == trt_edgellm::DataType::kINT8)
     {
         constexpr uint32_t vecSize = Int8EmbeddingLoader::vecSize;
         check::check(scales.has_value(), "scales must be provided for INT8 embedding table");
@@ -910,7 +910,7 @@ static void embeddingLookupImpl(rt::Tensor const& inputIds, rt::Tensor const& em
         check::check(scaleShape.getNumDims() == 2 && scaleShape[0] == vocabSize && scaleShape[1] > 0,
             "INT8 embedding scales must be [vocabSize, hiddenSize / blockSize]");
         check::check(hiddenSize % scaleShape[1] == 0, "hiddenSize must be divisible by number of scale groups");
-        check::check(scalesTensor.getDataType() == nvinfer1::DataType::kFLOAT, "scales must be FP32");
+        check::check(scalesTensor.getDataType() == trt_edgellm::DataType::kFLOAT, "scales must be FP32");
         int64_t const nGroups = scaleShape[1];
         int64_t const blockSize = hiddenSize / nGroups;
         check::check(blockSize % vecSize == 0, "INT8 embedding blockSize must be a multiple of the vector size");
@@ -924,7 +924,7 @@ static void embeddingLookupImpl(rt::Tensor const& inputIds, rt::Tensor const& em
     else
     {
         check::check(
-            embeddingTable.getDataType() == nvinfer1::DataType::kHALF, "embeddingTable must be FP16, FP8 or INT8");
+            embeddingTable.getDataType() == trt_edgellm::DataType::kHALF, "embeddingTable must be FP16, FP8 or INT8");
         half const* embeddingTablePtr = embeddingTable.dataPointer<half>();
 
         Fp16EmbeddingLoader loader{embeddingTablePtr};
@@ -975,10 +975,10 @@ void gemma4PleGatherInt8(rt::Tensor const& inputIds, rt::Tensor const& pleTable,
         "pleScales must be 2D tensor [vocabSize, numLayers]");
     check::check(outputShape.getNumDims() == 4,
         "outputBuffer must be 4D tensor [numLayers, maxBatchSize, maxSeqLen, pleHiddenSize]");
-    check::check(inputIds.getDataType() == nvinfer1::DataType::kINT32, "inputIds must be INT32");
-    check::check(pleTable.getDataType() == nvinfer1::DataType::kINT8, "INT8 PLE table must be INT8");
-    check::check(pleScales.getDataType() == nvinfer1::DataType::kHALF, "INT8 PLE scales must be FP16");
-    check::check(outputBuffer.getDataType() == nvinfer1::DataType::kHALF, "INT8 PLE output buffer must be FP16");
+    check::check(inputIds.getDataType() == trt_edgellm::DataType::kINT32, "inputIds must be INT32");
+    check::check(pleTable.getDataType() == trt_edgellm::DataType::kINT8, "INT8 PLE table must be INT8");
+    check::check(pleScales.getDataType() == trt_edgellm::DataType::kHALF, "INT8 PLE scales must be FP16");
+    check::check(outputBuffer.getDataType() == trt_edgellm::DataType::kHALF, "INT8 PLE output buffer must be FP16");
     check::check(pleHiddenSize % 8 == 0, "pleHiddenSize must be a multiple of 8 for the INT8 PLE gather");
     check::check(outputShape[0] == numLayers, "outputBuffer first dimension must match numLayers");
     check::check(outputShape[3] == pleHiddenSize, "outputBuffer hidden dimension must match pleHiddenSize");

@@ -88,3 +88,13 @@ rejected hunks by hand (upstream equivalent wins when one exists).
 - Our Qwen4 runtime n-gram preprocessor + tests removed (upstream qwen4ExpNgramPreprocessor).
 ## STATE 2026-12-05 ~12:10: all conflicts resolved (0 unmerged). Next: compile, fix errors (DataType renames, parked refs),
 ## pyflakes, unit tests, then Qwen4 via upstream qwen4_exp ONNX path with streamed INT4 experts + mixer plugin.
+## STATE 2026-12-05 ~12:30 (before compaction)
+- Branch merge/upstream-0.12.1: 7f77419 merge, 93a069d qwen4_exp streamed experts + HC plugin, + compile-fix commit below.
+- Build running: qwen4/build_merge.sh (make -k -j4, log qwen4/build_merge.log), monitor every 5 min. Fixed so far: duplicate
+  vData in decoderXQARunner.h, hybridCacheManager.{h,cpp} -> upstream (fork SWA head-dim groups parked), nvinfer1::DataType ->
+  trt_edgellm::DataType in embeddingKernels.cu, ubtreeKernels.cu, moeMarlinAffine.cu, sampling.cu.
+- Expected until CuTe artifacts are regenerated: cuteDslGDNRunner.cpp gdn_decode_mtp_cache state_indices (fork kernel variant).
+- Next: when MAKE_EXIT appears, rerun build_merge.sh (picks up fixes), fix remaining errors; then qwen4/cutedsl_merge.sh
+  (regenerate sm_87 artifacts: fork GDN prefill+varlen, W4A8, QSA sm_87), rebuild; then Qwen4: assemble ckpt_up exists
+  (GPTQ + n-gram table linked), export with EDGELLM_STREAM_INT4_MOE=1 EDGELLM_QWEN4_HC_PLUGIN=1 via merged onnx.cli
+  (python3 -S, PYTHONPATH=/work/edge-llm-merge:...), llm_build, smoke, KL vs kl/ref_fp32.pt, speed vs engine_256k_hc.

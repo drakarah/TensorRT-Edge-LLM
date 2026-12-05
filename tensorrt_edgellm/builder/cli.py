@@ -73,6 +73,9 @@ def _build_args(args: argparse.Namespace, component: str):
         draft_model_dir=args.draft_model_dir or "",
         target_model_dir=args.target_model_dir or "",
         fp8_embedding=args.fp8_embedding,
+        int8_embedding=args.int8_embedding,
+        draft_kv_ring_pages=args.draft_kv_ring_pages,
+        gdn_tree_scratch_rows=args.gdn_tree_scratch_rows,
         plugin_path=args.plugin_path,
         profiling_detailed=args.profiling_detailed,
         dense_quant=args.dense,
@@ -228,7 +231,11 @@ def _speculative_build_plan(args: argparse.Namespace, bundle, components):
             spec_role=contracts.SpecRole.DRAFT.value,
             draft_model_dir=None,
             target_model_dir=args.model_dir,
+            # The draft shares the base's embedding sidecar, so it never writes its own.
+            fp8_embedding=False,
+            int8_embedding=False,
         )
+        base_args.draft_kv_ring_pages = 0
         plan.extend((
             ("spec-base", base_args, bundle, component),
             ("spec-draft", draft_args, draft_bundle, component),
@@ -660,6 +667,26 @@ def _add_build_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--fp8-embedding",
                         action="store_true",
                         help="Store external embedding weights in FP8")
+    parser.add_argument(
+        "--int8-embedding",
+        action="store_true",
+        help="Write the token embedding as INT8 with per-128 FP32 scales "
+        "(1.27 GB less than FP16 for a 248k x 5120 table).")
+    parser.add_argument(
+        "--draft-kv-ring-pages",
+        type=int,
+        default=0,
+        help="DFlash draft: keep its KV in a ring of this many pages (at least "
+        "16 + ceil(max-input-len / 128) + 2) instead of a pool for the whole "
+        "capacity; needs --max-batch-size 1.")
+    parser.add_argument(
+        "--gdn-tree-scratch-rows",
+        type=int,
+        default=0,
+        help="DFlash2 base: declare each gated-delta-net layer's intermediate "
+        "states as this many rows (hv * 128 * 128 fp32 each) per sequence "
+        "instead of one per verified token; the plugin rejects a count below "
+        "what the tree verify scratch needs (2 for Qwen3.8-27B).")
     parser.add_argument(
         "--weightless-engine",
         action="store_true",

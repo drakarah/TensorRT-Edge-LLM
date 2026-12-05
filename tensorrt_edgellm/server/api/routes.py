@@ -14,20 +14,75 @@
 # limitations under the License.
 """FastAPI routes for OpenAI and Anthropic protocol adapters."""
 
-from typing import Any, Dict
+import asyncio
+import contextlib
+import logging
+import os
+import time
+from typing import Any, Dict, Optional
 
 import anyio
 from fastapi import APIRouter, File, Form, Request, UploadFile
-from fastapi.responses import (JSONResponse, PlainTextResponse,
-                               StreamingResponse)
+from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
+                               Response, StreamingResponse)
 from pydantic import ValidationError
 
 from . import anthropic_compat, responses_compat
 from .errors import ServerError
 from .protocol import (ChatCompletionRequest, CompletionRequest, ModelCard,
                        ModelList, SpeechRequest, TranscriptionResponse)
+from .stats_page import PAGE as _STATS_PAGE
+
+try:  # optional profiler annotations (no-ops unless a profiler is attached)
+    from nvtx import annotate as _nvtx_range
+except ImportError:  # pragma: no cover
+    import contextlib as _contextlib
+
+    def _nvtx_range(*_args, **_kwargs):
+        return _contextlib.nullcontext()
 
 router = APIRouter()
+logger = logging.getLogger("edgellm.server")
+
+_DISCONNECT_POLL_S = 0.25
+_CLIENT_CLOSED_REQUEST = 499
+
+
+def _dump_cancelled_request(body: ChatCompletionRequest, seconds: float) -> None:
+    """EDGELLM_LOG_CANCELLED_DIR=<dir>: keep the body of every request cancelled by a disconnect, to replay a runaway generation."""
+    directory = os.environ.get("EDGELLM_LOG_CANCELLED_DIR")
+    if not directory:
+        return
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, f"cancelled_{time.strftime('%H%M%S')}_{int(seconds)}s.json")
+    with open(path, "w") as handle:
+        handle.write(body.model_dump_json(exclude_none=True))
+    logger.info("cancelled request after %.0f s saved to %s", seconds, path)
+
+
+async def _cancel_on_disconnect(request: Request, awaitable):
+    """Await a non-streaming handler and cancel it when the client goes away (returns None then).
+
+    The ASGI server does not cancel a plain handler on disconnect, so a request
+    that outlives the client would otherwise decode to its token limit while
+    holding the engine's only seat.
+    """
+    task = asyncio.ensure_future(awaitable)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=_DISCONNECT_POLL_S)
+            if done:
+                return task.result()
+            if await request.is_disconnected():
+                logger.info("client disconnected; cancelling the request")
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                return None
+    finally:
+        if not task.done():
+            task.cancel()
+
 
 
 class _ReleasingStreamingResponse(StreamingResponse):
@@ -147,6 +202,31 @@ async def health(request: Request):
     return body
 
 
+@router.get("/stats", response_class=HTMLResponse)
+async def stats_page():
+    return HTMLResponse(_STATS_PAGE, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/stats")
+async def request_stats(request: Request, limit: Optional[int] = None):
+    client = request.app.state.engine_client
+    memory = await client.memory_snapshot()
+    stats = client.stats
+    if stats is None:
+        return {"enabled": False, "memory": memory}
+    snapshot = stats.snapshot(limit)
+    snapshot["memory"] = memory
+    return snapshot
+
+
+@router.post("/api/stats/reset")
+async def reset_request_stats(request: Request):
+    stats = request.app.state.engine_client.stats
+    if stats is not None:
+        stats.reset()
+    return {"enabled": stats is not None}
+
+
 @router.get("/health/ready")
 async def readiness(request: Request):
     client = request.app.state.engine_client
@@ -187,8 +267,19 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         return _SseResponse(handler.stream_chat_completion(
             body, prepared, engine_stream),
                             prepared_stream=engine_stream)
-    response = await handler.create_chat_completion(body)
-    return JSONResponse(response.model_dump(exclude_none=True))
+    started = time.monotonic()
+    with _nvtx_range("PY_CHAT_COMPLETION"):
+        response = await _cancel_on_disconnect(
+            request, handler.create_chat_completion(body))
+    if response is None:
+        _dump_cancelled_request(body, time.monotonic() - started)
+        return Response(status_code=_CLIENT_CLOSED_REQUEST)
+    payload = response.model_dump(exclude_none=True)
+    # OpenAI always sends message.content, as null on a tool-call-only reply;
+    # clients read it unguarded. Other unset optional fields stay omitted.
+    for choice in payload["choices"]:
+        choice["message"].setdefault("content", None)
+    return JSONResponse(payload)
 
 
 @router.post("/v1/responses")
@@ -265,7 +356,11 @@ async def anthropic_messages(body: Dict[str, Any], request: Request):
             prepared = await handler.prepare_stream(body)
             return _SseResponse(handler.stream_message(prepared),
                                 prepared_stream=prepared.engine)
-        return JSONResponse(await handler.create_message(body))
+        message = await _cancel_on_disconnect(request,
+                                              handler.create_message(body))
+        if message is None:
+            return Response(status_code=_CLIENT_CLOSED_REQUEST)
+        return JSONResponse(message)
     except (TypeError, ValueError) as exc:
         # A ServerError reaches the app's handler, which renders the Anthropic body with its Retry-After header.
         return _anthropic_error(exc)

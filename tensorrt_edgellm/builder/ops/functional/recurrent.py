@@ -113,8 +113,8 @@ def gated_delta_net(
         "use_diffusion_state": int(use_diffusion_state),
     }
     if tree_scratch_rows:
-        if not use_ddtree:
-            raise ValueError("tree_scratch_rows applies to DDTree recurrent state only")
+        if tree_parent_ids is None:
+            raise ValueError("tree_scratch_rows applies to tree-verify recurrent state only")
         attributes["tree_scratch_rows"] = int(tree_scratch_rows)
     inputs = [
         q, k, v, a, b, a_log, dt_bias, state, ragged.query_lengths,

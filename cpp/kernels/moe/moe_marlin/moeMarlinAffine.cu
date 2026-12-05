@@ -75,16 +75,16 @@ void moeAffineW4A16MarlinGemm(rt::Tensor const& input, rt::Tensor& output, rt::T
             numTokens * topK, numTokens));
     check::check(outputShape[1] == outDim, fmtstr("Output shape[1] %ld != outDim %ld", outputShape[1], outDim));
 
-    check::check(input.getDataType() == nvinfer1::DataType::kHALF, "Input must be FP16");
-    check::check(output.getDataType() == nvinfer1::DataType::kHALF, "Output must be FP16");
-    check::check(weights.getDataType() == nvinfer1::DataType::kINT32, "Weights must be INT32 (Marlin packed)");
-    check::check(scales.getDataType() == nvinfer1::DataType::kHALF, "Scales must be FP16");
-    check::check(biasPrime.getDataType() == nvinfer1::DataType::kHALF, "biasPrime must be FP16");
-    check::check(sortedTokenIds.getDataType() == nvinfer1::DataType::kINT32, "sortedTokenIds must be INT32");
-    check::check(expertIds.getDataType() == nvinfer1::DataType::kINT32, "expertIds must be INT32");
-    check::check(numTokensPostPadded.getDataType() == nvinfer1::DataType::kINT32, "numTokensPostPadded must be INT32");
-    check::check(topkWeights.getDataType() == nvinfer1::DataType::kFLOAT, "topkWeights must be FP32");
-    check::check(workspace.getDataType() == nvinfer1::DataType::kINT32, "workspace must be INT32");
+    check::check(input.getDataType() == trt_edgellm::DataType::kHALF, "Input must be FP16");
+    check::check(output.getDataType() == trt_edgellm::DataType::kHALF, "Output must be FP16");
+    check::check(weights.getDataType() == trt_edgellm::DataType::kINT32, "Weights must be INT32 (Marlin packed)");
+    check::check(scales.getDataType() == trt_edgellm::DataType::kHALF, "Scales must be FP16");
+    check::check(biasPrime.getDataType() == trt_edgellm::DataType::kHALF, "biasPrime must be FP16");
+    check::check(sortedTokenIds.getDataType() == trt_edgellm::DataType::kINT32, "sortedTokenIds must be INT32");
+    check::check(expertIds.getDataType() == trt_edgellm::DataType::kINT32, "expertIds must be INT32");
+    check::check(numTokensPostPadded.getDataType() == trt_edgellm::DataType::kINT32, "numTokensPostPadded must be INT32");
+    check::check(topkWeights.getDataType() == trt_edgellm::DataType::kFLOAT, "topkWeights must be FP32");
+    check::check(workspace.getDataType() == trt_edgellm::DataType::kINT32, "workspace must be INT32");
 
     if (moeBlockSize != 8)
     {

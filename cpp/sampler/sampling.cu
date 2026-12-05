@@ -1003,8 +1003,8 @@ void applyPresencePenalty(
     check::check(logits.getDeviceType() == rt::DeviceType::kGPU && lastTokenIds.getDeviceType() == rt::DeviceType::kGPU
             && seenFlags.getDeviceType() == rt::DeviceType::kGPU,
         "All tensors must be on GPU");
-    check::check(logits.getDataType() == nvinfer1::DataType::kFLOAT && lastTokenIds.getDataType() == nvinfer1::DataType::kINT32
-            && seenFlags.getDataType() == nvinfer1::DataType::kINT8,
+    check::check(logits.getDataType() == trt_edgellm::DataType::kFLOAT && lastTokenIds.getDataType() == trt_edgellm::DataType::kINT32
+            && seenFlags.getDataType() == trt_edgellm::DataType::kINT8,
         "Invalid tensor data types");
     auto const logitsShape = logits.getShape();
     auto const lastTokenShape = lastTokenIds.getShape();
@@ -1038,7 +1038,7 @@ __global__ void forceTokenKernel(float* logits, int32_t vocabSize, int32_t token
 
 void forceToken(rt::Tensor& logits, int32_t tokenId, cudaStream_t stream)
 {
-    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == nvinfer1::DataType::kFLOAT,
+    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == trt_edgellm::DataType::kFLOAT,
         "forceToken needs GPU Float logits");
     auto const shape = logits.getShape();
     check::check(shape.getNumDims() == 2, "Invalid tensor dimensions");
@@ -1080,8 +1080,8 @@ __global__ void applyWindowPresencePenaltyKernel(
 void applyWindowPresencePenalty(
     rt::Tensor& logits, rt::Tensor const& windowIds, rt::Tensor const& seenFlags, float penalty, cudaStream_t stream)
 {
-    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == nvinfer1::DataType::kFLOAT
-            && windowIds.getDataType() == nvinfer1::DataType::kINT32 && seenFlags.getDataType() == nvinfer1::DataType::kINT8,
+    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == trt_edgellm::DataType::kFLOAT
+            && windowIds.getDataType() == trt_edgellm::DataType::kINT32 && seenFlags.getDataType() == trt_edgellm::DataType::kINT8,
         "Invalid tensors for the window presence penalty");
     auto const shape = logits.getShape();
     check::check(shape.getNumDims() == 2, "Invalid tensor dimensions");
@@ -1162,9 +1162,9 @@ __global__ void applyTreePresencePenaltyKernel(float* logits, int32_t const* row
 void applyTreePresencePenalty(rt::Tensor& logits, rt::Tensor const& rowTokenIds, rt::Tensor const* parentIds,
     rt::Tensor const& seenFlags, int32_t rowsPerBatch, float penalty, cudaStream_t stream)
 {
-    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == nvinfer1::DataType::kFLOAT
-            && rowTokenIds.getDataType() == nvinfer1::DataType::kINT32
-            && seenFlags.getDataType() == nvinfer1::DataType::kINT8,
+    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == trt_edgellm::DataType::kFLOAT
+            && rowTokenIds.getDataType() == trt_edgellm::DataType::kINT32
+            && seenFlags.getDataType() == trt_edgellm::DataType::kINT8,
         "Invalid tensors for the tree presence penalty");
     auto const shape = logits.getShape();
     check::check(shape.getNumDims() == 2 && rowsPerBatch > 0, "Invalid tensor dimensions");
@@ -1234,7 +1234,7 @@ __global__ void forceTokenRowKernel(float* logits, int32_t vocabSize, int32_t ro
 
 void forceTokenInRow(rt::Tensor& logits, int32_t row, int32_t tokenId, cudaStream_t stream)
 {
-    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == nvinfer1::DataType::kFLOAT,
+    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == trt_edgellm::DataType::kFLOAT,
         "forceTokenInRow needs GPU Float logits");
     auto const shape = logits.getShape();
     check::check(shape.getNumDims() == 2, "Invalid tensor dimensions");
@@ -1254,7 +1254,7 @@ __global__ void forceRowTokensKernel(float* logits, int32_t const* tokens, int32
 
 void forceRowTokens(rt::Tensor& logits, rt::Tensor const& tokens, cudaStream_t stream)
 {
-    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == nvinfer1::DataType::kFLOAT,
+    check::check(logits.getDeviceType() == rt::DeviceType::kGPU && logits.getDataType() == trt_edgellm::DataType::kFLOAT,
         "forceRowTokens needs GPU Float logits");
     auto const shape = logits.getShape();
     check::check(shape.getNumDims() == 2, "Invalid tensor dimensions");

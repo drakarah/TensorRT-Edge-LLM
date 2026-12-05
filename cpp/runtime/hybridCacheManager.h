@@ -214,12 +214,6 @@ public:
     //! @return Reference to the owned live tensor, shaped [maxBatchSize] + spec.shape.
     rt::Tensor& liveState(StateSpec const& spec);
 
-    //! @brief Head-dim groups of the physically reduced (bounded sliding-window) layers.
-    //!
-    //! Empty unless the engine runs bounded SWA pools. Their `maxSeqLen` is the logical (full) capacity because the
-    //! layers are addressed through the sparse SWA page table, not through slot-major rows.
-    std::vector<KVHeadDimGroupView> getSwaKVHeadDimGroups() const;
-
     // ------------------------------------------------------------------
     // Sub-manager direct access
     // ------------------------------------------------------------------

@@ -330,7 +330,7 @@ __global__ void ubtreeBuildKernel(int32_t const* __restrict__ candidateIds, floa
     }
 }
 
-void validateTensor(rt::Tensor const& tensor, char const* name, nvinfer1::DataType type)
+void validateTensor(rt::Tensor const& tensor, char const* name, trt_edgellm::DataType type)
 {
     check::check(tensor.getDeviceType() == rt::DeviceType::kGPU && tensor.rawPointer() != nullptr,
         std::string(name) + " must be a GPU tensor.");
@@ -344,15 +344,15 @@ void launchUBTreeEdgeScores(rt::Tensor const& candidateIds, rt::Tensor const& un
     rt::Tensor const& successorCodebook, rt::Tensor const& depthAlpha, rt::Tensor const& depthLambda,
     rt::Tensor& edgeLogProbs, cudaStream_t stream)
 {
-    validateTensor(candidateIds, "candidateIds", nvinfer1::DataType::kINT32);
-    validateTensor(unaryLogits, "unaryLogits", nvinfer1::DataType::kFLOAT);
-    validateTensor(projectedHidden, "projectedHidden", nvinfer1::DataType::kHALF);
-    validateTensor(anchorTokenIds, "anchorTokenIds", nvinfer1::DataType::kINT32);
-    validateTensor(predecessorCodebook, "predecessorCodebook", nvinfer1::DataType::kHALF);
-    validateTensor(successorCodebook, "successorCodebook", nvinfer1::DataType::kHALF);
-    validateTensor(depthAlpha, "depthAlpha", nvinfer1::DataType::kFLOAT);
-    validateTensor(depthLambda, "depthLambda", nvinfer1::DataType::kFLOAT);
-    validateTensor(edgeLogProbs, "edgeLogProbs", nvinfer1::DataType::kFLOAT);
+    validateTensor(candidateIds, "candidateIds", trt_edgellm::DataType::kINT32);
+    validateTensor(unaryLogits, "unaryLogits", trt_edgellm::DataType::kFLOAT);
+    validateTensor(projectedHidden, "projectedHidden", trt_edgellm::DataType::kHALF);
+    validateTensor(anchorTokenIds, "anchorTokenIds", trt_edgellm::DataType::kINT32);
+    validateTensor(predecessorCodebook, "predecessorCodebook", trt_edgellm::DataType::kHALF);
+    validateTensor(successorCodebook, "successorCodebook", trt_edgellm::DataType::kHALF);
+    validateTensor(depthAlpha, "depthAlpha", trt_edgellm::DataType::kFLOAT);
+    validateTensor(depthLambda, "depthLambda", trt_edgellm::DataType::kFLOAT);
+    validateTensor(edgeLogProbs, "edgeLogProbs", trt_edgellm::DataType::kFLOAT);
 
     rt::Coords const candidateShape = candidateIds.getShape();
     check::check(candidateShape.getNumDims() == 3, "UBTree candidateIds must be [batch, depths, K].");
@@ -389,21 +389,21 @@ void launchUBTreeEdgeScores(rt::Tensor const& candidateIds, rt::Tensor const& un
 void ubtreeBuild(rt::Tensor const& candidateIds, rt::Tensor const& edgeLogProbs, rt::Tensor const& rootTokenIds,
     rt::Tensor const& baseLengths, DDTreeBuildOutputs const& outputs, cudaStream_t stream)
 {
-    validateTensor(candidateIds, "candidateIds", nvinfer1::DataType::kINT32);
-    validateTensor(edgeLogProbs, "edgeLogProbs", nvinfer1::DataType::kFLOAT);
-    validateTensor(rootTokenIds, "rootTokenIds", nvinfer1::DataType::kINT32);
-    validateTensor(baseLengths, "baseLengths", nvinfer1::DataType::kINT32);
-    validateTensor(outputs.nodeTokenIds, "nodeTokenIds", nvinfer1::DataType::kINT32);
-    validateTensor(outputs.nodeDepths, "nodeDepths", nvinfer1::DataType::kINT32);
-    validateTensor(outputs.parentIds, "parentIds", nvinfer1::DataType::kINT32);
-    validateTensor(outputs.nodeScores, "nodeScores", nvinfer1::DataType::kFLOAT);
-    validateTensor(outputs.validCounts, "validCounts", nvinfer1::DataType::kINT32);
-    validateTensor(outputs.verifyTokenIds, "verifyTokenIds", nvinfer1::DataType::kINT32);
-    validateTensor(outputs.verifyPositionIds, "verifyPositionIds", nvinfer1::DataType::kINT32);
-    validateTensor(outputs.packedAncestorMask, "packedAncestorMask", nvinfer1::DataType::kINT32);
-    validateTensor(outputs.ancestorMask, "ancestorMask", nvinfer1::DataType::kINT8);
-    validateTensor(outputs.contextLengths, "contextLengths", nvinfer1::DataType::kINT32);
-    validateTensor(outputs.selectTokenIndices, "selectTokenIndices", nvinfer1::DataType::kINT64);
+    validateTensor(candidateIds, "candidateIds", trt_edgellm::DataType::kINT32);
+    validateTensor(edgeLogProbs, "edgeLogProbs", trt_edgellm::DataType::kFLOAT);
+    validateTensor(rootTokenIds, "rootTokenIds", trt_edgellm::DataType::kINT32);
+    validateTensor(baseLengths, "baseLengths", trt_edgellm::DataType::kINT32);
+    validateTensor(outputs.nodeTokenIds, "nodeTokenIds", trt_edgellm::DataType::kINT32);
+    validateTensor(outputs.nodeDepths, "nodeDepths", trt_edgellm::DataType::kINT32);
+    validateTensor(outputs.parentIds, "parentIds", trt_edgellm::DataType::kINT32);
+    validateTensor(outputs.nodeScores, "nodeScores", trt_edgellm::DataType::kFLOAT);
+    validateTensor(outputs.validCounts, "validCounts", trt_edgellm::DataType::kINT32);
+    validateTensor(outputs.verifyTokenIds, "verifyTokenIds", trt_edgellm::DataType::kINT32);
+    validateTensor(outputs.verifyPositionIds, "verifyPositionIds", trt_edgellm::DataType::kINT32);
+    validateTensor(outputs.packedAncestorMask, "packedAncestorMask", trt_edgellm::DataType::kINT32);
+    validateTensor(outputs.ancestorMask, "ancestorMask", trt_edgellm::DataType::kINT8);
+    validateTensor(outputs.contextLengths, "contextLengths", trt_edgellm::DataType::kINT32);
+    validateTensor(outputs.selectTokenIndices, "selectTokenIndices", trt_edgellm::DataType::kINT64);
 
     rt::Coords const candidateShape = candidateIds.getShape();
     check::check(candidateShape.getNumDims() == 3, "UBTree candidateIds must be [batch, depths, K].");

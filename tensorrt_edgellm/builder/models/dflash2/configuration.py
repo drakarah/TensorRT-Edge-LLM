@@ -77,6 +77,15 @@ def _validate_dimensions(draft, target) -> None:
 
 
 def _validate_contract(draft) -> None:
+    expected_contract = dict(_EXPECTED_CONTRACT)
+    if draft.dflash2_ubtree:
+        # UBTree: plain DFlash backbone (no dynamic conv), bigram selector over up to 64 candidates per row.
+        expected_contract["dflash2_conv_kernel_size"] = 0
+        expected_contract["dflash2_conv_group_size"] = 0
+        if not 2 <= draft.dflash2_selector_top_k <= 64:
+            raise ValueError("UBTree selector_top_k must be in [2, 64], got "
+                             f"{draft.dflash2_selector_top_k}")
+        expected_contract.pop("dflash2_selector_top_k")
     if draft.dflash_version != DFlashVersion.V2:
         raise ValueError(
             "DFlash2 draft checkpoint requires architecture DFlash2DraftModel")
@@ -93,7 +102,7 @@ def _validate_contract(draft) -> None:
     if draft.dflash2_block_size < 2 or draft.dflash2_block_size > 16:
         raise ValueError("DFlash2 block_size must be in [2, 16], got "
                          f"{draft.dflash2_block_size}")
-    for field, expected in _EXPECTED_CONTRACT.items():
+    for field, expected in expected_contract.items():
         actual = getattr(draft, field)
         if actual != expected:
             checkpoint_name = field.removeprefix("dflash2_")
@@ -187,6 +196,8 @@ def configure_base(config,
         raise ValueError(
             f"DFlash2 target-layer IDs outside base model: {invalid}")
     config.dflash_version = DFlashVersion.V2
+    config.gdn_tree_scratch_rows = int(
+        getattr(build_args, "gdn_tree_scratch_rows", 0) or 0)
     config.dflash2_target_layer_ids = list(draft.dflash2_target_layer_ids)
     config.dflash2_block_size = draft.dflash2_block_size
     config.dflash2_mask_token_id = draft.dflash2_mask_token_id
@@ -195,6 +206,7 @@ def configure_base(config,
     config.dflash2_conv_group_size = draft.dflash2_conv_group_size
     config.dflash2_selector_rank = draft.dflash2_selector_rank
     config.dflash2_selector_top_k = draft.dflash2_selector_top_k
+    config.dflash2_ubtree = draft.dflash2_ubtree
     config.dflash_target_layer_ids = list(draft.dflash2_target_layer_ids)
     config.dflash_block_size = draft.dflash2_block_size
     config.dflash_mask_token_id = draft.dflash2_mask_token_id

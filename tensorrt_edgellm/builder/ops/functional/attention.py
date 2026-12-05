@@ -41,6 +41,7 @@ def attention(
     sliding_window_size: int = -1,
     enable_fp8_kv_cache: bool = False,
     qkv_scales: Sequence[float] = (1.0, 1.0, 1.0),
+    enable_int8_kv_cache: bool = False,
     q_norm_gamma: Optional[Tensor] = None,
     k_norm_gamma: Optional[Tensor] = None,
     rms_norm_eps: float = 1e-6,
@@ -115,6 +116,9 @@ def attention(
         "skip_softmax_prefill_input": int(skip_softmax_prefill_enabled),
         "skip_softmax_decode_input": int(skip_softmax_decode_enabled),
     }
+    if enable_int8_kv_cache:
+        # Emitted only when set so every other engine keeps its exact field set; the plugin defaults it to 0.
+        attributes["enable_int8_kv_cache"] = 1
     if attention_scale is not None:
         attributes["attention_scale"] = attention_scale
     if supports_bounded_kv_cache:
