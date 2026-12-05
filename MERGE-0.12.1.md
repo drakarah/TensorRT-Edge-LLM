@@ -153,3 +153,106 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   for vision: export from /work/qwen4/fp8 --skip-llm, visual_build engine_merge_vis, smoke smoke/vision.json with
   shapes.png); then KL vs kl/ref_fp32.pt, same-session speed vs engine_256k_hc (fork engine), agentic checks, MTP.
 - Disk ~9 GB free. Pending user questions: push fork commits; earlyoom restore. Never delete without OK.
+
+### 2026-12-05 16:45 — Qwen4 256k engine OOM at runtime init (merged tree)
+- engine_merge_256k built OK (2 min). Smoke: `cudaMalloc(&data, memoryCapacity): out of memory` after GuidedDecoder init.
+- Upstream allocates the full KV pool up front: 10 attention layers x 262144 x FP16 = 7680 MiB, on top of
+  16.6 GB streamed INT4 experts + 1.86 GB engine + 1.0 GB embedding. The fork ran 256k via growable KV (+ memory guard).
+- => 256k on Qwen4 is blocked on PENDING PORT #1 (growable KV / context cache); KV quant (#2) would also halve it.
+- Interim: engine_merge_64k (--maxKVCacheCapacity 65536, ~1.9 GB KV) for smoke / KL / speed.
+- Build warning: causal_conv1d 'n0_16' has no compact path on SM87 -> engine runs without compact steps (GDN/conv port #4).
+- merge_qwen4.sh now takes KVCAP / ENGINE / SMOKE_FLAGS env.
+
+### 2026-12-05 17:00 — Qwen4 text smoke PASSES on the merged tree (engine_merge_64k)
+- First 64k run failed: `launchPleScatterConvert: named symbol not found`. compute-sanitizer: cuLibraryGetKernel NOT_FOUND
+  for the new FP8 instantiation. Cause: libedgellmApplicationSupport.a carried its own cmake_device_link.o that device-
+  linked all of libedgellmCore.a (11:50) but only depended on its 7 host objects -> stale; the executables loaded that
+  stale device code. Any Core kernel changed after the first build ran STALE in llm_inference/llm_bench until now.
+  Fix da583ac: CUDA_RESOLVE_DEVICE_SYMBOLS OFF on edgellmApplicationSupport. Verified: FP8 kernel in the exe fatbin.
+  (Check whether upstream has the same bug before relying on any earlier merged-tree app run.)
+- Smoke: "17 × 23 = **391**"; "De hoofdstad van België is Brussel." (chat.json, 2 requests, exit 0).
+- zero_inits on onnx_merge/llm: 1109 initializers, 31 all-zero = the GDN/PLE conv1d.bias placeholders (checkpoint has
+  no conv1d.bias keys) -> no unloaded weights.
+- Vision: 446.6M BF16 params; pipeline started 16:52 with the 64k LLM engine. Disk 3.0 GB free before it.
+
+### 2026-12-05 17:10 — Qwen4 VISION works on the merged tree
+- Export (fp8 release ckpt, --skip-llm) + visual_build OK (vision tower 446.6M BF16, ONNX 0.9 GB, no zero weights).
+- First smoke described "four rectangles in a 2x2 grid on white, number 0" for smoke/shapes.png (red circle, yellow
+  square, "42" on blue). Ruled out: ViT attention (test_vit_attention_plugin head72 + ragged: 8 passed on SM87),
+  preprocessing (mean/std read from preprocessor_config, 640x480 -> 300 tokens).
+- Cause: LLM exported from ckpt_up (text-only config, qwen4_moe_text) -> no image_token_id in the LLM engine config ->
+  runtime imageTokenId=-1 -> vision features never spliced, MRoPE 1-D.
+- Fixes: (1) merge_qwen4.sh copies image/video/vision_start/vision_end ids from fp8/config.json into
+  onnx_merge/llm/config.json after export; onnx_merge + engine_merge_{64k,256k} config.json patched (backups in
+  qwen4/meta/*.before-mm-ids.json). (2) commit <this>: runtime refuses a vision engine when image_token_id is
+  missing (and audio likewise). Negative test: init fails with the message; positive: correct description.
+- Result (sampled, T=0.6): "solid blue background ... red circle ... left ... yellow square ... right ... number 42
+  in white below". Memory: 64k LLM + vision engine run together fine.
+- NOTE: the chat template defaults to "Reasoning effort is set to off" — KL/speed/agentic runs must set thinking ON.
+
+### 2026-12-05 17:05 — PROTOCOL ERROR found in earlier Qwen4 "thinking" runs
+- prof/think.json (used by eval_mtp.sh 'think' runs, 12-05 morning) had no "enable_thinking": the request parser
+  defaults it to false -> the template rendered "Reasoning effort is set to off" + empty <think></think>.
+  So the earlier plain/MTP "thinking-on" speed numbers were THINKING-OFF. Those numbers must be relabelled/redone.
+- New prof/think_on.json = think.json + "enable_thinking": true. Same-session A/B (eval_ab_merge.sh) started 17:02.
+
+### 2026-12-05 17:35 — growable KV ported; chunked prefill finding (CORRECTION of merge decision)
+- 3265e4e + session hook: growable KV runtime (ensureKvForRequest in beginGeneration and RankRuntimeSession::admitSequence).
+  engine_merge_256k (now also engine_merge_256k_c) starts with 480 MiB KV (EDGELLM_KV_INITIAL_TOKENS=16384); smoke OK.
+- Dilated causal conv compact kernel (plain CUDA, any SM): all 61 layers reserve the compact workspace; conv plugin tests
+  64 passed (10 new dilated compact cases). engine_merge_64k deleted (user OK 17:20).
+- CORRECTION: upstream "chunked prefill" (prefillSeatedChunk / IFB mixed steps) only splits a prompt of <= maxInputLen
+  tokens across mixed steps (needs maxBatchSize >= 2). Every path rejects a prompt longer than maxInputLen
+  (runtimeSession.cpp:571, setUpForPrefillExecution). The fork's chunked prefill (prompt > maxInputLen in passes:
+  canChunkPrefill/runChunkedPrefill, fork llmRankRuntime.cpp:3721+) was DROPPED in the merge as "upstream equivalent" —
+  wrong. It is PENDING PORT (blocks 256k agentic use: needle 8k/100k rejected). Next task.
+- Container: pip installed nanobind-backend==1.0.0 (upstream-documented dep of _edgellm_runtime).
+
+## STATE 2026-12-05 17:45 (before compaction)
+- Branch merge/upstream-0.12.1 (local, not pushed), HEAD 0ece9cf. Today's merged-tree commits: da583ac (no device link in
+  ApplicationSupport), 4f1d620 (refuse vision engine without image_token_id), 3265e4e (growable KV runtime + dilated conv
+  compact kernel), session KV hook, 0ece9cf (long-prompt chunked prefill restored).
+- Qwen4 on merged tree WORKS: text, vision (engine_merge_vis), KL = fork (METRICS 290), 256k with growable KV + chunked
+  prefill, needle at 10k/139k (METRICS 291). Decode ~10% slower than fork (29.3 vs 26.7 ms/tok, thinking on) — not profiled.
+- Engines: engine_merge_256k_c (CURRENT: compact conv), engine_merge_256k (older, no compact; deletable with OK),
+  engine_merge_vis, fork engine_256k_hc. Disk ~2 GB free. Run env: EDGELLM_KV_INITIAL_TOKENS=16384
+  EDGELLM_KV_MEM_RESERVE_MB=1800, --ple-residency cached --ple-cache-slots 1048576, EDGELLM_PLUGIN_PATH=.../build/lib/...
+- Scripts: qwen4/merge_qwen4.sh (KVCAP/ENGINE/SKIP_EXPORT env; injects mm token ids), merge_qwen4_vision.sh,
+  eval_ab_merge.sh (KL + thinking-on speed A/B), ifb_needle.py (RequestEngine driver), smoke/needle_{8k,100k}.json,
+  prof/think_on.json (enable_thinking TRUE — the old think.json ran thinking OFF; METRICS 288 corrected).
+- NEXT: (1) unit-test targets rebuild + run (disk); (2) chunked prefill in the session/IFB path + MTP per-pass draft;
+  (3) port #1 rest: context cache + growable KV + memory metrics + hybrid reuse (merge-deferred/ctxcache), then the
+  agentic server checks — upstream server is checkpoint-direct, so drive RequestEngine directly or adapt;
+  (4) profile the decode gap (GDN/conv perf port #4); then KV quant, Gemma4 MTP, UBTree, small items, CyberTiel.
+- Open for user: push fork commits; restore earlyoom.
+
+### 2026-12-05 17:05 (container clock) — unit tests on the merged tree; cleanup
+- Disk cleanup (user OK): deleted engine_merge_256k (2.7 GB real; du showed 19 GB apparent), fastbuild/build,
+  edge-llm-ink/build, edge-llm-up/build. Free 1.2 -> 5.4 GB.
+- Built + ran (Orin SM87): RuntimeState 175/175, Runtime 1262 pass, Scheduler 67/67, Plugins 46 pass + 8 skip,
+  KernelsMisc 590 pass + 20 skip (Blackwell-only etc.). Not built: Common, MultiStage, VisionDataParallel,
+  ContextCache, KernelsAttention/Moe/W2A16/Speculative, CuteDsl, examples, pi05/gr00t.
+- Failures found and fixed (9d91f51):
+  * RejectsMixedReducedKVCacheCapacities: my conflict resolution had put EXPECT_NO_THROW; upstream+fork expect a throw.
+  * gdn_tree_scratch_rows parse dropped in the merge (3 tests) — restored. NOTE: nothing consumes it in the merged
+    tree; upstream sizes tree-verify rows per seq_len (gdnTreeVerifyRowBytes). Reconcile in PENDING PORT #5.
+  * MTP chunked prefill (fork test): ported per-pass draft prefill (DecodingInferenceContext::draftPrefillPerPass).
+    Not yet run on a real Qwen4 MTP engine (none built on the merged tree).
+  * Upstream MtpChainJumpForward "GrantsJumpForwardToANonGreedyRequestItDecodesGreedily": premise is upstream's
+    greedy-only MTP; the fork's chain MTP is lossless-sampled, so the request keeps sampling and jump-forward is
+    refused (as for DSpark). Test replaced by RefusesJumpForwardToANonGreedyRequestItKeeps.
+  * Link errors: gdnLinearReplayCommitBatched + gdnTreeScratchBytes declared, never defined -> ported from the fork;
+    GDNCuteDsl.MTPDecode* (exercise the linear replay) pass. Plugin tree_scratch_rows tests skip until the attribute
+    returns (PENDING PORT #5).
+  * KvCacheManagerGrowTest.RepeatedGrowShrinkCyclesLeakNothing failed once while a parallel compile ran (cudaMemGetInfo
+    is system memory on Orin); passes alone and in the sequential rerun.
+- Regression after rebuild: needle_8k on engine_merge_256k_c (EDGELLM_KV_INITIAL_TOKENS=16384) -> 'ZEEPAARD-7413',
+  3 passes, KV 480 MiB. (Without the env the pool is 7680 MiB and init OOMs — growable KV is opt-in via that env.)
+
+## STATE 2026-12-05 17:10 (container clock)
+- HEAD 9d91f51 (local, not pushed). Disk 5.3 GB free.
+- NEXT: (a) chunked prefill in the session/IFB path; (b) Qwen4 MTP engine on the merged tree to run the per-pass draft
+  for real (task 6); (c) port #1 rest: context cache + growable KV + memory metrics + hybrid reuse, then agentic
+  checks; (d) decode gap profile (port #4); then KV quant, Gemma4 MTP, UBTree (#5, incl. tree_scratch_rows), small
+  items, CyberTiel. Remaining unit-test groups when relevant.
+- Open for user: push fork commits; restore earlyoom.
