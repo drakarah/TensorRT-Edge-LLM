@@ -1,5 +1,93 @@
 # Release Notes
 
+## 0.12.1
+
+### Models and generation
+
+- Added support for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- Added DFlash2 and DDTree speculative decoding for Qwen4-35B-A3B NVFP4 through ONNX export and checkpoint-direct builds
+- Added FP16 LiquidAI LFM2.5-2.6B and LFM3-1.7B support through ONNX export and checkpoint-direct builds
+- Added presence, frequency, and repetition penalties to chat and text completion requests
+- Added streaming speech execution across multi-stage runtime lanes
+- Added bounded sliding-window KV storage for Gemma 4 speculative decoding and reduced speculative decoding memory use
+
+### Runtime and workflows
+
+- Added CUDA graph replay for the Alpamayo action expert
+- Improved Mamba prefill state handling and long-piece BPE tokenization
+- Improved W2A16 MoE performance on Thor
+- Added TensorRT 11 native wheel payloads for Jetson Thor on JetPack 7.2 and DGX Spark alongside TensorRT 10 payloads
+- Added native Windows ARM64 source-build guidance for RTX Spark with TensorRT-RTX
+- Added an interactive performance explorer and a speculative decoding comparison for Jetson AGX Thor
+
+### Safety
+
+- Added InternVL3-1B FP8 Safety runtime support
+- Added end-to-end benchmark reporting to the Safety inference example and TensorRT CPU-only API support for remote-autotuned Safety builds
+
+### Fixes
+
+- Made NVFP4 MoE reduction deterministic on Thor and Blackwell datacenter GPUs. Rebuild existing NVFP4 MoE engines after upgrading
+- Fixed NVFP4 engine builds with TensorRT 10.13 and 10.14
+- Fixed Blackwell GEMM bias tiling and disabled split-K for narrow Marlin dense projections
+- Fixed LoRA adapter binding for FP16 and fused-QKV linear layers
+- Fixed DFlash KV-pool initialization after CUDA graph warm-up and rejected incompatible base/draft target-layer configurations
+- Fixed NaN contamination from padded speculative verification trees and corrected DDTree proposal-count metrics
+- Fixed Gemma 4 Unified image calibration for FP8 and NVFP4, and derived tokenizer metadata from model assets
+- Kept the Gemma 4 E2B shared PLE projection in FP16 by default during checkpoint quantization
+- Fixed Cosmos3 HWC patch-weight preservation during ONNX export
+- Fixed checkpoint-direct n-gram history emission
+- Fixed the TTS server's handling of LLM-only keyword arguments
+
+### Known limitations
+
+- ONNX export for Qwen4-35B-A3B FP16 with DFlash2 is blocked by a per-layer embedding export issue. Use the NVFP4 base model for this path
+
+## 0.12.0
+
+### Key features
+
+- Expanded opt-in, single-device in-flight batching with compact mixed prefill/decode execution, scheduling policies, per-request sampling and generation limits, and speculative decoding
+- Added Qwen3.8-Flash-Next support with cached per-layer embeddings, plus Nemotron-3.5-Bolt-74B-A9B support
+- Added EAGLE-4 and greedy-only Domino speculative decoding, LiLiCorr drafts for Nemotron-3.5-Bolt-74B-A9B, and JetSpec support for selected MoE models
+
+### Models and generation
+
+- Expanded compatible speculative-draft support across ONNX export and checkpoint-direct builds, and broadened direct-builder support for pre-quantized GPTQ, AutoRound, and compressed-tensors checkpoints
+- Added FP16 MiniMax-H3 text-to-video generation with stereo audio
+- Added experimental GR00T N1.7 FP16 policy inference for the LIBERO checkpoint and `libero_sim` embodiment
+- Added a checkpoint-direct pi0.5 engine builder and expanded Cosmos3 policy deployment guidance
+- Added MTP support for dense Qwen3 checkpoints and greedy parent-conditioned tree verification for DFlash2 drafts
+- Added jump-forward decoding for guided generation
+
+### Runtime and performance
+
+- Expanded context reuse to hybrid DFlash, JetSpec, DSpark, and Domino deployments, speculative requests with image or audio input, and Alpamayo paged action inference at TP=1
+- Added FP8 KV-cache storage support for Ampere, including Jetson Orin, with attention computed in FP16
+- Added separate prefill and decode scale tables for skip-softmax attention, plus deployment and calibration guidance
+- Added IQ2_XXS W2A16 MoE execution with architecture-specific kernel artifacts
+- Added NVFP4 token-embedding quantization and native lookup, plus FP8 per-layer embedding quantization
+
+### Installation and workflows
+
+- Migrated Python bindings to nanobind ABI3 for Python 3.10 and later
+- Replaced the previous Python extras with capability-specific `runtime`, `builder`, `onnx`, `quantize`, and `vocab` extras; moved the builder and server into `tensorrt_edgellm`
+- Updated PyTorch from 2.13.0 to 2.14.0 and Transformers from 5.14.1 to 5.17.0
+- Added the OpenAI-compatible `/v1/completions` endpoint and an HTTP benchmark CLI
+- Added Gemma 4 Flax checkpoint conversion and PhysicalAI-AV request preparation for Alpamayo-R1
+
+### Compatibility and fixes
+
+- Fixed Gemma 4 image-token budgets and calibrated input-scale loading for packed NVFP4 experts
+- Fixed checkpoint-direct builds for ModelOpt mixed-precision checkpoints containing FP8 embeddings and DSpark drafts with nested metadata
+- Removed the legacy system-prompt KV cache; use context-cache reuse for repeated prefixes
+- Fixed calibrated NVFP4 precision selection, quantized speculative-draft export, and Muse-Glimmer checkpoint loading
+- Fixed sliding-window context reuse by selecting full KV storage
+- Fixed assistant tool-call argument rendering and sampling for requests without an explicit seed
+- Fixed Qwen3-Omni FP8 KV-cache option validation and TensorRT-RTX engine targeting for the current GPU
+
+See [Limitations and Known Issues](docs/source/user_guide/getting_started/limitations.md) for affected configurations and workarounds.
+
 ## 0.11.0
 
 ### New features and models

@@ -19,19 +19,22 @@
 
 #include "runtime/state/contextCache/blockHash.h"
 #include "runtime/state/contextCache/contextCacheTypes.h"
+#include "runtime/state/swaKVCacheState.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <list>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace trt_edgellm
 {
 namespace rt
 {
+
+class BlockTree;
 
 //! Exact lookup identity for one published sequence-state checkpoint.
 //!
@@ -112,9 +115,10 @@ namespace rt
 
 //! Complete reusable state retained at one publication endpoint.
 //!
-//! A record stores a full base path, optional method-specific speculative state, and any recurrent or partial-page
-//! snapshots. ContextCacheManager gives each listed resource one cache reference, so evicting a branch releases only
-//! that record's ownership while shared ancestors remain resident through other records.
+//! A record stores a full base path, optional method-specific speculative state, an optional bounded-SWA endpoint, and
+//! any recurrent or partial-page snapshots. ContextCacheManager gives each listed resource one cache reference, so
+//! evicting a branch releases only that record's ownership while shared ancestors remain resident through other
+//! records.
 struct CacheRecord
 {
     RecordId id{};
@@ -125,14 +129,7 @@ struct CacheRecord
     std::optional<int32_t> recurrentSnapshotSlot;
     std::optional<int32_t> partialKvSnapshotSlot;
     std::optional<int32_t> exactCheckpointLength;
-    //! Host KV slots of a demoted record, one per logical block. A demoted record holds no base pages (basePagePath is
-    //! empty) and keeps only its snapshot slots; it cannot be reused until its pages are restored.
-    std::vector<int32_t> hostSlots;
-
-    bool demoted() const noexcept
-    {
-        return !hostSlots.empty();
-    }
+    std::optional<SwaWindowState> swaWindowState;
 
     std::vector<ResourceId> resources() const;
     std::optional<HybridCheckpointKey> hybridKey() const;
@@ -144,15 +141,22 @@ struct RecordInsertResult
     bool inserted{};
 };
 
-//! Owns complete cache records and their exact-key and record-level LRU indexes.
+//! Owns complete cache records and their exact-key index. Record eviction order is not a second LRU: it derives from
+//! the shared BlockTree access clock so a base-page hit refreshes its owning record's recency with no extra
+//! bookkeeping.
 //!
 //! The store owns host metadata but does not modify ResourcePools references or base/draft lookup indices; those
-//! cross-component updates belong to ContextCacheManager. Insertion updates the record map, exact-key index, and LRU
-//! as one transaction. An exact duplicate reuses the existing record and promotes it to MRU.
+//! cross-component updates belong to ContextCacheManager. Each record carries a monotonic recency stamp taken from the
+//! tree clock at insert and touch. lruToMru() folds that stamp together with the live tree recency of the record's
+//! terminal base page, so a record with a recently walked base path sorts toward MRU. Records with no base path
+//! (hybrid checkpoints) rank purely by their stamp. An exact duplicate reuses the existing record and restamps it.
+//! When constructed without a tree (standalone tests) the stamp alone orders records, matching a plain insertion LRU.
 class CacheRecordStore
 {
 public:
-    explicit CacheRecordStore(int32_t maxRecords);
+    //! If non-null, `tree` supplies the shared recency clock and must outlive this store. A null tree selects the
+    //! standalone fallback clock used by unit tests, where records order purely by insertion/touch sequence.
+    explicit CacheRecordStore(int32_t maxRecords, BlockTree const* tree = nullptr);
     CacheRecordStore(CacheRecordStore const&) = delete;
     CacheRecordStore& operator=(CacheRecordStore const&) = delete;
     CacheRecordStore(CacheRecordStore&&) = delete;
@@ -169,26 +173,31 @@ public:
     bool contains(RecordId id) const noexcept;
     //! Attach coherent speculative state to a base-only record without changing base identity or record ownership.
     void setSpecState(RecordId id, SpecPagedStateRecord state);
-    //! Replace a resident record's base pages with host slots. Keeps its identity, snapshots and LRU position.
-    void markDemoted(RecordId id, std::vector<int32_t> hostSlots);
-    //! Give a demoted record base pages again (one per host slot) and forget its host slots.
-    void markPromoted(RecordId id, std::vector<PageId> basePages);
     void touch(RecordId id);
     CacheRecord erase(RecordId id);
+    //! Record IDs ordered least-recently-used first, most-recently-used last. Order reflects the shared tree clock:
+    //! each record's effective recency is the larger of its own stamp and the live access recency of its terminal
+    //! base page, so a base-page hit alone moves the owning record toward MRU.
     std::vector<RecordId> lruToMru() const;
     size_t size() const noexcept;
     int32_t maxRecords() const noexcept;
 
 private:
+    //! Advance the shared tree clock, or an internal counter when no tree is attached.
+    uint64_t nextRecencyStamp() const;
+    //! Effective recency used for eviction ordering: max of the record's own stamp and its terminal base page recency.
+    uint64_t effectiveRecency(CacheRecord const& record, uint64_t recencySeq) const;
+
     struct Entry
     {
         CacheRecord record;
-        std::list<RecordId>::iterator lruPosition;
+        uint64_t recencySeq{};
     };
 
     RecordId mNextId{1};
     int32_t mMaxRecords{};
-    std::list<RecordId> mLru;
+    BlockTree const* mTree{};
+    mutable uint64_t mFallbackClock{};
     std::unordered_map<RecordId, Entry> mRecords;
     std::unordered_map<CacheRecordKey, RecordId> mExactIndex;
     std::unordered_map<HybridCheckpointKey, RecordId> mHybridIndex;

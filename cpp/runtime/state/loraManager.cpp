@@ -23,7 +23,6 @@
 #include "common/safetensorsUtils.h"
 #include "runtime/exec/engineExecutor.h"
 
-#include <NvInferRuntime.h>
 #include <set>
 #include <stdexcept>
 
@@ -36,13 +35,13 @@ namespace
 {
 
 //! Enumerate LoRA weight tensor names from an engine's I/O bindings.
-std::vector<std::string> collectLoraWeightsTensorNames(nvinfer1::ICudaEngine const& engine)
+std::vector<std::string> collectLoraWeightsTensorNames(EngineExecutor const& runner)
 {
     std::vector<std::string> loraTensorNames;
-    int32_t const numIO = engine.getNbIOTensors();
+    int32_t const numIO = runner.getNumIOTensors();
     for (int32_t i = 0; i < numIO; ++i)
     {
-        std::string const name(engine.getIOTensorName(i));
+        std::string const name(runner.getIOTensorName(i));
         if (binding_names::isLoraBinding(name))
         {
             loraTensorNames.push_back(name);
@@ -102,7 +101,7 @@ rt::Tensor& LoRAManager::getActiveWeight(std::string const& bindingName)
         // sees deterministic zeros rather than uninitialized GPU memory.
         if (mDummyTensor.isEmpty())
         {
-            mDummyTensor = rt::Tensor({1}, DeviceType::kGPU, nvinfer1::DataType::kHALF, "LoRAManager::dummy");
+            mDummyTensor = rt::Tensor({1}, DeviceType::kGPU, trt_edgellm::DataType::kHALF, "LoRAManager::dummy");
             CUDA_CHECK(cudaMemset(mDummyTensor.rawPointer(), 0, mDummyTensor.getMemoryCapacity()));
         }
         return mDummyTensor;
@@ -171,34 +170,34 @@ void LoRAManager::initializeEngineBindings(EngineExecutor const& runner)
 {
     constexpr int32_t kEmptyLoraRank = 1;
 
-    std::vector<std::string> names = collectLoraWeightsTensorNames(runner.getEngine());
+    std::vector<std::string> names = collectLoraWeightsTensorNames(runner);
     std::map<std::string, rt::Tensor> dummyTensors;
 
     for (auto const& name : names)
     {
-        nvinfer1::Dims const maxShape
-            = runner.getProfileShape(name.c_str(), /*profileIndex=*/0, nvinfer1::OptProfileSelector::kMAX);
-        nvinfer1::Dims dummyShape = maxShape;
+        std::optional<Coords> const maxShape = runner.maxInputShape(name.c_str(), /*profileIndex=*/0);
+        ELLM_CHECK(maxShape.has_value(), "LoRA binding " + name + " has no declared maximum shape");
+        Coords dummyShape = *maxShape;
         if (name.find(binding_names::kLoraAPrefix) != std::string::npos)
         {
             // LoRA A: [k, rank] → set rank (last dim) to 1
-            dummyShape.d[dummyShape.nbDims - 1] = kEmptyLoraRank;
+            dummyShape[dummyShape.getNumDims() - 1] = kEmptyLoraRank;
         }
         else if (name.find(binding_names::kLoraBPrefix) != std::string::npos)
         {
             // LoRA B: [rank, n] → set rank (first dim) to 1
-            dummyShape.d[0] = kEmptyLoraRank;
+            dummyShape[0] = kEmptyLoraRank;
         }
-        std::vector<int64_t> shape(dummyShape.nbDims);
-        for (int32_t d = 0; d < dummyShape.nbDims; ++d)
+        std::vector<int64_t> shape(dummyShape.getNumDims());
+        for (int32_t d = 0; d < dummyShape.getNumDims(); ++d)
         {
-            shape[d] = dummyShape.d[d];
+            shape[d] = dummyShape[d];
         }
         // Zero-fill: when no adapter is active these dummies are bound directly
         // to the engine's lora_A_*/lora_B_* inputs, so the rank-1 contraction
         // must read deterministic zeros, not uninitialized cudaMalloc memory.
         auto [it, inserted] = dummyTensors.emplace(
-            name, rt::Tensor(shape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF, "loraDummy_" + name));
+            name, rt::Tensor(shape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF, "loraDummy_" + name));
         CUDA_CHECK(cudaMemset(it->second.rawPointer(), 0, it->second.getMemoryCapacity()));
     }
 

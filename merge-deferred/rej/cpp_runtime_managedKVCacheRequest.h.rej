@@ -1,0 +1,25 @@
+--- managedKVCacheRequest.h
++++ managedKVCacheRequest.h
+@@ -53,13 +53,21 @@ public:
+     bool hasContextReuse() const noexcept;
+     std::vector<int32_t> const* prefillStarts() const noexcept;
+     int32_t reuseTokenLength(int32_t slot) const;
++    //! Longest page-aligned prefix shared with a cached hybrid record (context reuse only).
++    int32_t hybridSharedPrefixLength(int32_t slot);
+ 
++    //! Publish a recurrent + partial-KV checkpoint of a non-speculative hybrid at a stable boundary during a prefill.
++    bool publishHybridEndpoint(int32_t slot, int32_t residentStateLength);
+     bool publishHybridMtpEndpoint(
+         int32_t slot, int32_t residentStateLength, Tensor const& baseHiddenStates, int32_t boundaryHiddenRow);
+     bool restoreHybridMtpBoundaryHidden(int32_t slot, Tensor& baseHiddenStates, int32_t destinationRow);
+ 
+     bool preparePrefill();
+-    bool prepareSwaPrefill(std::vector<int32_t> const& effectiveInputLengths);
++    bool prepareSwaPrefill(std::vector<int32_t> const& effectiveInputLengths, bool continuation = false);
++    //! Bounded-SWA backend: retire window pages after a non-final pass of a chunked prefill.
++    bool completeSwaPrefillChunk();
++    //! Bounded-SWA backend: window state of sequence `sequence` (valid between passes).
++    SwaKVCacheState const& swaState(int32_t sequence);
+     bool enqueuePrefillCaptures();
+     bool completePrefill(DecodingInferenceContext const& context, std::vector<int32_t> const& commonStateLengths);
+     bool prepareDecodeStep(DecodingInferenceContext const& context, DecodingKvHeadroom const& headroom);

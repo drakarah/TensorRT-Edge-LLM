@@ -223,6 +223,32 @@ bool VisualBuilder::parseConfig()
         break;
     }
 
+    case multimodal::ModelType::GEMMA4_VISION:
+    {
+        // The per-image profile also controls resizing; preserve the checkpoint's image-token budget.
+        int64_t const imageTokens
+            = mModelConfig[kVisionConfigKey].value("default_output_length", mBuilderConfig.maxImageTokensPerImage);
+        if (imageTokens < 1)
+        {
+            LOG_ERROR("Gemma4 default_output_length must be positive, got %ld", imageTokens);
+            return false;
+        }
+        mBuilderConfig.maxImageTokensPerImage
+            = std::min({mBuilderConfig.maxImageTokensPerImage, imageTokens, mBuilderConfig.maxImageTokens});
+        if (mBuilderConfig.minImageTokens > mBuilderConfig.maxImageTokensPerImage)
+        {
+            LOG_ERROR(
+                "Gemma4 --minImageTokens (%ld) exceeds the checkpoint-capped --maxImageTokensPerImage (%ld). "
+                "Lower --minImageTokens to at most %ld to support single-image requests.",
+                mBuilderConfig.minImageTokens, mBuilderConfig.maxImageTokensPerImage,
+                mBuilderConfig.maxImageTokensPerImage);
+            return false;
+        }
+        LOG_INFO("Gemma4 visual profile: total max=%ld, checkpoint-capped max_per_image=%ld",
+            mBuilderConfig.maxImageTokens, mBuilderConfig.maxImageTokensPerImage);
+        break;
+    }
+
     case multimodal::ModelType::GEMMA4_UNIFIED_VISION:
     {
         // The exporter records the checkpoint's fixed per-image soft-token
@@ -275,6 +301,7 @@ bool VisualBuilder::setupVisualOptimizationProfile(
     {
     case multimodal::ModelType::QWEN2_VL:
     case multimodal::ModelType::QWEN2_5_VL:
+    case multimodal::ModelType::LFM3_VL:
     case multimodal::ModelType::QWEN3_VL:
     case multimodal::ModelType::QWEN3_5:
     case multimodal::ModelType::QWEN3_OMNI_VISION_ENCODER:
@@ -390,6 +417,12 @@ bool VisualBuilder::setupQwenViTProfile(
         int32_t maxSeqLen = static_cast<int32_t>(mBuilderConfig.maxImageTokensPerImage * 4);
         result &= setOptimizationProfile(&profile, binding_names::kMaxSeqLenCarrier, createDims({1}),
             createDims({maxSeqLen / 2}), createDims({maxSeqLen}));
+    }
+
+    if (mModelType == multimodal::ModelType::LFM3_VL)
+    {
+        result &= setOptimizationProfile(&profile, binding_names::kSpatialIndices, createDims({minHW, 9}),
+            createDims({optHW, 9}), createDims({maxHW, 9}));
     }
 
     // Additional inputs

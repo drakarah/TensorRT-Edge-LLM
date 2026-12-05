@@ -106,7 +106,7 @@ private:
     void releaseIfUnused(ResourceId const& resource, Slot& resourceSlot) noexcept;
     static size_t usableFree(Pool const& resourcePool) noexcept;
 
-    std::array<Pool, 4> mPools;
+    std::array<Pool, 5> mPools;
 };
 
 } // namespace rt

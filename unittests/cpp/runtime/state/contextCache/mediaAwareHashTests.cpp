@@ -157,9 +157,12 @@ LLMEngineConfig makeEngineConfig()
     int64_t const minimumActivePages = computeMinimumKvPoolPages(kMAX_BATCH, kMAX_SEQUENCE_LENGTH);
     ELLM_CHECK(minimumActivePages <= kMAX_KV_POOL_PAGES, "Test KV pool page count must fit int32.");
     config.kvPoolPages = static_cast<int32_t>(minimumActivePages);
-    config.kvCacheDtype = nvinfer1::DataType::kHALF;
-    config.layerTypes = {HybridCacheManager::LayerType::kAttention};
+    config.kvCacheDtype = trt_edgellm::DataType::kHALF;
     config.kvLayerConfigs = {KVLayerConfig{config.numKVHeads, config.headDim}};
+    LayerSpec attnSpec;
+    attnSpec.absLayerIdx = 0;
+    attnSpec.kv = config.kvLayerConfigs[0];
+    config.layers = {std::move(attnSpec)};
     return config;
 }
 
@@ -173,14 +176,15 @@ HybridCacheManager::Config makeCacheConfig(LLMEngineConfig const& engine)
         /*.kvCacheType=*/engine.kvCacheDtype,
         /*.numPages=*/engine.kvPoolPages,
     };
-    MambaCacheManager::Config mambaConfig{
+    RecurrentCommitPolicy::Config recurrentConfig{
         /*.numRecurrentLayers=*/0,
         /*.maxBatchSize=*/engine.maxSupportedBatchSize,
     };
     return HybridCacheManager::Config{
-        /*.layerTypes=*/engine.layerTypes,
+        /*.layerIsAttention=*/std::vector<bool>(engine.numAttentionLayers, true),
+        /*.layerIsRecurrent=*/{},
         /*.kvConfig=*/std::move(kvConfig),
-        /*.mambaConfig=*/std::move(mambaConfig),
+        /*.recurrentConfig=*/std::move(recurrentConfig),
         /*.maxBatchSize=*/engine.maxSupportedBatchSize,
     };
 }
@@ -226,8 +230,6 @@ protected:
         std::vector<int32_t> const& tokens, std::vector<Hash128> const& perPositionMediaHash)
     {
         ContextCacheBatchAdmission admission;
-        admission.lookupPolicy = ContextCacheLookupPolicy::kUseCache;
-        admission.commitPolicy = ContextCacheCommitPolicy::kIncludingGeneratedTokens;
         ContextCacheSequenceAdmission seq;
         seq.tokenIds = tokens;
         seq.perPositionMediaHash = perPositionMediaHash;

@@ -18,10 +18,10 @@
 #include "runtime/state/contextCache/cacheRecord.h"
 
 #include "common/checkMacros.h"
+#include "runtime/state/contextCache/blockTree.h"
 
 #include <algorithm>
 #include <cstddef>
-#include <iterator>
 #include <limits>
 #include <utility>
 
@@ -50,6 +50,47 @@ void validateSpecState(SpecPagedStateRecord const& state, size_t basePathSize)
     ELLM_CHECK(!state.pagePath.empty() || basePathSize == 0, "Paged context-cache spec state requires at least one page");
     ELLM_CHECK(state.pagePath.size() == basePathSize, "Paged context-cache spec state must cover its full base path");
     ELLM_CHECK(!hasNegativePage(state.pagePath), "Context cache spec state page IDs must be non-negative");
+}
+
+void validateSwaState(CacheRecord const& record)
+{
+    if (!record.swaWindowState.has_value())
+    {
+        return;
+    }
+
+    SwaWindowState const& state = *record.swaWindowState;
+    ELLM_CHECK(!record.exactCheckpointLength.has_value() && !record.specState.has_value(),
+        "Context cache SWA state is supported only by vanilla records");
+    ELLM_CHECK(state.pageSizeTokens > 0 && state.windowSizeTokens > 0 && state.exactResidentTokenCount > 0,
+        "Context cache SWA record has invalid endpoint geometry");
+    ELLM_CHECK(state.retentionMode == SwaRetentionMode::kLive,
+        "Context cache SWA records must retain a full-input replay page");
+    int64_t const expectedEndpoint
+        = static_cast<int64_t>(record.key.fullBlockCount) * static_cast<int64_t>(state.pageSizeTokens);
+    ELLM_CHECK(expectedEndpoint == state.exactResidentTokenCount,
+        "Context cache SWA record endpoint does not match its exact key");
+
+    int32_t const expectedEnd = state.exactResidentTokenCount / state.pageSizeTokens;
+    int64_t const windowStart
+        = std::max<int64_t>(0, static_cast<int64_t>(state.exactResidentTokenCount) - state.windowSizeTokens);
+    int32_t const activeBegin = static_cast<int32_t>(windowStart / state.pageSizeTokens);
+    int32_t const expectedBegin = std::max(0, activeBegin - kSWA_REPLAY_HALO_PAGES);
+    ELLM_CHECK(state.retainedLogicalPageBegin == expectedBegin && state.retainedLogicalPageEnd == expectedEnd
+            && state.pageBindings.size() == static_cast<size_t>(expectedEnd - expectedBegin),
+        "Context cache SWA record does not contain its window and replay page");
+
+    for (size_t index = 0; index < state.pageBindings.size(); ++index)
+    {
+        SwaPageBinding const& binding = state.pageBindings[index];
+        ELLM_CHECK(binding.logicalPage == expectedBegin + static_cast<int32_t>(index) && binding.page >= 0,
+            "Context cache SWA record has an invalid logical page binding");
+        for (size_t previous = 0; previous < index; ++previous)
+        {
+            ELLM_CHECK(state.pageBindings[previous].page != binding.page,
+                "Context cache SWA record maps more than one logical page to one physical page");
+        }
+    }
 }
 
 void validateRecord(CacheRecord const& record)
@@ -83,6 +124,7 @@ void validateRecord(CacheRecord const& record)
         "Context cache record snapshot slot IDs must be non-negative");
     ELLM_CHECK(!record.exactCheckpointLength.has_value() || *record.exactCheckpointLength >= 0,
         "Context cache record exact checkpoint length must be non-negative");
+    validateSwaState(record);
 }
 
 } // namespace
@@ -91,8 +133,9 @@ std::vector<ResourceId> CacheRecord::resources() const
 {
     std::vector<ResourceId> recordResources;
     size_t const specPageCount = specState.has_value() ? specState->pagePath.size() : 0U;
+    size_t const swaPageCount = swaWindowState.has_value() ? swaWindowState->pageBindings.size() : 0U;
     recordResources.reserve(basePagePath.size() + specPageCount + static_cast<size_t>(recurrentSnapshotSlot.has_value())
-        + static_cast<size_t>(partialKvSnapshotSlot.has_value()));
+        + static_cast<size_t>(partialKvSnapshotSlot.has_value()) + swaPageCount);
     for (PageId const page : basePagePath)
     {
         recordResources.push_back(ResourceId{ResourceType::kBaseKvPage, page});
@@ -112,6 +155,13 @@ std::vector<ResourceId> CacheRecord::resources() const
     {
         recordResources.push_back(ResourceId{ResourceType::kPartialKvSnapshot, *partialKvSnapshotSlot});
     }
+    if (swaWindowState.has_value())
+    {
+        for (SwaPageBinding const& binding : swaWindowState->pageBindings)
+        {
+            recordResources.push_back(ResourceId{ResourceType::kSwaKvPage, binding.page});
+        }
+    }
     return recordResources;
 }
 
@@ -124,10 +174,25 @@ std::optional<HybridCheckpointKey> CacheRecord::hybridKey() const
     return HybridCheckpointKey{key.terminalHash, *exactCheckpointLength};
 }
 
-CacheRecordStore::CacheRecordStore(int32_t maxRecords)
+CacheRecordStore::CacheRecordStore(int32_t maxRecords, BlockTree const* tree)
     : mMaxRecords(maxRecords)
+    , mTree(tree)
 {
     ELLM_CHECK(maxRecords >= 0, "Context cache maximum record count must be non-negative");
+}
+
+uint64_t CacheRecordStore::nextRecencyStamp() const
+{
+    return mTree != nullptr ? mTree->tick() : ++mFallbackClock;
+}
+
+uint64_t CacheRecordStore::effectiveRecency(CacheRecord const& record, uint64_t recencySeq) const
+{
+    if (mTree == nullptr || record.basePagePath.empty())
+    {
+        return recencySeq;
+    }
+    return std::max(recencySeq, mTree->nodeRecency(record.basePagePath.back()));
 }
 
 RecordInsertResult CacheRecordStore::insert(CacheRecord record)
@@ -158,16 +223,16 @@ RecordInsertResult CacheRecordStore::insert(CacheRecord record)
     CacheRecordKey const key = record.key;
     record.id = id;
 
-    mLru.push_back(id);
-    auto const lruPosition = std::prev(mLru.end());
+    uint64_t const recencySeq = nextRecencyStamp();
     auto insertedRecord = mRecords.end();
     bool exactInserted = false;
     bool hybridInserted = false;
-    // Record storage, exact-key lookup, and the LRU node form one metadata transaction. The catch removes every earlier
-    // insertion if a later container allocation fails.
+    // Record storage and the exact/hybrid lookup indexes form one metadata transaction. The catch removes every
+    // earlier insertion if a later container allocation fails. Recency is a stamp, not a list node, so there is no
+    // ordering structure to roll back.
     try
     {
-        auto const recordInsertion = mRecords.emplace(id, Entry{std::move(record), lruPosition});
+        auto const recordInsertion = mRecords.emplace(id, Entry{std::move(record), recencySeq});
         ELLM_CHECK(recordInsertion.second, "Context cache record ID is not unique");
         insertedRecord = recordInsertion.first;
         auto const exactInsertion = mExactIndex.emplace(key, id);
@@ -194,7 +259,6 @@ RecordInsertResult CacheRecordStore::insert(CacheRecord record)
         {
             mRecords.erase(insertedRecord);
         }
-        mLru.pop_back();
         throw;
     }
 
@@ -274,7 +338,7 @@ void CacheRecordStore::touch(RecordId id)
 {
     auto const record = mRecords.find(id);
     ELLM_CHECK(record != mRecords.end(), "Context cache record ID does not exist");
-    mLru.splice(mLru.end(), mLru, record->second.lruPosition);
+    record->second.recencySeq = nextRecencyStamp();
 }
 
 void CacheRecordStore::markDemoted(RecordId id, std::vector<int32_t> hostSlots)
@@ -318,14 +382,32 @@ CacheRecord CacheRecordStore::erase(RecordId id)
 
     CacheRecord erased = std::move(record->second.record);
     mExactIndex.erase(exact);
-    mLru.erase(record->second.lruPosition);
     mRecords.erase(record);
     return erased;
 }
 
 std::vector<RecordId> CacheRecordStore::lruToMru() const
 {
-    return std::vector<RecordId>(mLru.begin(), mLru.end());
+    std::vector<std::pair<uint64_t, RecordId>> ordered;
+    ordered.reserve(mRecords.size());
+    for (auto const& [id, entry] : mRecords)
+    {
+        ordered.emplace_back(effectiveRecency(entry.record, entry.recencySeq), id);
+    }
+    // Ascending by effective recency (LRU first). The record ID breaks ties deterministically so equal-recency
+    // records — e.g. records with no base path sharing a stamp, or an empty tree — keep a stable publication order.
+    std::sort(ordered.begin(), ordered.end(),
+        [](std::pair<uint64_t, RecordId> const& lhs, std::pair<uint64_t, RecordId> const& rhs) {
+            return lhs.first != rhs.first ? lhs.first < rhs.first : lhs.second < rhs.second;
+        });
+
+    std::vector<RecordId> result;
+    result.reserve(ordered.size());
+    for (auto const& entry : ordered)
+    {
+        result.push_back(entry.second);
+    }
+    return result;
 }
 
 size_t CacheRecordStore::size() const noexcept

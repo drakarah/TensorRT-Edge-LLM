@@ -1,0 +1,603 @@
+--- mtpDecoder.cpp
++++ mtpDecoder.cpp
+@@ -93,16 +105,52 @@ MTPDecoder::MTPDecoder(DecodingRuntimeContext& runtime, std::filesystem::path co
+     // draftingTopK candidates per depth row. The EAGLE draft-table machinery below only
+     // drives that chain walk, so it is sized with topK = 1 in tree mode; draftingTopK
+     // itself is consumed as the tree-build candidate fanout (see buildTreeVerifyInputs).
+-    mUseTree = draftingConfig.draftingTopK > 1;
++    mUseTree = mtpDraftsTree(draftingConfig.draftingTopK);
+     int32_t const effectiveDraftTopK = mUseTree ? 1 : draftingConfig.draftingTopK;
+-    int32_t const effectiveMaxAcceptDepth = draftingConfig.draftingStep + 1;
++    mServedVerifySize = draftingConfig.verifySize;
++    if (char const* env = std::getenv("EDGELLM_MTP_LOOKUP"); env != nullptr && std::atoi(env) > 0)
++    {
++        // The widest window must fit the engine's verify profile, the accept kernels' path buffers and the policy.
++        int32_t const wanted = std::atoi(env) + 1;
++        int32_t const window = std::min({wanted, static_cast<int32_t>(mRuntime.deployment.base.maxVerifyTreeSize),
++            kernel::kEagleMaxAcceptedPathLength, LookupDraftPolicy::kMaxWindow});
++        if (mUseTree)
++        {
++            LOG_WARNING("MTPDecoder: EDGELLM_MTP_LOOKUP is ignored with tree drafting (draftingTopK > 1).");
++        }
++        else if (window <= mServedVerifySize)
++        {
++            LOG_WARNING(
++                "MTPDecoder: EDGELLM_MTP_LOOKUP ignored: the engine verifies at most %d rows and the drafter's window "
++                "is %d (build the base with a larger --maxVerifyTreeSize and the draft with --maxDraftTreeSize).",
++                window, mServedVerifySize);
++        }
++        else
++        {
++            mLookupMaxLength = window - 1;
++            mLookupPolicy = std::make_unique<LookupDraftPolicy>(window);
++            if (char const* minEnv = std::getenv("EDGELLM_MTP_LOOKUP_MIN"); minEnv != nullptr)
++            {
++                mLookupMinLength = std::max(1, std::atoi(minEnv));
++            }
++            if (char const* promptEnv = std::getenv("EDGELLM_MTP_LOOKUP_PROMPT"); promptEnv != nullptr)
++            {
++                mLookupPromptTokens = std::max(0, std::atoi(promptEnv));
++            }
++            LOG_INFO("MTPDecoder: n-gram lookup windows up to %d rows (proposals of at least %d tokens, prompt index %d).",
++                window, mLookupMinLength, mLookupPromptTokens);
++        }
++    }
++    int32_t const lookupWindow = mLookupMaxLength > 0 ? mLookupMaxLength + 1 : 0;
++    int32_t const effectiveMaxAcceptDepth = std::max(draftingConfig.draftingStep + 1, lookupWindow);
+     int32_t const draftFullTableLength
+         = 1 + effectiveDraftTopK + (draftingConfig.draftingStep - 1) * effectiveDraftTopK * effectiveDraftTopK;
+ 
+     mDraftProposalSize
+         = Tensor({maxRuntimeBatchSize}, DeviceType::kGPU, nvinfer1::DataType::kINT32, "SpecDecode::draftProposalSize");
+-    mDraftAttentionMask = Tensor({maxRuntimeBatchSize, effectiveMaxDraftProposalSize, effectiveMaxDraftProposalSize},
+-        DeviceType::kGPU, nvinfer1::DataType::kINT8, "SpecDecode::draftAttentionMask");
++    int32_t const maskSize = std::max(effectiveMaxDraftProposalSize, lookupWindow);
++    mDraftAttentionMask = Tensor({maxRuntimeBatchSize, maskSize, maskSize}, DeviceType::kGPU,
++        nvinfer1::DataType::kINT8, "SpecDecode::draftAttentionMask");
+ 
+     buildTensorMapForSpecDecodeDraft(
+         mDraftTensorMap, mRuntime.base.pipelineIO, mRuntime.base.sharedResources, *mRuntime.deployment.draft);
+@@ -136,6 +184,8 @@ MTPDecoder::MTPDecoder(DecodingRuntimeContext& runtime, std::filesystem::path co
+         nvinfer1::DataType::kINT32, "SpecDecode::acceptedIndices");
+     mAcceptLength
+         = Tensor({maxRuntimeBatchSize}, DeviceType::kGPU, nvinfer1::DataType::kINT32, "SpecDecode::acceptLength");
++    mSampledIds = Tensor({static_cast<int64_t>(maxRuntimeBatchSize) * LookupDraftPolicy::kMaxWindow, 1},
++        DeviceType::kGPU, nvinfer1::DataType::kINT32, "SpecDecode::sampledIds");
+     mHostAcceptLengths
+         = Tensor({maxRuntimeBatchSize}, DeviceType::kCPU, nvinfer1::DataType::kINT32, "SpecDecode::hostAcceptLengths");
+     mHostAcceptedTokenIds = Tensor({maxRuntimeBatchSize, effectiveMaxAcceptDepth}, DeviceType::kCPU,
+@@ -221,7 +271,7 @@ DecodingKvHeadroom MTPDecoder::requiredKvHeadroom() const
+ {
+     auto const& config = *mRuntime.deployment.specConfig;
+     ELLM_CHECK(config.verifySize > 0 && config.draftingStep > 0, "MTP KV headroom must be positive");
+-    return {config.verifySize, config.draftingStep};
++    return {std::max(config.verifySize, mLookupMaxLength + 1), config.draftingStep};
+ }
+ 
+ int64_t MTPDecoder::getRequiredContextMemorySize() const noexcept
+@@ -243,7 +293,7 @@ bool MTPDecoder::initializeForGeneration(DecodingInferenceContext& context)
+     // prefill here (pre-publication), mirroring EagleDecoder::initializeForGeneration. The runtime folds the reused
+     // checkpoint boundary into baseHiddenStates and prepends the boundary token before this call, so the standard
+     // runDraftModelPrefill body is reused unchanged.
+-    if (!context.hybridMtpEndpointReuse || context.speculativeDraftPrefillComplete)
++    if (!(context.hybridMtpEndpointReuse || context.draftPrefillPerPass) || context.speculativeDraftPrefillComplete)
+     {
+         return true;
+     }
+@@ -343,6 +421,7 @@ bool MTPDecoder::runDraftModelPrefill(DecodingInferenceContext& context)
+ 
+     int32_t const activeBatchSize = context.activeBatchSize;
+     int32_t const draftHiddenSize = mRuntime.deployment.specConfig->draftHiddenSize;
++    int32_t const draftStateWidth = mRuntime.deployment.specConfig->draftHiddenStateWidth;
+     int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
+     int32_t const inputIdsLength
+         = *std::max_element(context.effectivePrefillLengths.begin(), context.effectivePrefillLengths.end());
+@@ -353,11 +432,11 @@ bool MTPDecoder::runDraftModelPrefill(DecodingInferenceContext& context)
+ 
+     check::check(mRuntime.preprocess.idsInput.reshape({activeBatchSize, inputIdsLength}), "Tensor reshape failed");
+     check::check(
+-        mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, inputIdsLength, draftHiddenSize}),
++        mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, inputIdsLength, draftStateWidth}),
+         "Tensor reshape failed");
+     check::check(
+         mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
+-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftHiddenSize}),
++    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftStateWidth}),
+         "Tensor reshape failed");
+     check::check(mRuntime.base.pipelineIO.hostContextLengths.reshape({activeBatchSize}), "Tensor reshape failed");
+ 
+@@ -420,11 +499,11 @@ bool MTPDecoder::runDraftModelPrefill(DecodingInferenceContext& context)
+     check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape(
+                      {physicalTokens, mRuntime.deployment.specConfig->baseOutputHiddenDim}),
+         "Tensor reshape failed");
+-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({physicalTokens, draftHiddenSize}),
++    check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({physicalTokens, draftStateWidth}),
+         "Tensor reshape failed");
+     check::check(
+         mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
+-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftHiddenSize}),
++    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftStateWidth}),
+         "Tensor reshape failed");
+ 
+     bool prefillSuccess = mDraftExecutor->prepare(kPrefillProfile, prefillDims, mDraftTensorMap, context.stream);
+@@ -514,7 +594,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
+                      {activeBatchSize, paddedDraftProposalSize, baseOutputHiddenDim}),
+         "Tensor reshape failed");
+     check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape(
+-                     {activeBatchSize, paddedDraftProposalSize, draftHiddenSize}),
++                     {activeBatchSize, paddedDraftProposalSize, draftStateWidth}),
+         "Tensor reshape failed");
+ 
+     // Must stay below the reshapes: only the bound region is cleared.
+@@ -534,7 +614,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
+ 
+     check::check(mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftTopK, draftVocabSize}),
+         "Tensor reshape failed");
+-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftTopK, draftHiddenSize}),
++    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftTopK, draftStateWidth}),
+         "Tensor reshape failed");
+ 
+     for (int32_t round = 0; round < mRuntime.deployment.specConfig->draftingStep - 1; round++)
+@@ -551,7 +631,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
+             selectAllTopK(mDraftTokenScoresTable, std::ref(mRuntime.sampling.scores), mRuntime.sampling.indices,
+                 draftTopK, mRuntime.sampling.workspace, context.stream);
+             check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape(
+-                             {activeBatchSize, paddedDraftProposalSize, draftHiddenSize}),
++                             {activeBatchSize, paddedDraftProposalSize, draftStateWidth}),
+                 "Tensor reshape failed");
+             kernel::assembleDraftTreeInput(mDraftTokenIdsTable, mRuntime.base.pipelineIO.draftHiddenStatesOut,
+                 mRuntime.sampling.indices, mRuntime.preprocess.idsInput, mRuntime.base.pipelineIO.draftHiddenStatesIn,
+@@ -563,7 +643,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
+         check::check(mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftTopK, draftVocabSize}),
+             "Tensor reshape failed");
+         check::check(
+-            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftTopK, draftHiddenSize}),
++            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftTopK, draftStateWidth}),
+             "Tensor reshape failed");
+         check::check(
+             mRuntime.base.pipelineIO.inputsEmbeds.reshape({activeBatchSize, paddedDraftProposalSize, draftHiddenSize}),
+@@ -595,12 +675,12 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
+             mRuntime.base.pipelineIO.inputsEmbeds.reshape({proposalTokens, draftHiddenSize}), "Tensor reshape failed");
+         check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape({proposalTokens, baseOutputHiddenDim}),
+             "Tensor reshape failed");
+-        check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({proposalTokens, draftHiddenSize}),
++        check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({proposalTokens, draftStateWidth}),
+             "Tensor reshape failed");
+         check::check(mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize * draftTopK, draftVocabSize}),
+             "Tensor reshape failed");
+         check::check(
+-            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize * draftTopK, draftHiddenSize}),
++            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize * draftTopK, draftStateWidth}),
+             "Tensor reshape failed");
+         check::check(mRuntime.base.pipelineIO.specDecodePositionIds.reshape({proposalTokens}), "Tensor reshape failed");
+         check::check(mRuntime.base.pipelineIO.packedAttentionMask.reshape(
+@@ -621,7 +701,7 @@ bool MTPDecoder::constructDraftProposal(DecodingInferenceContext& context)
+             copyLogitsRowToStack(/*depthRow=*/round + 2);
+         }
+         check::check(
+-            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize * draftTopK, draftHiddenSize}),
++            mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize * draftTopK, draftStateWidth}),
+             "Tensor reshape failed");
+         check::check(
+             mRuntime.sampling.indices.reshape({activeBatchSize * draftTopK, draftTopK}), "Tensor reshape failed");
+@@ -881,7 +986,8 @@ bool MTPDecoder::runBaseModelVerification(DecodingInferenceContext& context)
+ 
+     // A tree with fewer verify nodes than the full chain depth caps the acceptable
+     // path length at verifySize.
+-    int32_t const chainAcceptDepth = mRuntime.deployment.specConfig->draftingStep + 1;
++    int32_t const chainAcceptDepth
++        = mLookupRound ? mRuntime.deployment.specConfig->verifySize : mRuntime.deployment.specConfig->draftingStep + 1;
+     int32_t const maxAcceptDepth
+         = mUseTree ? std::min(chainAcceptDepth, mRuntime.deployment.specConfig->verifySize) : chainAcceptDepth;
+     check::check(mAcceptedTokenIds.reshape({activeBatchSize, maxAcceptDepth}), "Tensor reshape failed");
+@@ -892,6 +998,65 @@ bool MTPDecoder::runBaseModelVerification(DecodingInferenceContext& context)
+         ? std::optional{std::ref(mRuntime.sampling.baseVocabMappingTable)}
+         : std::nullopt;
+     Tensor const& acceptTokenIds = mUseTree ? mTreeTokenIds : mRuntime.preprocess.idsInput;
++    if (!mUseTree && context.reasoningBudget.enabled() && activeBatchSize == 1)
++    {
++        // Reasoning budget inside a window: row r of the window predicts the (r+1)-th next token. Counting ends after
++        // `remaining` more tokens, so row `remaining` has to emit the forced token (drafts after it are rejected, and
++        // a forcing that is already running is continued one token per round).
++        auto& budget = context.reasoningBudget;
++        decoder_utils::syncReasoningBudget(context);
++        int32_t const window = mRuntime.deployment.specConfig->verifySize;
++        if (auto const forced = budget.forcedToken())
++        {
++            forceTokenInRow(mRuntime.base.pipelineIO.outputLogits, 0, *forced, context.stream);
++        }
++        else if (budget.state() == ReasoningBudget::State::kCounting && budget.remaining() < window)
++        {
++            int32_t const rowToForce = budget.remaining();
++            std::vector<int32_t> ids(static_cast<size_t>(window));
++            CUDA_CHECK(cudaMemcpyAsync(ids.data(), mRuntime.preprocess.idsInput.rawPointer(),
++                ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, context.stream));
++            CUDA_CHECK(cudaStreamSynchronize(context.stream));
++            bool naturalEnd = false;
++            for (int32_t i = 1; i <= rowToForce; ++i)
++            {
++                naturalEnd = naturalEnd || budget.isEndToken(ids[static_cast<size_t>(i)]);
++            }
++            // The block may already end inside the drafted prefix, and the character before the forced token has to
++            // be complete: in both cases the budget machine decides in a later round.
++            if (!naturalEnd && budget.tokenEndsUtf8(ids[static_cast<size_t>(rowToForce)]))
++            {
++                forceTokenInRow(mRuntime.base.pipelineIO.outputLogits, rowToForce, budget.firstForced(), context.stream);
++            }
++        }
++    }
++    bool const presence = !mUseTree && context.presencePenalty != 0.0f && activeBatchSize == 1;
++    if (presence)
++    {
++        if (context.presenceFlagsPending)
++        {
++            CUDA_CHECK(cudaMemsetAsync(mRuntime.sampling.presenceSeen.rawPointer(), 0,
++                mRuntime.sampling.presenceSeen.getMemoryCapacity(), context.stream));
++            context.presenceFlagsPending = false;
++        }
++        applyWindowPresencePenalty(mRuntime.base.pipelineIO.outputLogits, mRuntime.preprocess.idsInput,
++            mRuntime.sampling.presenceSeen, context.presencePenalty, context.stream);
++    }
++    if (!mUseTree && ::trt_edgellm::shouldUseNonGreedySampling(context.temperature, context.topK, context.topP))
++    {
++        // Sampling with a chain draft (one proposed token per position, so the draft distribution is a point mass):
++        // sample the base's token for every verify row, then let the greedy accept kernel compare. A draft token is
++        // accepted exactly when the sample equals it, and the first mismatch commits the sample: the output
++        // distribution is the base model's. The chain is cut at the first mismatch, so rows after it are unused.
++        int32_t const rows = activeBatchSize * mRuntime.deployment.specConfig->verifySize;
++        auto const vocab = mRuntime.base.pipelineIO.outputLogits.getShape()[1];
++        check::check(mSampledIds.reshape({rows, 1}), "Tensor reshape failed");
++        SamplingParams params(rows, static_cast<int32_t>(vocab), context.temperature, static_cast<int32_t>(context.topK),
++            context.topP);
++        topKtopPSamplingFromLogits(mRuntime.base.pipelineIO.outputLogits, mSampledIds, params,
++            mRuntime.sampling.workspace, context.stream, kMtpSamplingSeed, mSamplingOffset++);
++        forceRowTokens(mRuntime.base.pipelineIO.outputLogits, mSampledIds, context.stream);
++    }
+     kernel::eagleAccept(mRuntime.base.pipelineIO.outputLogits, acceptTokenIds, verifyTreeMask, mAcceptedTokenIds,
+         mAcceptedTokenIndices, mAcceptLength, vocabMappingTable, mRuntime.sampling.workspace.rawPointer(),
+         mRuntime.sampling.workspace.getMemoryCapacity(), context.stream);
+@@ -924,12 +1093,22 @@ bool MTPDecoder::runBaseModelVerification(DecodingInferenceContext& context)
+     decoder_utils::applyForcedAcceptance(context, mHostAcceptLengths, mHostAcceptedTokenIds, mAcceptLength,
+         mAcceptedTokenIds, ownTokens, maxAcceptDepth, context.stream);
+ 
+-    for (auto const& group : kvHeadDimGroups)
++    static bool const sCheckChainCommit = std::getenv("EDGELLM_MTP_CHECK_CHAIN_COMMIT") != nullptr;
++    if (sCheckChainCommit && !mUseTree)
+     {
+-        kernel::eagleBaseCommitKVCache(mAcceptedTokenIndices, mAcceptLength, kvCacheLengths,
+-            mRuntime.base.pipelineIO.stateIndices, group.deviceLayerInfos, group.numLayers, group.headDim,
+-            group.maxKVHeads, activeBatchSize, mRuntime.deployment.base.recurrentPoolRows, maxAcceptDepth, kvCacheType,
+-            context.stream, basePageTablePtr, baseNumPages, baseMaxPagesPerSeq);
++        checkChainAcceptIsInPlace(mAcceptedTokenIndices, mAcceptLength, activeBatchSize, maxAcceptDepth, context.stream);
++    }
++    bool const commitCopy
++        = decoder_utils::baseKvCommitCopyNeeded(mUseTree, mRuntime.deployment.base.kvCacheVPacked);
++    if (commitCopy)
++    {
++        for (auto const& group : kvHeadDimGroups)
++        {
++            kernel::eagleBaseCommitKVCache(mAcceptedTokenIndices, mAcceptLength, kvCacheLengths,
++                mRuntime.base.pipelineIO.stateIndices, group.deviceLayerInfos, group.numLayers, group.headDim,
++                group.maxKVHeads, activeBatchSize, mRuntime.deployment.base.recurrentPoolRows, maxAcceptDepth,
++                kvCacheType, context.stream, basePageTablePtr, baseNumPages, baseMaxPagesPerSeq);
++        }
+     }
+     kernel::eagleBaseAssembleHiddenState(
+         mAcceptedTokenIndices, mAcceptLength, mRuntime.base.pipelineIO.baseHiddenStates, context.stream);
+@@ -1122,16 +1404,17 @@ bool MTPDecoder::runDraftModelAcceptToken(DecodingInferenceContext& context)
+ 
+     int32_t const activeBatchSize = context.activeBatchSize;
+     int32_t const draftHiddenSize = mRuntime.deployment.specConfig->draftHiddenSize;
++    int32_t const draftStateWidth = mRuntime.deployment.specConfig->draftHiddenStateWidth;
+     int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
+     int64_t const inputIdsLength = mAcceptedTokenIds.getShape()[1];
+ 
+     check::check(mRuntime.preprocess.idsInput.reshape({activeBatchSize, inputIdsLength}), "Tensor reshape failed");
+     check::check(
+-        mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, inputIdsLength, draftHiddenSize}),
++        mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, inputIdsLength, draftStateWidth}),
+         "Tensor reshape failed");
+     check::check(
+         mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
+-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftHiddenSize}),
++    check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, draftStateWidth}),
+         "Tensor reshape failed");
+ 
+     decoder_utils::zeroActiveRegion(mRuntime.base.pipelineIO.draftHiddenStatesIn, context.stream);
+@@ -1180,7 +1463,7 @@ bool MTPDecoder::runDraftModelAcceptToken(DecodingInferenceContext& context)
+     check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape(
+                      {physicalTokens, mRuntime.deployment.specConfig->baseOutputHiddenDim}),
+         "Tensor reshape failed");
+-    check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({physicalTokens, draftHiddenSize}),
++    check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({physicalTokens, draftStateWidth}),
+         "Tensor reshape failed");
+     check::check(mRuntime.base.pipelineIO.specDecodePositionIds.reshape({physicalTokens}), "Tensor reshape failed");
+     check::check(mRuntime.base.pipelineIO.packedAttentionMask.reshape(
+@@ -1251,7 +1535,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+                              {batchSize, paddedDraftProposalSize, baseOutputHiddenDim}),
+                 "Tensor reshape failed");
+             check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape(
+-                             {batchSize, paddedDraftProposalSize, draftHiddenSize}),
++                             {batchSize, paddedDraftProposalSize, draftStateWidth}),
+                 "Tensor reshape failed");
+             check::check(mDraftProposalSize.reshape({batchSize}), "Tensor reshape failed");
+             check::check(mDraftAttentionMask.reshape({batchSize, paddedDraftProposalSize, paddedDraftProposalSize}),
+@@ -1261,7 +1545,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+                 "Tensor reshape failed");
+             check::check(mRuntime.base.pipelineIO.outputLogits.reshape({batchSize, draftTopK, draftVocabSize}),
+                 "Tensor reshape failed");
+-            check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize, draftTopK, draftHiddenSize}),
++            check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize, draftTopK, draftStateWidth}),
+                 "Tensor reshape failed");
+             check::check(
+                 mRuntime.base.pipelineIO.inputsEmbeds.reshape({batchSize, paddedDraftProposalSize, draftHiddenSize}),
+@@ -1285,12 +1569,12 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+                 "Tensor reshape failed");
+             check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape({proposalTokens, baseOutputHiddenDim}),
+                 "Tensor reshape failed");
+-            check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({proposalTokens, draftHiddenSize}),
++            check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({proposalTokens, draftStateWidth}),
+                 "Tensor reshape failed");
+             check::check(mRuntime.base.pipelineIO.outputLogits.reshape({batchSize * draftTopK, draftVocabSize}),
+                 "Tensor reshape failed");
+             check::check(
+-                mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize * draftTopK, draftHiddenSize}),
++                mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize * draftTopK, draftStateWidth}),
+                 "Tensor reshape failed");
+             check::check(
+                 mRuntime.base.pipelineIO.specDecodePositionIds.reshape({proposalTokens}), "Tensor reshape failed");
+@@ -1313,7 +1597,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+         {
+             check::check(
+                 mRuntime.base.pipelineIO.outputLogits.reshape({batchSize, draftVocabSize}), "Tensor reshape failed");
+-            check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize, draftHiddenSize}),
++            check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({batchSize, draftStateWidth}),
+                 "Tensor reshape failed");
+             // Tree mode caps the accepted path length at verifySize (see runBaseModelVerification).
+             int32_t const maxAcceptDepth
+@@ -1324,7 +1608,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+                     mRuntime.base.pipelineIO.baseHiddenStates.reshape({batchSize, acceptLength, baseOutputHiddenDim}),
+                     "Tensor reshape failed");
+                 check::check(
+-                    mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({batchSize, acceptLength, draftHiddenSize}),
++                    mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({batchSize, acceptLength, draftStateWidth}),
+                     "Tensor reshape failed");
+                 check::check(mAcceptLength.reshape({batchSize}), "Tensor reshape failed");
+                 std::vector<int32_t> acceptLengthsVec(batchSize, acceptLength);
+@@ -1354,7 +1638,7 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+                     "Tensor reshape failed");
+                 check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape({acceptTokens, baseOutputHiddenDim}),
+                     "Tensor reshape failed");
+-                check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({acceptTokens, draftHiddenSize}),
++                check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({acceptTokens, draftStateWidth}),
+                     "Tensor reshape failed");
+                 check::check(
+                     mRuntime.base.pipelineIO.specDecodePositionIds.reshape({acceptTokens}), "Tensor reshape failed");
+@@ -1398,6 +1682,11 @@ bool MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+             {
+                 mRuntime.preprocess.gemma4Ple->reshapeOutputsTokenMajor(batchSize * verifySize);
+             }
++            if (mRuntime.preprocess.qwen4Ngram)
++            {
++                // Capture-time rows are stale buffer contents; replays bind the rows embedRuns writes per verify.
++                mRuntime.preprocess.qwen4Ngram->reshapeOutputsTokenMajor(batchSize * verifySize);
++            }
+ 
+             if (!mUseTree)
+             {
+@@ -1477,8 +1766,215 @@ void MTPDecoder::saveSystemPromptKVCache(SystemPromptCacheKey const& key, std::s
+     mSystemPromptKVCacheDraft.insert({key, std::move(savedKVCacheDraft)});
+ }
+ 
++namespace
++{
++//! Pinned host staging for the debug read-backs below; grows on demand and is released with the process.
++template <typename T>
++class PinnedHostBuffer
++{
++public:
++    PinnedHostBuffer() = default;
++    PinnedHostBuffer(PinnedHostBuffer const&) = delete;
++    PinnedHostBuffer& operator=(PinnedHostBuffer const&) = delete;
++
++    ~PinnedHostBuffer()
++    {
++        if (mData != nullptr)
++        {
++            static_cast<void>(cudaFreeHost(mData));
++        }
++    }
++
++    T* reserve(size_t count)
++    {
++        if (count > mCapacity)
++        {
++            if (mData != nullptr)
++            {
++                CUDA_CHECK(cudaFreeHost(mData));
++                mData = nullptr;
++                mCapacity = 0;
++            }
++            CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&mData), count * sizeof(T)));
++            mCapacity = count;
++        }
++        return mData;
++    }
++
++private:
++    T* mData{nullptr};
++    size_t mCapacity{0};
++};
++
++//! Debug check (EDGELLM_MTP_CHECK_CHAIN_COMMIT=1): in chain mode every accepted row must be the verified row of the same
++//! index, because the packed-V path skips the KV commit copy that would otherwise move accepted rows into place.
++void checkChainAcceptIsInPlace(
++    Tensor const& acceptedIndices, Tensor const& acceptLength, int32_t batch, int32_t maxAcceptDepth, cudaStream_t stream)
++{
++    static PinnedHostBuffer<int32_t> sIndices;
++    static PinnedHostBuffer<int32_t> sLengths;
++    int32_t* indices = sIndices.reserve(static_cast<size_t>(batch) * maxAcceptDepth);
++    int32_t* lengths = sLengths.reserve(static_cast<size_t>(batch));
++    CUDA_CHECK(cudaMemcpyAsync(indices, acceptedIndices.dataPointer<int32_t>(),
++        static_cast<size_t>(batch) * maxAcceptDepth * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaMemcpyAsync(lengths, acceptLength.dataPointer<int32_t>(), static_cast<size_t>(batch) * sizeof(int32_t),
++        cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    for (int32_t b = 0; b < batch; ++b)
++    {
++        ELLM_CHECK(lengths[b] >= 1 && lengths[b] <= maxAcceptDepth, "chain accept length out of range");
++        for (int32_t i = 0; i < lengths[b]; ++i)
++        {
++            ELLM_CHECK(indices[b * maxAcceptDepth + i] == i,
++                "MTP chain accepted a row that is not the verified row of the same index: the packed-V path would keep "
++                "the wrong KV rows");
++        }
++    }
++}
++
++//! Calibration aid (EDGELLM_DUMP_DRAFT_KV_AMAX=<json path>): before the draft cache is reset for a new request, fold
++//! the largest RoPE pair length of K and the largest magnitude of V of the finished request's cached rows into a
++//! running maximum and write it as {"k_amax":[..],"v_amax":[..]}; INT8 draft-KV scales are amax * margin / 127. The last
++//! request of a run is folded only at the next reset, so send one more request before reading the file.
++//! Scans batch slot 0 of a full-capacity FP16 pool only (batch size 1 engines); anything else is reported and skipped.
++//! EDGELLM_DUMP_DRAFT_KV_ROTARY_DIM overrides the rotary width (default headDim / 4, rotate-half pairing).
++void foldDraftKvAmax(HybridCacheManager& cache, cudaStream_t stream)
++{
++    char const* path = std::getenv("EDGELLM_DUMP_DRAFT_KV_AMAX");
++    if (path == nullptr || path[0] == '\0')
++    {
++        return;
++    }
++    static std::vector<float> sKAmax;
++    static std::vector<float> sVAmax;
++    static PinnedHostBuffer<__half> sStaging;
++    static std::set<std::string> sReported;
++    auto warnOnce = [&](std::string const& reason)
++    {
++        if (sReported.insert(reason).second)
++        {
++            LOG_WARNING("EDGELLM_DUMP_DRAFT_KV_AMAX: %s; no amax is recorded", reason.c_str());
++        }
++    };
++
++    auto& kv = cache.getKVCacheManager();
++    auto const& kvConfig = kv.getConfig();
++    if (kvConfig.kvCacheType != nvinfer1::DataType::kHALF)
++    {
++        warnOnce("the draft KV cache is not FP16");
++        return;
++    }
++    if (kvConfig.useBoundedSwaKVCache || kvConfig.maxBatchSize != 1)
++    {
++        warnOnce("only a full-capacity draft cache with batch size 1 is supported");
++        return;
++    }
++    int32_t const numLayers = static_cast<int32_t>(kvConfig.layerConfigs.size());
++    // Rotary width: one value for every layer, validated before anything is accumulated.
++    int32_t rotaryOverride = 0;
++    if (char const* rotEnv = std::getenv("EDGELLM_DUMP_DRAFT_KV_ROTARY_DIM"))
++    {
++        char* end = nullptr;
++        long const value = std::strtol(rotEnv, &end, 10);
++        if (end == rotEnv || *end != '\0' || value <= 0 || value > INT32_MAX)
++        {
++            warnOnce("EDGELLM_DUMP_DRAFT_KV_ROTARY_DIM is not a positive integer");
++            return;
++        }
++        rotaryOverride = static_cast<int32_t>(value);
++    }
++    std::vector<int32_t> rotary(numLayers);
++    for (int32_t layer = 0; layer < numLayers; ++layer)
++    {
++        int32_t const headDim = kvConfig.layerConfigs[layer].headDim;
++        rotary[layer] = rotaryOverride > 0 ? rotaryOverride : headDim / 4;
++        if (rotary[layer] > headDim || rotary[layer] % 2 != 0)
++        {
++            warnOnce("the rotary width must be even and within the head dimension");
++            return;
++        }
++    }
++    if (sKAmax.empty())
++    {
++        sKAmax.assign(numLayers, 0.F);
++        sVAmax.assign(numLayers, 0.F);
++    }
++    int32_t length = 0;
++    CUDA_CHECK(cudaMemcpyAsync(&length, cache.getKVCacheLengths().dataPointer<int32_t>(), sizeof(int32_t),
++        cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    if (length <= 0)
++    {
++        return;
++    }
++    for (int32_t layer = 0; layer < numLayers; ++layer)
++    {
++        auto const views = kv.getSeparateKVCache(layer);
++        auto const& lc = kvConfig.layerConfigs[layer];
++        // Slot 0 of the [maxBatch, capacity, H, D] view starts at its first byte and holds `capacity` rows.
++        int64_t const rows = std::min<int64_t>(length, views.first.getShape()[1]);
++        size_t const count = static_cast<size_t>(rows * lc.numKVHeads * lc.headDim);
++        __half* host = sStaging.reserve(count);
++        for (int32_t which = 0; which < 2; ++which)
++        {
++            Tensor const& view = which == 0 ? views.first : views.second;
++            CUDA_CHECK(cudaMemcpyAsync(host, view.dataPointer<__half>(), count * sizeof(__half),
++                cudaMemcpyDeviceToHost, stream));
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++            float amax = 0.F;
++            if (which == 0)
++            {
++                int32_t const half = rotary[layer] / 2;
++                for (int64_t row = 0; row < rows * lc.numKVHeads; ++row)
++                {
++                    __half const* k = host + row * lc.headDim;
++                    for (int32_t i = 0; i < half; ++i)
++                    {
++                        float const a = __half2float(k[i]);
++                        float const b = __half2float(k[i + half]);
++                        amax = std::max(amax, std::sqrt(a * a + b * b));
++                    }
++                    for (int32_t i = rotary[layer]; i < lc.headDim; ++i)
++                    {
++                        amax = std::max(amax, std::fabs(__half2float(k[i])));
++                    }
++                }
++            }
++            else
++            {
++                for (size_t i = 0; i < count; ++i)
++                {
++                    amax = std::max(amax, std::fabs(__half2float(host[i])));
++                }
++            }
++            float& slot = which == 0 ? sKAmax[layer] : sVAmax[layer];
++            slot = std::max(slot, amax);
++        }
++    }
++    FILE* out = std::fopen(path, "w");
++    if (out == nullptr)
++    {
++        warnOnce("the output file cannot be opened");
++        return;
++    }
++    std::fprintf(out, "{\"k_amax\": [");
++    for (size_t i = 0; i < sKAmax.size(); ++i)
++    {
++        std::fprintf(out, "%s%.6f", i != 0 ? ", " : "", sKAmax[i]);
++    }
++    std::fprintf(out, "], \"v_amax\": [");
++    for (size_t i = 0; i < sVAmax.size(); ++i)
++    {
++        std::fprintf(out, "%s%.6f", i != 0 ? ", " : "", sVAmax[i]);
++    }
++    std::fprintf(out, "], \"last_length\": %d}\n", length);
++    std::fclose(out);
++}
++} // namespace
++
+ void MTPDecoder::resetForNewSequences(Tensor& reuseLengths, cudaStream_t stream)
+ {
++    foldDraftKvAmax(mDraftCacheManager, stream);
+     mDraftCacheManager.resetForNewSequences(reuseLengths, stream);
+ }
+ 

@@ -1,0 +1,12 @@
+--- contextCacheHybridCoordinatorTests.cpp
++++ contextCacheHybridCoordinatorTests.cpp
+@@ -148,7 +150,8 @@ protected:
+                 * HybridSnapshotStorage::recurrentBytesPerSlot(mCache->getMambaCacheManager().getConfig())),
+             /*.partialKvSnapshotPoolBytes=*/
+             static_cast<int64_t>(static_cast<size_t>(snapshotSlots)
+-                * HybridSnapshotStorage::partialKvBytesPerSlot(mCache->getKVCacheManager().getConfig()))};
++                * HybridSnapshotStorage::partialKvBytesPerSlot(mCache->getKVCacheManager().getConfig())),
++            /*.snapshotsInHostMemory=*/false, hostKvPoolBytes, /*.hostKvMinTokens=*/1};
+         mCoordinator = std::make_unique<ContextCacheCoordinator>(config, mDeployment,
+             validateContextCacheDeployment(mDeployment), resources, mStream, std::move(synchronizer));
+     }

@@ -17,6 +17,7 @@
 
 #include "runtime/state/sharedResources.h"
 
+#include "common/bindingNames.h"
 #include "common/checkMacros.h"
 
 #include <algorithm>
@@ -39,11 +40,12 @@ bool needsBaseVerifyIntermediateStates(DeploymentConfig const& bundle)
     switch (bundle.base.specDecodeType)
     {
     case SpecDecodeMode::kMTP:
+    case SpecDecodeMode::kEAGLE:
     case SpecDecodeMode::kDFlash:
     case SpecDecodeMode::kJetSpec:
+    case SpecDecodeMode::kDomino:
     case SpecDecodeMode::kDSpark: return true;
     case SpecDecodeMode::kGemma4MTP:
-    case SpecDecodeMode::kEAGLE:
     case SpecDecodeMode::kNONE: return false;
     }
     return false;
@@ -52,6 +54,7 @@ bool needsBaseVerifyIntermediateStates(DeploymentConfig const& bundle)
 namespace
 {
 
+//! Fork: map the KV pool on demand starting with this many tokens (EDGELLM_KV_INITIAL_TOKENS, 0 = whole pool).
 int32_t kvInitialMappedTokens()
 {
     char const* value = std::getenv("EDGELLM_KV_INITIAL_TOKENS");
@@ -59,57 +62,21 @@ int32_t kvInitialMappedTokens()
     return tokens > 0 && tokens <= std::numeric_limits<int32_t>::max() ? static_cast<int32_t>(tokens) : 0;
 }
 
-//! The draft's own KV pool maps on demand like the base's when EDGELLM_DRAFT_KV_GROWABLE=1 and the base is growable
-//! (EDGELLM_KV_INITIAL_TOKENS): a block drafter keeps 20 KiB of KV per token, which would otherwise be mapped for the whole
-//! engine capacity at start.
-//! A DFlash draft built with --draft-kv-ring-pages declares a KV pool smaller than its capacity needs: its KV then lives in
-//! a static ring (logical page j in pool page j % ringPages) because the draft attends only to its sliding window. The
-//! ring must cover the 2,048-token window (16 pages), one prefill pass written at once and a margin.
-int32_t draftKvRingPages(DeploymentConfig const& bundle)
-{
-    if (!bundle.draft.has_value() || bundle.specDecodeMode() != SpecDecodeMode::kDFlash
-        || bundle.draft->kvPoolPages <= 0)
-    {
-        return 0;
-    }
-    int64_t const fullPages = computeMinimumKvPoolPages(bundle.draft->maxSupportedBatchSize, bundle.draft->maxKVCacheCapacity);
-    if (bundle.draft->kvPoolPages >= fullPages)
-    {
-        return 0;
-    }
-    check::check(bundle.draft->maxSupportedBatchSize == 1 && bundle.base.maxSupportedBatchSize == 1,
-        "A draft KV ring needs a single-slot engine.");
-    int64_t const minimum = 16 + (bundle.base.maxSupportedInputLength + kTOKENS_PER_PAGE - 1) / kTOKENS_PER_PAGE + 2;
-    check::check(bundle.draft->kvPoolPages >= minimum,
-        "The draft KV ring (" + std::to_string(bundle.draft->kvPoolPages)
-            + " pages) must cover the 2,048-token draft window plus one prefill pass and a margin (at least "
-            + std::to_string(minimum) + " pages for this engine).");
-    return bundle.draft->kvPoolPages;
-}
-
+//! Fork: the draft's own KV pool maps on demand like the base's when EDGELLM_DRAFT_KV_GROWABLE=1 and the base is
+//! growable (EDGELLM_KV_INITIAL_TOKENS).
 int32_t draftKvInitialMappedTokens()
 {
     char const* value = std::getenv("EDGELLM_DRAFT_KV_GROWABLE");
     return value != nullptr && std::atoi(value) != 0 ? kvInitialMappedTokens() : 0;
 }
-
-bool isDFlashDDTreeShape(DeploymentConfig const& bundle)
-{
-    return bundle.specConfig.has_value() && isCachedBlockDraftMode(bundle.base.specDecodeType)
-        && bundle.specConfig->draftingTopK > 1;
-}
-
+//! Rows per sequence of the base spec-verify intermediate states: the widest verification the runtime issues.
 int32_t baseVerifyIntermediateSeqLen(DeploymentConfig const& bundle)
 {
     if (!needsBaseVerifyIntermediateStates(bundle))
     {
         return 0;
     }
-    if (!isCachedBlockDraftMode(bundle.base.specDecodeType))
-    {
-        return bundle.specConfig->maxVerifySize;
-    }
-    return isDFlashDDTreeShape(bundle) ? bundle.specConfig->verifySize : bundle.specConfig->dflashBlockSize;
+    return std::max(bundle.specConfig->jumpVerifyTokenCount, bundle.specConfig->verifyTokenCount);
 }
 
 void initializeRopeCaches(SharedResources& resources, LLMEngineConfig const& cfg, cudaStream_t stream)
@@ -131,7 +98,7 @@ void initializeRopeCaches(SharedResources& resources, LLMEngineConfig const& cfg
 
 void allocateZeroBuffer(SharedResources& res, int64_t bytes)
 {
-    res.zeroBuffer = Tensor({bytes}, DeviceType::kGPU, nvinfer1::DataType::kUINT8, "SharedResources::zeroBuffer");
+    res.zeroBuffer = Tensor({bytes}, DeviceType::kGPU, trt_edgellm::DataType::kUINT8, "SharedResources::zeroBuffer");
     CUDA_CHECK(cudaMemset(res.zeroBuffer.rawPointer(), 0, res.zeroBuffer.getMemoryCapacity()));
 }
 
@@ -188,6 +155,53 @@ bool hasReducedKVLayer(LLMEngineConfig const& cfg)
     });
 }
 
+//! The Qwen4-Exp n-gram injection's dilated convolution keeps one state per injected layer. It is
+//! an auxiliary state rather than a recurrent-layer one because ple_layer_ids may name a layer of
+//! any type, and because the injected layer usually already has a mixer state of its own.
+std::vector<rt::HybridCacheManager::AuxConvStateConfig> makeNgramConvStates(LLMEngineConfig const& cfg)
+{
+    std::vector<rt::HybridCacheManager::AuxConvStateConfig> states;
+    states.reserve(cfg.ngramLayers.size());
+    for (int32_t layer : cfg.ngramLayers)
+    {
+        states.push_back({/*.absLayerIdx=*/layer,
+            /*.stateIdx=*/binding_names::kNgramConvStateIdx,
+            /*.convDim=*/cfg.ngramConvDim,
+            /*.convWidth=*/cfg.ngramConvStateLen(),
+            /*.dataType=*/cfg.ngramConvStateDtype});
+    }
+    return states;
+}
+
+//! One flag per decoder layer, in absolute order: true where the layer attends. Dense over every
+//! layer so the index is the true absolute layer index the engine binds recurrent state by; a
+//! standalone MLP/MoE layer records false here and false in `makeLayerIsRecurrent`.
+std::vector<bool> makeLayerIsAttention(LLMEngineConfig const& cfg)
+{
+    std::vector<bool> flags;
+    flags.reserve(cfg.layers.size());
+    for (LayerSpec const& spec : cfg.layers)
+    {
+        flags.push_back(spec.isAttention());
+    }
+    return flags;
+}
+
+//! Companion to `makeLayerIsAttention`: true where a non-attention layer carries recurrent mixer
+//! state, false for attention and for layers with no mixer state (standalone MLP/MoE, or an
+//! n-gram-only injection whose aux conv rides a separate pool). Keyed by the same dense absolute
+//! index so a ternary stack (attention + recurrent + empty) routes each kind to its true layer.
+std::vector<bool> makeLayerIsRecurrent(LLMEngineConfig const& cfg)
+{
+    std::vector<bool> flags;
+    flags.reserve(cfg.layers.size());
+    for (LayerSpec const& spec : cfg.layers)
+    {
+        flags.push_back(spec.isRecurrent());
+    }
+    return flags;
+}
+
 std::unique_ptr<SharedResources> SharedResources::createForLLM(
     LLMEngineConfig const& cfg, std::unordered_map<std::string, std::string> const& loraWeightsMap, cudaStream_t stream)
 {
@@ -205,11 +219,11 @@ std::unique_ptr<SharedResources> SharedResources::createForLLM(
         /*.numPages=*/cfg.kvPoolPages,
         /*.numSwaPages=*/cfg.numSwaPages,
         /*.useBoundedSwaKVCache=*/cfg.usesBoundedSwaKVCache(),
-        /*.kvSharingDonors=*/cfg.kvSharingDonors,
-        /*.initialMappedTokens=*/kvInitialMappedTokens(),
-        /*.packedV=*/cfg.kvCacheVPacked,
     };
-    rt::MambaCacheManager::Config mambaCfg{
+    kvCfg.kvSharingDonors = cfg.kvSharingDonors;
+    kvCfg.initialMappedTokens = kvInitialMappedTokens(); // fork: growable KV (EDGELLM_KV_INITIAL_TOKENS)
+    kvCfg.packedV = cfg.kvCacheVPacked;
+    rt::RecurrentCommitPolicy::Config recurrentCfg{
         /*.numRecurrentLayers=*/cfg.numLinearAttnLayers,
         /*.maxBatchSize=*/cfg.maxSupportedBatchSize,
         /*.recurrentStateNumHeads=*/cfg.recurrentStateNumHeads,
@@ -221,13 +235,17 @@ std::unique_ptr<SharedResources> SharedResources::createForLLM(
         /*.recurrentStateType=*/cfg.recurrentStateDtype,
         /*.convStateType=*/cfg.convStateDtype,
         /*.recurrentStateNumGroups=*/cfg.recurrentStateNumGroups,
-        /*.specVerifyUsesReplay=*/cfg.recurrentSpecVerifyUsesReplay,
     };
     rt::HybridCacheManager::Config hybridCfg{
-        /*.layerTypes=*/cfg.layerTypes,
+        /*.layerIsAttention=*/makeLayerIsAttention(cfg),
+        /*.layerIsRecurrent=*/makeLayerIsRecurrent(cfg),
         /*.kvConfig=*/std::move(kvCfg),
-        /*.mambaConfig=*/std::move(mambaCfg),
+        /*.recurrentConfig=*/std::move(recurrentCfg),
         /*.maxBatchSize=*/cfg.maxSupportedBatchSize,
+        /*.auxConvStateConfigs=*/makeNgramConvStates(cfg),
+        /*.requiresTargetTreeCommit=*/false,
+        /*.kvSharingDonors=*/{},
+        /*.fixedStateSpecs=*/cfg.convOnlyStateSpecs,
     };
     resources->cacheManagers.push_back(std::make_unique<HybridCacheManager>(hybridCfg, stream));
     appendPageTables(*resources, resources->cacheManagers.back()->getKVCacheManager(), stream);
@@ -255,13 +273,13 @@ std::unique_ptr<SharedResources> SharedResources::createForLLM(
 
     // Zero buffer — sized to the largest shape any consumer binds:
     //  * deepstack_embeds_* during non-prefill phases
-    //    (batch × seqLen × hiddenSize HALF; seqLen = maxVerifyTreeSize for SpecDecode, else 1)
+    //    (batch × seqLen × hiddenSize HALF; seqLen = maxSpecVerifyTokens for SpecDecode, else 1)
     //  * attention mask / pos ids on paths that still need a dummy bind
     //  * LoRA dummy weights on resetWeights paths
     // kvcache_start_index is now a registry-bound tensor and does not need a dummy.
     {
         int64_t const maxBatch = cfg.maxSupportedBatchSize;
-        int64_t const deepstackSeqLen = cfg.isSpecDecodeBase ? std::max(cfg.maxVerifyTreeSize, 1) : 1;
+        int64_t const deepstackSeqLen = cfg.isSpecDecodeBase ? std::max(cfg.maxSpecVerifyTokens, 1) : 1;
         int64_t deepstackSize = 0;
         if (!cfg.isDiffusionBackbone && cfg.numDeepstackFeatures > 0)
         {
@@ -273,7 +291,7 @@ std::unique_ptr<SharedResources> SharedResources::createForLLM(
     if (cfg.supportsBoundedSwaKVCache())
     {
         resources->swaKVCacheMode
-            = Tensor({1}, DeviceType::kGPU, nvinfer1::DataType::kINT8, "SharedResources::swaKVCacheMode");
+            = Tensor({1}, DeviceType::kGPU, trt_edgellm::DataType::kINT32, "SharedResources::swaKVCacheMode");
     }
 
     return resources;
@@ -287,19 +305,15 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
         bundle.draft.has_value(), "SharedResources::createForSpecDecode requires DeploymentConfig.draft to be set");
     check::check(bundle.specConfig.has_value(),
         "SharedResources::createForSpecDecode requires DeploymentConfig.specConfig to be set");
-    check::check(!hasReducedKVLayer(bundle.base) || bundle.specDecodeMode() == SpecDecodeMode::kGemma4MTP,
-        "SharedResources::createForSpecDecode supports an SWA-capable base engine only with Gemma4 MTP.");
-    check::check(!bundle.draft.has_value() || !hasReducedKVLayer(*bundle.draft)
-            || bundle.specDecodeMode() == SpecDecodeMode::kGemma4MTP,
-        "SharedResources::createForSpecDecode supports an SWA-capable draft engine only with Gemma4 MTP.");
+    check::check(bundle.draft->sharesTargetKV || !hasReducedKVLayer(*bundle.draft),
+        "Independent speculative drafts require full-capacity KV storage.");
 
     auto resources = std::make_unique<SharedResources>();
 
-    int32_t const maxDraftProposalSize = bundle.specConfig->maxDraftProposalSize;
+    int32_t const maxDraftTokens = bundle.specConfig->maxDraftTokens;
 
-    // Base hybrid cache manager (index 0). Hybrid spec-decode base verification
-    // writes per-token recurrent/conv snapshots; after accept, the decoder
-    // scatters only the accepted prefix into the persistent state pools.
+    // Base hybrid cache manager (index 0). Verification writes recurrent replay stashes
+    // and conv snapshots; commit applies only the accepted path to persistent state pools.
     {
         ELLM_CHECK(packedVSpeculationSupported(bundle),
             "Packed V rows support speculative decoding only in MTP chain mode (draftingTopK = 1) with at most "
@@ -315,11 +329,13 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
             /*.numPages=*/bundle.base.kvPoolPages,
             /*.numSwaPages=*/bundle.base.numSwaPages,
             /*.useBoundedSwaKVCache=*/bundle.base.usesBoundedSwaKVCache(),
-            /*.kvSharingDonors=*/bundle.base.kvSharingDonors,
-            /*.initialMappedTokens=*/kvInitialMappedTokens(),
-            /*.packedV=*/bundle.base.kvCacheVPacked,
+            /*.maxAppendTokens=*/bundle.base.maxSpecVerifyTokens,
+            /*.publicationLag=*/bundle.base.maxSpecVerifyTokens,
         };
-        rt::MambaCacheManager::Config mambaCfg{
+        kvCfg.kvSharingDonors = bundle.base.kvSharingDonors;
+        kvCfg.initialMappedTokens = kvInitialMappedTokens(); // fork: growable KV (EDGELLM_KV_INITIAL_TOKENS)
+        kvCfg.packedV = bundle.base.kvCacheVPacked;
+        rt::RecurrentCommitPolicy::Config recurrentCfg{
             /*.numRecurrentLayers=*/bundle.base.numLinearAttnLayers,
             /*.maxBatchSize=*/bundle.base.maxSupportedBatchSize,
             /*.recurrentStateNumHeads=*/bundle.base.recurrentStateNumHeads,
@@ -331,14 +347,17 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
             /*.recurrentStateType=*/bundle.base.recurrentStateDtype,
             /*.convStateType=*/bundle.base.convStateDtype,
             /*.recurrentStateNumGroups=*/bundle.base.recurrentStateNumGroups,
-            /*.specVerifyUsesReplay=*/bundle.base.recurrentSpecVerifyUsesReplay,
-            /*.recurrentScratchRows=*/bundle.base.gdnTreeScratchRows,
         };
         rt::HybridCacheManager::Config hybridCfg{
-            /*.layerTypes=*/bundle.base.layerTypes,
+            /*.layerIsAttention=*/makeLayerIsAttention(bundle.base),
+            /*.layerIsRecurrent=*/makeLayerIsRecurrent(bundle.base),
             /*.kvConfig=*/std::move(kvCfg),
-            /*.mambaConfig=*/std::move(mambaCfg),
+            /*.recurrentConfig=*/std::move(recurrentCfg),
             /*.maxBatchSize=*/bundle.base.maxSupportedBatchSize,
+            /*.auxConvStateConfigs=*/makeNgramConvStates(bundle.base),
+            /*.requiresTargetTreeCommit=*/bundle.specConfig->verifyLayout == SpecVerifyLayout::kTree
+                || (bundle.base.specDecodeType == SpecDecodeMode::kEAGLE && bundle.specConfig->maxJumpTokens > 0),
+            /*.kvSharingDonors=*/bundle.base.kvSharingDonors,
         };
         resources->cacheManagers.push_back(std::make_unique<HybridCacheManager>(hybridCfg, stream));
         appendPageTables(*resources, resources->cacheManagers.back()->getKVCacheManager(), stream);
@@ -362,12 +381,9 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
             /*.numPages=*/bundle.draft->kvPoolPages,
             /*.numSwaPages=*/bundle.draft->numSwaPages,
             /*.useBoundedSwaKVCache=*/bundle.draft->usesBoundedSwaKVCache(),
-            /*.kvSharingDonors=*/{},
-            /*.initialMappedTokens=*/draftKvRingPages(bundle) > 0 ? 0 : draftKvInitialMappedTokens(),
-            /*.packedV=*/false,
-            /*.ringPages=*/draftKvRingPages(bundle),
         };
-        rt::MambaCacheManager::Config mambaCfg{
+        kvCfg.initialMappedTokens = draftKvInitialMappedTokens(); // fork: EDGELLM_DRAFT_KV_GROWABLE
+        rt::RecurrentCommitPolicy::Config recurrentCfg{
             /*.numRecurrentLayers=*/0,
             /*.maxBatchSize=*/bundle.draft->maxSupportedBatchSize,
             /*.recurrentStateNumHeads=*/0,
@@ -376,14 +392,16 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
             /*.convDim=*/0,
             /*.convKernel=*/0,
             /*.maxIntermediateSeqLen=*/0,
-            /*.recurrentStateType=*/nvinfer1::DataType::kHALF,
-            /*.convStateType=*/nvinfer1::DataType::kHALF,
+            /*.recurrentStateType=*/trt_edgellm::DataType::kHALF,
+            /*.convStateType=*/trt_edgellm::DataType::kHALF,
         };
         rt::HybridCacheManager::Config hybridCfg{
-            /*.layerTypes=*/bundle.draft->layerTypes,
+            /*.layerIsAttention=*/makeLayerIsAttention(*bundle.draft),
+            /*.layerIsRecurrent=*/makeLayerIsRecurrent(*bundle.draft),
             /*.kvConfig=*/std::move(kvCfg),
-            /*.mambaConfig=*/std::move(mambaCfg),
+            /*.recurrentConfig=*/std::move(recurrentCfg),
             /*.maxBatchSize=*/bundle.draft->maxSupportedBatchSize,
+            /*.auxConvStateConfigs=*/makeNgramConvStates(*bundle.draft),
         };
         resources->cacheManagers.push_back(std::make_unique<HybridCacheManager>(hybridCfg, stream));
         appendPageTables(*resources, resources->cacheManagers.back()->getKVCacheManager(), stream);
@@ -413,18 +431,17 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
 
     // Zero buffer — sized to the largest shape any consumer binds:
     //  * deepstack_embeds_* during non-prefill phases
-    //    (maxRuntimeBatchSize × verifySize × hiddenSize HALF)
+    //    (maxRuntimeBatchSize × jumpVerifyTokenCount × hiddenSize HALF)
     //  * attention_pos_id dummy shapes during vanilla fallback on a SpecDecode runtime
     {
         int64_t const maxBatch = maxRuntimeBatchSize;
-        int64_t const verifySeqLen = bundle.specConfig->verifySize;
+        int64_t const verifySeqLen = bundle.specConfig->jumpVerifyTokenCount;
         int64_t deepstackSize = 0;
         if (!bundle.base.isDiffusionBackbone && bundle.base.numDeepstackFeatures > 0)
         {
             deepstackSize = maxBatch * verifySeqLen * bundle.base.hiddenSize * static_cast<int64_t>(sizeof(uint16_t));
         }
-        int64_t const attnPosIdSize
-            = maxBatch * std::max(maxDraftProposalSize, 1) * static_cast<int64_t>(sizeof(int32_t));
+        int64_t const attnPosIdSize = maxBatch * std::max(maxDraftTokens, 1) * static_cast<int64_t>(sizeof(int32_t));
         int64_t const zeroBufferBytes = std::max({deepstackSize, attnPosIdSize, static_cast<int64_t>(256)});
         allocateZeroBuffer(*resources, zeroBufferBytes);
     }
@@ -432,9 +449,8 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
     if (bundle.base.supportsBoundedSwaKVCache())
     {
         resources->swaKVCacheMode
-            = Tensor({1}, DeviceType::kGPU, nvinfer1::DataType::kINT8, "SharedResources::swaKVCacheMode");
+            = Tensor({1}, DeviceType::kGPU, trt_edgellm::DataType::kINT32, "SharedResources::swaKVCacheMode");
     }
-
     return resources;
 }
 

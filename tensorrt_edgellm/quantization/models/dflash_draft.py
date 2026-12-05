@@ -36,10 +36,13 @@ The calibration forward drives all Linear modules with realistic
 activations produced from the unquantized base model's hidden states.
 """
 
+import contextlib
+import dataclasses
 import gc
 import json
 import logging
 import os
+import types
 from pathlib import Path
 from typing import Optional, Union
 
@@ -48,12 +51,20 @@ import torch
 from safetensors.torch import safe_open
 from torch import nn
 from tqdm import tqdm
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import (AutoConfig, AutoModelForCausalLM,
+                          AutoModelForImageTextToText, AutoTokenizer)
 
 from tensorrt_edgellm._safetensors_io import save_file
+from tensorrt_edgellm.checkpoint.model_types import canonical_config
+from tensorrt_edgellm.dflash import (DFLASH_HC_TAP_NEXT_MIX, _find_is_causal,
+                                     load_raw_config_json,
+                                     resolve_dflash_hc_tap_mode)
 
 from ..datasets import TextDataset, dataset_name, resolve_dataset
-from ..quantization_configs import append_quant_cfg_entries, build_quant_config
+from ..quantization_configs import (append_quant_cfg_entries,
+                                    build_quant_config,
+                                    split_lm_head_calibration)
+from . import layers
 from .attention_scale import resolve_attention_scale
 from .layers import (RMSNorm, RotaryEmbedding, SwiGLUMLP, apply_rotary_pos_emb,
                      repeat_kv, rotate_half)
@@ -217,6 +228,125 @@ class DFlashCalibDecoderLayer(nn.Module):
         return hidden_states
 
 
+@dataclasses.dataclass(frozen=True)
+class Gemma4DraftLayerSpec:
+    """Shapes and options shared by Gemma4 DFlash draft calibration layers."""
+
+    hidden_size: int
+    intermediate_size: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    rms_norm_eps: float
+    attention_scale: float
+    k_eq_v: bool
+    has_value_norm: bool
+
+
+class Gemma4DFlashCalibAttention(nn.Module):
+    """Gemma4 DFlash draft attention: per-head RMSNorms and optional K=V."""
+
+    def __init__(self, spec: Gemma4DraftLayerSpec):
+        super().__init__()
+        self.num_heads = spec.num_heads
+        self.num_kv_heads = spec.num_kv_heads
+        self.head_dim = spec.head_dim
+        self.kv_groups = spec.num_heads // spec.num_kv_heads
+        self.attention_scale = spec.attention_scale
+        self.k_eq_v = spec.k_eq_v
+        q_dim = spec.num_heads * spec.head_dim
+        kv_dim = spec.num_kv_heads * spec.head_dim
+        self.q_proj = nn.Linear(spec.hidden_size, q_dim, bias=False)
+        self.k_proj = nn.Linear(spec.hidden_size, kv_dim, bias=False)
+        self.v_proj = (None if spec.k_eq_v else nn.Linear(
+            spec.hidden_size, kv_dim, bias=False))
+        self.o_proj = nn.Linear(q_dim, spec.hidden_size, bias=False)
+        self.q_norm = layers.Gemma4RMSNorm(spec.head_dim, spec.rms_norm_eps)
+        self.k_norm = layers.Gemma4RMSNorm(spec.head_dim, spec.rms_norm_eps)
+        self.v_norm = (layers.Gemma4RMSNorm(
+            spec.head_dim, spec.rms_norm_eps, with_scale=False)
+                       if spec.has_value_norm else None)
+
+    def project_kv(self, hidden_states):
+        """Return normalized [B, L, Hkv, D] K and V; K=V reuses raw K."""
+        B, L, _ = hidden_states.shape
+        key_raw = self.k_proj(hidden_states)
+        value_raw = key_raw if self.k_eq_v else self.v_proj(hidden_states)
+        key = self.k_norm(key_raw.view(B, L, self.num_kv_heads, self.head_dim))
+        value = value_raw.view(B, L, self.num_kv_heads, self.head_dim)
+        if self.v_norm is not None:
+            value = self.v_norm(value)
+        return key, value
+
+    def forward(self, proposal_hidden, target_k, target_v, target_cos,
+                target_sin, proposal_cos, proposal_sin):
+        """Bidirectional block attention over target K/V plus proposal K/V."""
+        B, BS, _ = proposal_hidden.shape
+        q = self.q_norm(
+            self.q_proj(proposal_hidden).view(B, BS, self.num_heads,
+                                              self.head_dim)).transpose(1, 2)
+        k_self, v_self = self.project_kv(proposal_hidden)
+        q, k_self = apply_rotary_pos_emb(q, k_self.transpose(1, 2),
+                                         proposal_cos, proposal_sin)
+        target_k_t = target_k.transpose(1, 2)
+        target_k_t = (target_k_t * target_cos) + (rotate_half(target_k_t) *
+                                                  target_sin)
+        k_full = repeat_kv(torch.cat([target_k_t, k_self], dim=2),
+                           self.kv_groups)
+        v_full = repeat_kv(
+            torch.cat([target_v.transpose(1, 2),
+                       v_self.transpose(1, 2)],
+                      dim=2), self.kv_groups)
+        w = torch.matmul(q, k_full.transpose(2, 3)) * self.attention_scale
+        w = nn.functional.softmax(w, dim=-1, dtype=torch.float32).to(q.dtype)
+        attn_output = torch.matmul(w, v_full).transpose(1,
+                                                        2).reshape(B, BS, -1)
+        return self.o_proj(attn_output)
+
+
+class Gemma4DFlashCalibMLP(nn.Module):
+    """Gemma4 GeGLU MLP matching the exporter's FP32 gate*up and clamp."""
+
+    def __init__(self, hidden_size, intermediate_size):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+
+    def forward(self, x):
+        gate = nn.functional.gelu(self.gate_proj(x).to(torch.float32),
+                                  approximate="tanh")
+        intermediate = (gate * self.up_proj(x).to(torch.float32)).clamp(
+            -2048.0, 2048.0)
+        return self.down_proj(intermediate.to(x.dtype))
+
+
+class Gemma4DFlashCalibDecoderLayer(nn.Module):
+    """Gemma4 DFlash draft layer with sandwich norms and ``layer_scalar``."""
+
+    def __init__(self, spec: Gemma4DraftLayerSpec):
+        super().__init__()
+        hidden, eps = spec.hidden_size, spec.rms_norm_eps
+        self.self_attn = Gemma4DFlashCalibAttention(spec)
+        self.mlp = Gemma4DFlashCalibMLP(hidden, spec.intermediate_size)
+        self.input_layernorm = layers.Gemma4RMSNorm(hidden, eps)
+        self.post_attention_layernorm = layers.Gemma4RMSNorm(hidden, eps)
+        self.pre_feedforward_layernorm = layers.Gemma4RMSNorm(hidden, eps)
+        self.post_feedforward_layernorm = layers.Gemma4RMSNorm(hidden, eps)
+        self.register_buffer("layer_scalar", torch.ones(1))
+
+    def forward(self, hidden_states, h_delta, target_cos, target_sin,
+                proposal_cos, proposal_sin):
+        target_k, target_v = self.self_attn.project_kv(h_delta)
+        attn_out = self.self_attn(self.input_layernorm(hidden_states),
+                                  target_k, target_v, target_cos, target_sin,
+                                  proposal_cos, proposal_sin)
+        hidden_states = hidden_states + self.post_attention_layernorm(attn_out)
+        hidden_states = hidden_states + self.post_feedforward_layernorm(
+            self.mlp(self.pre_feedforward_layernorm(hidden_states)))
+        return hidden_states * self.layer_scalar.to(hidden_states.dtype)
+
+
 class DFlash2CalibGroupedConv(nn.Module):
     """ModelOpt-visible equivalent of the production grouped-conv plugin."""
 
@@ -354,24 +484,70 @@ class DFlashCalibDraftModel(nn.Module):
         dflash_cfg = getattr(config, "dflash_config", {}) or {}
         architectures = tuple(getattr(config, "architectures", ()) or ())
         self.is_dflash2 = "DFlash2DraftModel" in architectures
+        self.is_gemma4 = str(getattr(config, "model_type",
+                                     "")).startswith("gemma4")
         self.target_layer_ids = dflash_cfg.get("target_layer_ids",
                                                [1, 8, 15, 22, 29])
         self.block_size = dflash_cfg.get("block_size", 16)
-        self.mask_token_id = dflash_cfg.get("mask_token_id", 248070)
+        self.mask_token_id = dflash_cfg.get("mask_token_id",
+                                            4 if self.is_gemma4 else 248070)
         num_target_layers = len(self.target_layer_ids)
 
+        norm_cls = layers.Gemma4RMSNorm if self.is_gemma4 else RMSNorm
         self.fc = nn.Linear(num_target_layers * hs, hs, bias=False)
-        self.hidden_norm = RMSNorm(hs, eps=config.rms_norm_eps)
+        self.hidden_norm = norm_cls(hs, eps=config.rms_norm_eps)
+        rotary_dim = head_dim
+        proportional_rotary_factor = None
 
-        if self.is_dflash2:
+        if self.is_gemma4:
+            if self.is_dflash2:
+                raise ValueError("Gemma4 DFlash2 draft quantization is not "
+                                 "supported.")
+            layer_types = list(
+                getattr(config, "layer_types", None)
+                or ["full_attention"] * config.num_hidden_layers)
+            if any(t != "full_attention" for t in layer_types):
+                raise ValueError(
+                    "Gemma4 DFlash draft quantization supports full-attention "
+                    f"layers only; got layer_types={layer_types}.")
+            k_eq_v = bool(getattr(config, "attention_k_eq_v", False))
+            head_dim = int(getattr(config, "global_head_dim", 0) or head_dim)
+            num_kv_heads = int(
+                (k_eq_v and getattr(config, "num_global_key_value_heads", 0))
+                or config.num_key_value_heads)
+            rope = ((getattr(config, "rope_parameters", None)
+                     or {}).get("full_attention") or {})
+            if rope.get("rope_type") == "proportional":
+                proportional_rotary_factor = float(
+                    rope.get("partial_rotary_factor", 1.0))
+            rotary_dim = head_dim
+            spec = Gemma4DraftLayerSpec(
+                hidden_size=hs,
+                intermediate_size=config.intermediate_size,
+                num_heads=config.num_attention_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                rms_norm_eps=config.rms_norm_eps,
+                attention_scale=resolve_attention_scale(
+                    config, config.model_type, head_dim),
+                k_eq_v=k_eq_v,
+                has_value_norm=bool(getattr(config, "has_value_norm", True)))
+            self.layers = nn.ModuleList([
+                Gemma4DFlashCalibDecoderLayer(spec)
+                for _ in range(config.num_hidden_layers)
+            ])
+            self.candidate_selector = None
+        elif self.is_dflash2:
             taps = int(dflash_cfg["conv_kernel_size"])
             group_size = int(dflash_cfg["conv_group_size"])
+            causal_flag = _find_is_causal(
+                dflash_cfg, {"is_causal": getattr(config, "is_causal", None)})
             self.layers = nn.ModuleList([
                 DFlash2CalibDecoderLayer(
                     hs, config.intermediate_size, config.num_attention_heads,
                     config.num_key_value_heads, head_dim, config.rms_norm_eps,
                     self.block_size, taps, group_size, attention_scale,
-                    bool(getattr(config, "is_causal", False)))
+                    bool(causal_flag) if causal_flag is not None else False)
                 for _ in range(config.num_hidden_layers)
             ])
             self.candidate_selector = DFlash2CalibCandidateSelector(
@@ -385,11 +561,20 @@ class DFlashCalibDraftModel(nn.Module):
                 for _ in range(config.num_hidden_layers)
             ])
             self.candidate_selector = None
-        self.norm = RMSNorm(hs, eps=config.rms_norm_eps)
+        self.norm = norm_cls(hs, eps=config.rms_norm_eps)
         self.lm_head = nn.Linear(hs, config.vocab_size, bias=False)
 
-        rope_theta = getattr(config, "rope_theta", None) or 10000.0
-        self.rotary_emb = RotaryEmbedding(head_dim, base=rope_theta)
+        rope_params = getattr(config, "rope_parameters", None) or {}
+        rope_scaling = getattr(config, "rope_scaling", None) or {}
+        rope_theta = ((rope_params.get("full_attention")
+                       or {}).get("rope_theta") if self.is_gemma4 else None)
+        rope_theta = (rope_theta or getattr(config, "rope_theta", None)
+                      or rope_params.get("rope_theta")
+                      or rope_scaling.get("rope_theta") or 10000.0)
+        self.rotary_emb = RotaryEmbedding(
+            rotary_dim,
+            base=rope_theta,
+            proportional_rotary_factor=proportional_rotary_factor)
 
     @property
     def device(self):
@@ -450,18 +635,23 @@ class DFlashCalibDraftModel(nn.Module):
                         base_model_dir=None,
                         device="cuda"):
         """Load DFlash draft weights from checkpoint."""
-        config = AutoConfig.from_pretrained(draft_model_dir,
-                                            trust_remote_code=True)
-        if hasattr(config, "text_config"):
-            config = config.text_config
+        cfg_path = os.path.join(draft_model_dir, "config.json")
+        with open(cfg_path) as f:
+            cfg_dict = json.load(f)
+        if str(cfg_dict.get("model_type", "")).startswith("gemma4"):
+            # DeepSpec Gemma4 drafts mix per-layer-type and scalar entries in
+            # rope_parameters, which transformers' config validation rejects.
+            config = types.SimpleNamespace(**cfg_dict)
+        else:
+            config = AutoConfig.from_pretrained(draft_model_dir,
+                                                trust_remote_code=True)
+            if hasattr(config, "text_config"):
+                config = config.text_config
 
         # Attach dflash_config to the config object. JetSpec and DSpark drafts
         # share the DFlash backbone; their raw checkpoints (and some raw
         # DFlash ones) publish target_layer_ids/block_size/mask_token_id at
         # the top level.
-        cfg_path = os.path.join(draft_model_dir, "config.json")
-        with open(cfg_path) as f:
-            cfg_dict = json.load(f)
         raw_spec_cfg = cfg_dict.get("dflash_config")
         if raw_spec_cfg is None:
             raw_spec_cfg = cfg_dict.get("jetspec_config")
@@ -472,6 +662,9 @@ class DFlashCalibDraftModel(nn.Module):
             if key not in spec_cfg and key in cfg_dict:
                 spec_cfg[key] = cfg_dict[key]
         config.dflash_config = spec_cfg
+        causal_value = _find_is_causal(spec_cfg, cfg_dict)
+        if causal_value is not None:
+            config.is_causal = bool(causal_value)
 
         model = cls(config)
 
@@ -487,13 +680,21 @@ class DFlashCalibDraftModel(nn.Module):
         # Load lm_head from base if not in draft checkpoint. The fallback
         # decision must use the base model config, not the draft config.
         if "lm_head.weight" not in draft_sd and base_model_dir:
-            base_config = AutoConfig.from_pretrained(base_model_dir,
-                                                     trust_remote_code=True)
-            if hasattr(base_config, "text_config"):
-                base_config = base_config.text_config
-            _fill_lm_head_from_base(
-                draft_sd, base_model_dir, device,
-                bool(getattr(base_config, "tie_word_embeddings", True)))
+            raw_base = canonical_config(load_raw_config_json(base_model_dir))
+            if raw_base:
+                base_text = raw_base.get("text_config") or raw_base
+                tie_word_embeddings = bool(
+                    base_text.get("tie_word_embeddings",
+                                  raw_base.get("tie_word_embeddings", True)))
+            else:
+                base_config = AutoConfig.from_pretrained(
+                    base_model_dir, trust_remote_code=True)
+                if hasattr(base_config, "text_config"):
+                    base_config = base_config.text_config
+                tie_word_embeddings = bool(
+                    getattr(base_config, "tie_word_embeddings", True))
+            _fill_lm_head_from_base(draft_sd, base_model_dir, device,
+                                    tie_word_embeddings)
 
         missing, _ = model.load_state_dict(draft_sd, strict=False)
         real_missing = [k for k in missing if not k.startswith("rotary_emb")]
@@ -560,6 +761,7 @@ def quantize_and_export_dflash_draft(
     *,
     text_dataset: Union[str, TextDataset, None] = None,
     num_samples: int = 512,
+    keep_last_layer_fp16: bool = False,
 ) -> str:
     """Load base + DFlash draft models, quantize draft, and export."""
     import shutil
@@ -588,9 +790,15 @@ def quantize_and_export_dflash_draft(
         base, tokenizer = _load_base_for_calib(base_model_dir, dtype, device)
         embed_layer = _resolve_base_embed_layer(base)
 
-        quant_cfg = build_quant_config(quantization, lm_head_quantization,
-                                       kv_cache_quantization)
+        quant_cfg = build_quant_config(
+            quantization,
+            lm_head_quantization,
+            kv_cache_quantization,
+            fp16_layer_index=(draft.config.num_hidden_layers -
+                              1 if keep_last_layer_fp16 else None))
         _disable_dflash_fc_quantization(quant_cfg)
+        if draft.is_gemma4 and quantization in _GEMMA4_FP16_DOWN_PROJ_QUANTS:
+            _disable_gemma4_down_proj_quantization(quant_cfg, draft)
         from ..quantize import _text_calib_dataloader
         text_ds = resolve_dataset(text_dataset, "text")
         print(f"DFlash text calibration: {dataset_name(text_ds)}")
@@ -603,41 +811,77 @@ def quantize_and_export_dflash_draft(
         target_layer_ids = draft.target_layer_ids
         block_size = draft.block_size
         mask_token_id = draft.mask_token_id
+        hc_tap_mode = resolve_dflash_hc_tap_mode(
+            load_raw_config_json(base_model_dir),
+            load_raw_config_json(draft_model_dir))
+        use_next_mix = (hc_tap_mode == DFLASH_HC_TAP_NEXT_MIX and int(
+            getattr(base.config.get_text_config(), "hc_count", 1) or 1) > 1)
+        target_feature = _target_layer_feature(base)
 
         def _calib(dm):
-            for data in tqdm(loader, desc="Calibrating DFlash draft"):
-                data = data.to(device)
-                with torch.no_grad():
-                    out = base(input_ids=data, output_hidden_states=True)
-                hs = out["hidden_states"]
+            with _next_mix_target_capture(
+                    base, target_layer_ids if use_next_mix else
+                ()) as captured_next_mix:
+                for data in tqdm(loader, desc="Calibrating DFlash draft"):
+                    data = data.to(device)
+                    captured_next_mix.clear()
+                    with torch.no_grad():
+                        out = base(input_ids=data,
+                                   use_cache=False,
+                                   output_hidden_states=not use_next_mix)
 
-                # Build target_hidden_concat matching Edge-LLM DFlash base
-                # HF: hs[0] = embedding, hs[i+1] = layer i output
-                selected = []
-                for lid in target_layer_ids:
-                    idx = lid + 1  # HF offset
-                    if idx < len(hs):
-                        selected.append(hs[idx])
+                    if use_next_mix:
+                        missing = [
+                            lid for lid in target_layer_ids
+                            if lid not in captured_next_mix
+                        ]
+                        if missing:
+                            raise RuntimeError(
+                                "next_mix DFlash calibration did not capture "
+                                f"target layers: {missing}")
+                        target_hidden_concat = torch.cat(
+                            [
+                                captured_next_mix[lid].to(torch_dtype)
+                                for lid in target_layer_ids
+                            ],
+                            dim=-1,
+                        )
                     else:
-                        selected.append(hs[-1])
-                target_hidden_concat = torch.cat(selected, dim=-1)
+                        hs = out["hidden_states"]
+                        # Build target_hidden_concat matching Edge-LLM DFlash base
+                        # HF: hs[0] = embedding, hs[i+1] = layer i output
+                        selected = []
+                        for lid in target_layer_ids:
+                            idx = lid + 1  # HF offset
+                            if idx < len(hs):
+                                selected.append(target_feature(hs[idx]))
+                            else:
+                                selected.append(
+                                    target_feature(hs[-1],
+                                                   allow_single_stream=True))
+                        target_hidden_concat = torch.cat(selected, dim=-1)
 
-                # Build proposal input: [last_token, mask, mask, ...]
-                B, S = data.shape
-                last_tokens = data[:, -1:]
-                mask_ids = torch.full((B, block_size - 1),
-                                      mask_token_id,
-                                      dtype=torch.long,
-                                      device=device)
-                proposal_ids = torch.cat([last_tokens, mask_ids], dim=1)
+                    # Build proposal input: [last_token, mask, mask, ...]
+                    B, S = data.shape
+                    last_tokens = data[:, -1:]
+                    mask_ids = torch.full((B, block_size - 1),
+                                          mask_token_id,
+                                          dtype=torch.long,
+                                          device=device)
+                    proposal_ids = torch.cat([last_tokens, mask_ids], dim=1)
 
-                proposal_embeds = embed_layer(proposal_ids).to(torch_dtype)
+                    proposal_embeds = embed_layer(proposal_ids).to(torch_dtype)
 
-                # Use a single delta position for calibration
-                dm(proposal_embeds, target_hidden_concat)
+                    # Use a single delta position for calibration
+                    dm(proposal_embeds, target_hidden_concat)
 
+        lm_head_cfg = split_lm_head_calibration(quant_cfg,
+                                                lm_head_quantization)
         mtq.quantize(draft, quant_cfg, forward_loop=_calib)
+        if lm_head_cfg:
+            mtq.quantize(draft, lm_head_cfg, forward_loop=_calib)
         mtq.print_quant_summary(draft)
+        _check_finite_amax(draft)
 
     logger.info("Quantization: %.1fs", time.time() - t0)
 
@@ -656,9 +900,11 @@ def quantize_and_export_dflash_draft(
     # Remove rotary_emb from saved state
     sd = {k: v for k, v in sd.items() if not k.startswith("rotary_emb")}
 
-    # Pass DSpark sidecar heads through unquantized: the exporter reads
-    # markov/confidence tensors from this checkpoint's safetensors.
-    passthrough_prefixes = ("markov_head.", "confidence_head.")
+    # Pass sidecar heads through unquantized: the exporter reads DSpark
+    # markov/confidence tensors and the Domino GRU/embed_proj tensors from
+    # this checkpoint's safetensors.
+    passthrough_prefixes = ("markov_head.", "confidence_head.", "prefix_gru.",
+                            "embed_proj.")
     for sf_path in sorted(Path(draft_model_dir).glob("*.safetensors")):
         with safe_open(str(sf_path), framework="pt", device="cpu") as f:
             for key in f.keys():
@@ -693,18 +939,141 @@ def quantize_and_export_dflash_draft(
 
 def _load_base_for_calib(model_dir, dtype, device):
     """Load unquantized base model and tokenizer for calibration."""
+    from ..quantize import (_aliased_config_kwargs, _is_dense_qwen4_exp_model,
+                            _tokenizer_kwargs)
+
+    raw_cfg = load_raw_config_json(model_dir)
+    quant_cfg = raw_cfg.get("quantization_config") or {}
+    # HF-native fine-grained FP8 checkpoints (e.g. Qwen4-35B-A3B-FP8) load and
+    # run forward in Transformers for calibration; ModelOpt NVFP4/mixed
+    # checkpoints do not.
+    is_hf_native_fp8 = (isinstance(quant_cfg, dict)
+                        and quant_cfg.get("quant_method") == "fp8"
+                        and not quant_cfg.get("quantized_layers"))
+    if (os.path.isfile(os.path.join(model_dir, "hf_quant_config.json"))
+            or (quant_cfg and not is_hf_native_fp8)):
+        raise ValueError(
+            "DFlash draft calibration requires an unquantized BF16/FP16 or "
+            f"HF-native FP8 base checkpoint, but {model_dir!r} is quantized "
+            "in a format Transformers cannot run for calibration.")
+
+    if _is_dense_qwen4_exp_model(model_dir):
+        from ..qwen4_exp_dense_patch import \
+            apply as _apply_qwen4_exp_dense_patch
+        _apply_qwen4_exp_dense_patch()
+
     torch_dtype = torch.float16 if dtype == "fp16" else torch.bfloat16
-    tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_dir,
-        torch_dtype=torch_dtype,
-        trust_remote_code=True,
-        low_cpu_mem_usage=True).to(device)
+    tok = AutoTokenizer.from_pretrained(model_dir,
+                                        trust_remote_code=True,
+                                        **_tokenizer_kwargs(model_dir))
+    aliased_kwargs = _aliased_config_kwargs(model_dir)
+    last_err = None
+    for factory in (AutoModelForImageTextToText, AutoModelForCausalLM):
+        if factory is None:
+            continue
+        try:
+            model = factory.from_pretrained(
+                model_dir,
+                torch_dtype=torch_dtype,
+                trust_remote_code=True,
+                low_cpu_mem_usage=True,
+                **aliased_kwargs,
+            ).to(device)
+            break
+        except (ValueError, KeyError) as exc:
+            last_err = exc
+    else:
+        raise RuntimeError(
+            f"Could not load calibration base model from {model_dir}"
+        ) from last_err
     gc.collect()  # release safetensor mmap handles after GPU transfer
     model.eval()
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     return model, tok
+
+
+def _resolve_base_decoder_container(base):
+    """Return the submodule owning ``layers`` and optional ``hyper_connection_mixer``."""
+    inner = getattr(base, "model", base)
+    if hasattr(inner, "language_model"):
+        inner = inner.language_model
+    if not hasattr(inner, "layers"):
+        raise AttributeError(
+            f"Cannot locate decoder layers on {type(inner).__name__}")
+    return inner
+
+
+@contextlib.contextmanager
+def _next_mix_target_capture(base, target_layer_ids):
+    """Capture layer ``lid + 1``'s ``attn_hyper_connection`` mixed output for each ``lid``."""
+    captured = {}
+    if not target_layer_ids:
+        yield captured
+        return
+
+    container = _resolve_base_decoder_container(base)
+    layers_list = container.layers
+    handles = []
+    try:
+        for lid in target_layer_ids:
+            if lid < 0 or lid >= len(layers_list):
+                raise ValueError(
+                    f"Target layer ID {lid} outside {len(layers_list)}-layer base"
+                )
+            if lid + 1 < len(layers_list):
+                target_module = getattr(layers_list[lid + 1],
+                                        "attn_hyper_connection", None)
+                if target_module is None:
+                    raise AttributeError(
+                        f"Layer {lid + 1} has no attn_hyper_connection for next_mix capture"
+                    )
+            else:
+                target_module = getattr(container, "hyper_connection_mixer",
+                                        None)
+                if target_module is None:
+                    raise AttributeError(
+                        "Base model has no hyper_connection_mixer for final-layer next_mix capture"
+                    )
+
+            def _make_hook(layer_id):
+
+                def _hook(_module, _inputs, output):
+                    mixed = output[0] if isinstance(output, tuple) else output
+                    captured[layer_id] = mixed.detach()
+
+                return _hook
+
+            handles.append(target_module.register_forward_hook(
+                _make_hook(lid)))
+        yield captured
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+def _target_layer_feature(base):
+    """Map one HF decoder-layer output to the feature the draft consumes.
+
+    For ``stream_mean`` hyper-connected targets (Qwen3.8-Flash-Next), each
+    layer records its multi-stream residual and is averaged over the streams.
+    """
+    text_config = base.config.get_text_config()
+    hc_count = int(getattr(text_config, "hc_count", 1) or 1)
+    hidden_size = int(text_config.hidden_size)
+
+    def feature(hidden_states, allow_single_stream=False):
+        width = hidden_states.shape[-1]
+        if hc_count == 1 or (allow_single_stream and width == hidden_size):
+            return hidden_states
+        if width != hc_count * hidden_size:
+            raise ValueError(
+                f"Hyper-connected target layer output has width {width}; "
+                f"expected hc_count * hidden_size = {hc_count * hidden_size}")
+        return hidden_states.unflatten(-1, (hc_count, hidden_size)).to(
+            torch.float32).mean(dim=-2).to(hidden_states.dtype)
+
+    return feature
 
 
 def _resolve_base_embed_layer(base):
@@ -721,6 +1090,35 @@ def _resolve_base_embed_layer(base):
         return base.embed_tokens
     raise AttributeError(
         f"Cannot locate embed_tokens on {type(base).__name__}")
+
+
+# Matches the Gemma4 base policy in ``quantization/quantize.py``: 4-bit
+# down_proj cannot represent the clamped +/-2048 GeGLU intermediate.
+_GEMMA4_FP16_DOWN_PROJ_QUANTS = ("int4_awq", "nvfp4", "nvfp4_a16_gptq")
+
+
+def _disable_gemma4_down_proj_quantization(quant_cfg, draft):
+    entries = []
+    for name, module in draft.named_modules():
+        if isinstance(module, nn.Linear) and name.endswith("mlp.down_proj"):
+            entries += [{
+                "quantizer_name": f"*{name}.{quantizer}",
+                "enable": False
+            } for quantizer in ("weight_quantizer", "input_quantizer")]
+    append_quant_cfg_entries(quant_cfg, entries)
+
+
+def _check_finite_amax(model):
+    """Reject calibration that observed FP16 overflow (non-finite amax)."""
+    bad = []
+    for name, module in model.named_modules():
+        amax = getattr(module, "amax", None)
+        if (isinstance(amax, torch.Tensor)
+                and not torch.isfinite(amax.float()).all()):
+            bad.append(name)
+    if bad:
+        raise RuntimeError("DFlash draft calibration produced non-finite "
+                           f"amax (activation overflow) in: {bad[:8]}")
 
 
 def _disable_dflash_fc_quantization(quant_cfg):

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -40,9 +41,9 @@ constexpr int64_t kMAX_KV_POOL_PAGES{std::numeric_limits<int32_t>::max() / 2};
 //! Largest token capacity whose page-aligned padded value still fits int32.
 constexpr int32_t kMAX_KV_CACHE_CAPACITY = (std::numeric_limits<int32_t>::max() / kTOKENS_PER_PAGE) * kTOKENS_PER_PAGE;
 
-//! Bounded SWA reservation constants. The retained image includes a page-boundary allowance; chunk transitions may
-//! temporarily hold the old and new images until execution completes.
-constexpr int32_t kSWA_BOUNDARY_HEADROOM_PAGES{1};
+//! Bounded SWA reservation constants. A complete page before the latest publishable endpoint supports exact-input
+//! replay. Chunk transitions may temporarily hold both the old and new retained images until execution completes.
+constexpr int32_t kSWA_REPLAY_HALO_PAGES{1};
 constexpr int32_t kSWA_REPLACEMENT_PAGES{1};
 //! Tokens one speculative verify step may write beyond the committed endpoint on a bounded SWA layer; the exporter
 //! adds one page of window slack for them.
@@ -80,21 +81,58 @@ inline bool isReducedKvCacheCapacity(int32_t kvCacheCapacity, int32_t maxKVCache
     return resolveKvCacheCapacity(kvCacheCapacity, maxKVCacheCapacity) < maxKVCacheCapacity;
 }
 
+//! Maximum pages in one live retained image: the W-sized history, one complete replay page, and the current partial
+//! page beyond the latest publishable full-page endpoint.
+inline int64_t computeSwaMaxRetainedPages(int64_t slidingWindowCapacity, int64_t tokensPerPage,
+    int64_t publicationLag = 0, int64_t replayPages = kSWA_REPLAY_HALO_PAGES)
+{
+    if (slidingWindowCapacity <= 0 || slidingWindowCapacity > kMAX_KV_CACHE_CAPACITY || tokensPerPage <= 0
+        || tokensPerPage > std::numeric_limits<int32_t>::max() || publicationLag < 0
+        || publicationLag > kMAX_KV_CACHE_CAPACITY || replayPages < 1
+        || replayPages > std::numeric_limits<int32_t>::max())
+    {
+        throw std::invalid_argument("SWA window capacity and page size must be positive");
+    }
+    return (slidingWindowCapacity + tokensPerPage - 1) / tokensPerPage + replayPages + 1
+        + (publicationLag + tokensPerPage - 1) / tokensPerPage;
+}
+
 //! Active private reservation for one admitted SWA slot. Two bounded retained images permit chunk transitions while
 //! stale pages remain live until execution completes, and replacement pages keep decode advancement writable.
-inline int64_t computeSwaPrivatePagesPerSlot(
-    int64_t slidingWindowCapacity, int64_t tokensPerPage, int64_t replacementPageCount)
+inline int64_t computeSwaPrivatePagesPerSlot(int64_t slidingWindowCapacity, int64_t tokensPerPage,
+    int64_t replacementPageCount, int64_t publicationLag = 0, int64_t replayPages = kSWA_REPLAY_HALO_PAGES)
 {
+    if (replacementPageCount <= 0 || replacementPageCount > std::numeric_limits<int32_t>::max())
+    {
+        throw std::invalid_argument("SWA replacement page count must be positive");
+    }
     int64_t const retainedPages
-        = (slidingWindowCapacity + tokensPerPage - 1) / tokensPerPage + kSWA_BOUNDARY_HEADROOM_PAGES;
-    return 2 * retainedPages + replacementPageCount;
+        = computeSwaMaxRetainedPages(slidingWindowCapacity, tokensPerPage, publicationLag, replayPages);
+    int64_t const privatePages = 2 * retainedPages + replacementPageCount;
+    if (privatePages > std::numeric_limits<int32_t>::max() / tokensPerPage)
+    {
+        throw std::invalid_argument("SWA private reservation exceeds int32 token addressability");
+    }
+    return privatePages;
 }
 
 //! Minimum total SWA budget needed for all active slots using the engine page geometry.
-inline int64_t computeMinimumSwaPoolPages(int64_t maxBatchSize, int64_t slidingWindowCapacity)
+inline int64_t computeMinimumSwaPoolPages(
+    int64_t maxBatchSize, int64_t slidingWindowCapacity, int64_t maxAppendTokens = 1, int64_t publicationLag = 0)
 {
-    return maxBatchSize
-        * computeSwaPrivatePagesPerSlot(slidingWindowCapacity, kTOKENS_PER_PAGE, kSWA_REPLACEMENT_PAGES);
+    if (maxBatchSize <= 0 || maxBatchSize > std::numeric_limits<int32_t>::max() || maxAppendTokens <= 0
+        || maxAppendTokens > kMAX_KV_CACHE_CAPACITY)
+    {
+        throw std::invalid_argument("SWA batch size and append span must be positive int32 values");
+    }
+    int64_t const proposalPages = (maxAppendTokens + kTOKENS_PER_PAGE - 1) / kTOKENS_PER_PAGE;
+    int64_t const privatePages
+        = computeSwaPrivatePagesPerSlot(slidingWindowCapacity, kTOKENS_PER_PAGE, proposalPages, publicationLag);
+    if (maxBatchSize > kMAX_KV_POOL_PAGES / privatePages)
+    {
+        throw std::invalid_argument("SWA pool exceeds int32 page addressability");
+    }
+    return maxBatchSize * privatePages;
 }
 
 //! Computes the paged-KV pool's minimum active pages:

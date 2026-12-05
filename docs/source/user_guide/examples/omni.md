@@ -51,20 +51,20 @@ head stay in FP16 by default.
 export QUANT_ROOT=$WORKSPACE_DIR/$OMNI_MODEL/nvfp4
 
 # NVFP4 backbone (default)
-tensorrt-edgellm-quantize llm \
-    --model_dir   $HF_ROOT \
-    --output_dir  $QUANT_ROOT \
+trtedge quantize llm \
+    --model-dir   $HF_ROOT \
+    --output-dir  $QUANT_ROOT \
     --quantization nvfp4
 
 # INT4 AWQ backbone
-tensorrt-edgellm-quantize llm \
-    --model_dir   $HF_ROOT \
-    --output_dir  $QUANT_ROOT \
+trtedge quantize llm \
+    --model-dir   $HF_ROOT \
+    --output-dir  $QUANT_ROOT \
     --quantization int4_awq
 ```
 
 **Output** — a single self-contained HF root (same layout as `$HF_ROOT`),
-consumable by `tensorrt-edgellm-export` in one shot:
+consumable by `trtedge export` in one shot:
 
 ```
 $QUANT_ROOT/
@@ -83,9 +83,9 @@ and in any FP16 baseline). CP is a 5-layer decoder with 15 lm_heads that
 runs 15 sequential AR steps per audio frame, so its per-frame cost is
 disproportionate to its parameter count.
 
-`--cp_quantization fp8` quantizes the CP body Linears (q/k/v/o + gate/up)
+`--cp-quantization fp8` quantizes the CP body Linears (q/k/v/o + gate/up)
 at FP8 with per-channel weight + per-tensor static activation scales.
-`--cp_quantization nvfp4` uses per-16-element block weights and inputs
+`--cp-quantization nvfp4` uses per-16-element block weights and inputs
 with FP8 E4M3 block scales instead. Both keep `down_proj`, the 15
 lm_heads, `talker_projection`, the codec embedding tables, and the CP
 KV-cache BMM at FP16.
@@ -104,13 +104,13 @@ component from it (all other components come from the backbone-quantized
 checkpoint of Part 1):
 
 ```bash
-tensorrt-edgellm-quantize llm \
-    --model_dir  $HF_ROOT \
-    --output_dir $QUANT_ROOT/cp_quant \
-    --cp_quantization fp8 \
-    --text_dataset cnn_dailymail
+trtedge quantize llm \
+    --model-dir  $HF_ROOT \
+    --output-dir $QUANT_ROOT/cp_quant \
+    --cp-quantization fp8 \
+    --text-dataset cnn_dailymail
 
-tensorrt-edgellm-export \
+trtedge export \
     --components code_predictor \
     $QUANT_ROOT/cp_quant $ONNX
 ```
@@ -123,7 +123,7 @@ engine-build steps are identical.
 
 ## Part 2: Export ONNX
 
-`tensorrt-edgellm-export` exports every component the input checkpoint
+`trtedge export` exports every component the input checkpoint
 supports in a single command. By default it runs every stage; pass
 `--components` to restrict to a subset (useful when iterating on one).
 
@@ -147,8 +147,12 @@ Qwen3-Omni layout override.
 
 ```bash
 mkdir -p $ONNX
-tensorrt-edgellm-export $QUANT_ROOT $ONNX
+trtedge export $QUANT_ROOT $ONNX
 ```
+
+The audio encoder's attention exports on `ViTAttentionPlugin` over the chunk
+windows. Set `USE_AUDIO_ATTN_PLUGIN=0` on the export command to get the
+dense-mask graph instead.
 
 ### Expected layout
 
@@ -193,53 +197,56 @@ export VISUAL_ONNX=$ONNX/vision
 
 ```bash
 # 1. Thinker
-./build/examples/llm/llm_build \
-    --onnxDir $THINKER_ONNX \
-    --engineDir $ENG/thinker \
-    --maxBatchSize 1 \
-    --maxInputLen 1024 \
-    --maxKVCacheCapacity 2048
+./build/bin/llm_build \
+    --onnx-dir $THINKER_ONNX \
+    --engine-dir $ENG/thinker \
+    --max-batch-size 1 \
+    --max-input-len 1024 \
+    --max-kv-cache-capacity 2048
 
 # 2. Talker (sidecars live next to the engine; symlink or copy)
-./build/examples/llm/llm_build \
-    --onnxDir $TALKER_ONNX \
-    --engineDir $ENG/talker \
-    --maxBatchSize 1 \
-    --maxInputLen 1024 \
-    --maxKVCacheCapacity 2048
+./build/bin/llm_build \
+    --onnx-dir $TALKER_ONNX \
+    --engine-dir $ENG/talker \
+    --max-batch-size 1 \
+    --max-input-len 1024 \
+    --max-kv-cache-capacity 2048
 ln -sf $TALKER_ONNX/hidden_projection.safetensors $ENG/talker/
 ln -sf $TALKER_ONNX/text_projection.safetensors   $ENG/talker/
 
-# 3. CodePredictor — must sit next to the Talker engine (the runtime
-#    derives its path from --talkerEngineDir as <parent>/code_predictor)
-./build/examples/llm/llm_build \
-    --onnxDir $CP_ONNX \
-    --engineDir $ENG/code_predictor \
-    --maxBatchSize 1 \
-    --maxInputLen 256 \
-    --maxKVCacheCapacity 256
+# 3. CodePredictor — keep it in $ENG/code_predictor, next to the Talker
+./build/bin/llm_build \
+    --onnx-dir $CP_ONNX \
+    --engine-dir $ENG/code_predictor \
+    --max-batch-size 1 \
+    --max-input-len 256 \
+    --max-kv-cache-capacity 256
 
 # 4. Code2Wav
-./build/examples/multimodal/audio_build \
-    --onnxDir $CODE2WAV_ONNX \
-    --engineDir $ENG/code2wav \
-    --maxCodeLen 1000
+./build/bin/audio_build \
+    --onnx-dir $CODE2WAV_ONNX \
+    --engine-dir $ENG \
+    --max-code-len 1000
 
 # 5. Audio encoder
-./build/examples/multimodal/audio_build \
-    --onnxDir $AUDIO_ONNX \
-    --engineDir $ENG/multimodal/audio
+./build/bin/audio_build \
+    --onnx-dir $AUDIO_ONNX \
+    --engine-dir $ENG/multimodal
 
 # 6. Visual encoder
-./build/examples/multimodal/visual_build \
-    --onnxDir $VISUAL_ONNX \
-    --engineDir $ENG/multimodal/visual
+./build/bin/visual_build \
+    --onnx-dir $VISUAL_ONNX \
+    --engine-dir $ENG/multimodal/visual
 ```
 
-`--maxBatchSize` can be raised to the concurrency budget needed at
-runtime. Place the CodePredictor engine in the same parent directory as
-the Talker engine — the Qwen3-Omni runtime derives its path from
-`--talkerEngineDir` (`<parent>/code_predictor`).
+`audio_build` appends `code2wav/` or `audio/` to `--engine-dir`, so these
+commands write the Code2Wav engine to `$ENG/code2wav` and the audio encoder to
+`$ENG/multimodal/audio`.
+
+`--max-batch-size` can be raised to the concurrency budget needed at
+runtime. Keep the engines in the directories that these commands use: the
+graph step in Part 5 looks for the Talker, CodePredictor, and Code2Wav engines
+in `$ENG/talker`, `$ENG/code_predictor`, and `$ENG/code2wav`.
 
 ---
 
@@ -260,9 +267,13 @@ Supported formats: `.wav`, `.mp3`, `.flac`, `.ogg`, `.m4a`.
 
 ## Part 5: Run Inference
 
-`llm_inference` drives all four scenarios. Audio output is opt-in via
-`--enableAudioOutput`; without that flag only the Thinker generates text.
-The runtime detects model_type from the engine config.
+> **Note:** Speech output runs only through `multistage_inference`. The
+> `qwen3_tts_inference` binary is removed, and `llm_inference` does not output
+> speech.
+
+`llm_inference` runs Scenarios A to C, which produce text, and
+`multistage_inference` runs Scenario D, which adds speech. Both read the same
+request files.
 
 ### Scenario A: Text input → text output
 
@@ -281,11 +292,11 @@ The runtime detects model_type from the engine config.
 ```
 
 ```bash
-./build/examples/llm/llm_inference \
-    --engineDir           $ENG/thinker \
-    --multimodalEngineDir $ENG/multimodal \
-    --inputFile           input_text.json \
-    --outputFile          output_text.json
+./build/bin/llm_inference \
+    --engine-dir           $ENG/thinker \
+    --multimodal-engine-dir $ENG/multimodal \
+    --input-file           input_text.json \
+    --output-file          output_text.json
 ```
 
 ### Scenario B: Audio input → text output
@@ -298,64 +309,93 @@ The runtime detects model_type from the engine config.
 
 ### Scenario D: Text/audio/image input → text + speech output
 
-```bash
-./build/examples/llm/llm_inference \
-    --engineDir              $ENG/thinker \
-    --multimodalEngineDir    $ENG/multimodal \
-    --talkerEngineDir        $ENG/talker \
-    --code2wavEngineDir      $ENG/code2wav \
-    --inputFile              input.json \
-    --outputFile             output.json \
-    --outputAudioDir         ./audio_output \
-    --enableAudioOutput \
-    --enableThinkerTalkerStreaming
-```
+`multistage_inference` runs the engines from Part 3 as one stage graph, so one
+`--config` directory replaces the per-engine directory flags.
 
-`--enableThinkerTalkerStreaming` interleaves Talker prefill / decode with
-Thinker token generation so the first audio chunk is emitted before the
-Thinker text is fully complete, significantly reducing time-to-first-audio.
+1. On the machine that holds the engines, write the graph file,
+   `multistage_config.json`, into `$ENG`. This step builds nothing: it reads
+   the checkpoint's configuration from `--model-dir`, which must be a local
+   directory, and looks for each engine where Part 3 writes it.
 
-Streaming can also be configured per request via a top-level `streaming`
-block in the input JSON (preferred — scenarios stay self-describing; the
-CLI flag remains for ad-hoc runs and takes precedence for `enable`):
+   ```bash
+   trtedge build --graph-only --model-dir $QUANT_ROOT --engine-dir $ENG
+   ```
 
-```json
-"streaming": {
-  "enable": true,
-  "codec_chunk_frames": 10,
-  "talker_prefill_threshold": 4
-}
-```
+   If it does not find the Talker, CodePredictor, and Code2Wav engines there,
+   it writes a text-only graph and logs a warning with the paths it tried. Add
+   `--streaming` to this command for a graph in which the Talker starts on the
+   Thinker's first reply tokens; see
+   [Stream speech](../../developer_guide/software-design/multi-stage-graph.md#stream-speech).
 
-| Field | Default | Description |
-|-------|---------|-------------|
-| `enable` | false | Enable Thinker-Talker streaming for this request |
-| `codec_chunk_frames` | 10 | Vocode every N Talker frames (0 = disable inline vocoding). Smaller chunks ship audio sooner but call Code2Wav more often; chunks are vocoded without left-context overlap, so very small values can degrade chunk-boundary PCM |
-| `talker_prefill_threshold` | 4 | Start Talker prefill after this many Thinker assistant tokens |
+2. Run one request. The reply prints to stdout, and the speech is written to
+   `answer.wav`.
+
+   ```bash
+   ./build/bin/multistage_inference --config $ENG \
+       --prompt "What is the capital of France?" --out-audio answer.wav
+   ```
+
+   To ask by speech, replace `--prompt` with `--audio question.wav`. The binary
+   reads the WAV file itself, so it needs none of the preprocessing in Part 4.
+
+3. Run a request file. The speech for request `<i>`, counting from 0, is
+   written to `./audio_output/audio_req<i>.wav`.
+
+   ```bash
+   ./build/bin/multistage_inference --config $ENG \
+       --input-file input.json --output-file output.json \
+       --output-audio-dir ./audio_output
+   ```
+
+Without `--out-audio` or `--output-audio-dir`, only the Thinker runs. The
+following table lists the flags you are most likely to change;
+`multistage_inference --help` lists the rest.
+
+| Flag | Description |
+|------|-------------|
+| `--voice NAME` | Speaker: `chelsie`, `ethan`, or `aiden`. A request file's `speaker` takes precedence. |
+| `--batch-size N` | Run up to `N` requests from the file as one batch. The engines' `--max-batch-size` caps the batch. |
+| `--whole-utterance` | Vocode each reply in one pass after the Talker finishes it, when the reply fits the Code2Wav engine. By default, audio is vocoded in windows while the Talker runs. |
+| `--cp-spec-verify-size N` | Turn on [CodePredictor speculative decoding](#codepredictor-speculative-decoding). |
+
+Speech starts after the Thinker finishes unless the graph was written with
+`--streaming`. For batching, streaming, and the graph file, see
+[Multi-Stage Graph](../../developer_guide/software-design/multi-stage-graph.md).
 
 ### Input file extra parameters (audio output)
+
+These are top-level fields of the request file. A request overrides the
+sampling fields in its `sampling` object and the speaker with its own
+`speaker`.
 
 | Parameter            | Default        | Description |
 |----------------------|----------------|-------------|
 | `talker_temperature` | 0.9            | Sampling temperature for codec tokens |
-| `talker_top_k`       | 10             | Top-K (top_k=10 empirically best for English TTS) |
+| `talker_top_k`       | 50             | Top-K (top_k=10 empirically best for English TTS) |
 | `talker_top_p`       | 1.0            | Top-P (kept at 1.0 with low top_k) |
-| `repetition_penalty` | 1.0            | Penalize repeated codec tokens |
+| `repetition_penalty` | 1.05           | Penalize repeated codec tokens |
 | `max_audio_length`   | 4096           | Max codec frames per request |
 | `speaker`            | config default | Speaker name: `chelsie`, `ethan`, or `aiden` |
 
 ### Output JSON Example
 
+Each response also reports host wall-clock timings and per-stage details in
+`stages`, which this example omits:
+
 ```json
 {
+  "input_file": "input.json",
   "responses": [
     {
       "request_idx": 0,
       "output_text": "The capital of France is Paris.",
-      "audio_file": "./audio_output/audio_req0_batch0.wav",
-      "audio_samples": 88830,
+      "audio_file": "./audio_output/audio_req0.wav",
+      "audio_samples": 88320,
       "audio_sample_rate": 24000,
-      "audio_duration_ms": 3700
+      "audio_duration_ms": 3680,
+      "rvq_file": "./audio_output/rvq_req0.safetensors",
+      "ok": true,
+      "error": ""
     }
   ]
 }
@@ -365,7 +405,7 @@ CLI flag remains for ad-hoc runs and takes precedence for `enable`):
 
 ## Notes
 
-- **Calibration quality:** `--num_samples` (default 512) is split roughly
+- **Calibration quality:** `--num-samples` (default 512) is split roughly
   evenly across audio / image / text modalities. Dropping below ~128 total
   or removing modalities (audio/image) can regress both OmniBench and TTS
   WER.
@@ -381,20 +421,15 @@ CLI flag remains for ad-hoc runs and takes precedence for `enable`):
 
 The CodePredictor loop dominates audio decode time and can speculate with no draft model and no
 retraining, reusing the `lm_head` the checkpoint already carries for each RVQ depth. It is off by
-default; add `--cpSpecVerifySize N` (one committed RVQ depth plus `N-1` drafted depths, valid
-range 2-8) to the command above:
+default; add `--cp-spec-verify-size N` (one committed RVQ depth plus `N-1` drafted depths, valid
+range 2-8) to the `multistage_inference` command in Scenario D:
 
 ```bash
-./build/examples/llm/llm_inference \
-    --engineDir $ENG/thinker \
-    --multimodalEngineDir $ENG/multimodal \
-    --enableAudioOutput \
-    --talkerEngineDir $ENG/talker \
-    --code2wavEngineDir $ENG/multimodal/code2wav \
-    --inputFile $WORKSPACE_DIR/input.json \
-    --outputFile $WORKSPACE_DIR/output.json \
-    --outputAudioDir $WORKSPACE_DIR/audio \
-    --cpSpecVerifySize 3
+./build/bin/multistage_inference --config $ENG \
+    --input-file $WORKSPACE_DIR/input.json \
+    --output-file $WORKSPACE_DIR/output.json \
+    --output-audio-dir $WORKSPACE_DIR/audio \
+    --cp-spec-verify-size 3
 ```
 
 Engines need no special build step, and the sampled output distribution is unchanged. See

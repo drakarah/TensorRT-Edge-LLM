@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import itertools
 import os
+import math
 from typing import List, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ... import kv_cache_policy
 from ...config import ModelConfig
 from ..default.modeling_default import OnnxSpec, RMSNorm
 from ..int8_kv_cache import int8_kv_qkv_scales, kv_cache_torch_dtype
@@ -33,17 +35,16 @@ from .modeling_gemma4_text import Gemma4MLP, _rotary_dim_from_rope_config
 
 __all__ = ["Gemma4AssistantForCausalLM", "Gemma4AssistantDecoderLayer"]
 
-def _bounded_swa_spec() -> bool:
-    return os.environ.get("EDGELLM_GEMMA4_BOUNDED_KV_SPEC") == "1"
-
 
 _DUMMY_BATCH_SIZE = 1
 _DUMMY_SEQ_LEN = 1
 _DUMMY_ROPE_CACHE_LEN = 4096
 
 
-def _make_gemma4_assistant_flat_wrapper(model: nn.Module,
-                                        num_layers: int) -> nn.Module:
+def _make_gemma4_assistant_flat_wrapper(
+        model: nn.Module,
+        num_layers: int,
+        use_swa_kv_cache: bool = False) -> nn.Module:
     """Build the token-major Gemma4 assistant ONNX wrapper."""
     param_names: List[str] = (
         ["inputs_embeds", "hidden_states_input"] +
@@ -53,12 +54,13 @@ def _make_gemma4_assistant_flat_wrapper(model: nn.Module,
             "past_lengths", "attention_sequence_lengths", "state_indices",
             "execution_phase_marker", "context_sequence_count_carrier",
             "kv_page_table"
-        ] + (["swa_kv_page_table", "swa_kv_cache_mode"]
-             if _bounded_swa_spec() else []))
+        ])
+    if use_swa_kv_cache:
+        param_names += ["swa_kv_page_table", "swa_kv_cache_mode"]
+    swa_kwargs = (", swa_kv_page_table=swa_kv_page_table, "
+                  "swa_kv_cache_mode=swa_kv_cache_mode"
+                  if use_swa_kv_cache else "")
 
-    swa_kwargs = (",\n        swa_kv_page_table=swa_kv_page_table,\n"
-                  "        swa_kv_cache_mode=swa_kv_cache_mode"
-                  if _bounded_swa_spec() else "")
     past_kv_tuple = "({},)".format(", ".join(
         f"past_key_values_{i}"
         for i in range(num_layers))) if num_layers else "()"
@@ -127,9 +129,18 @@ class Gemma4SharedKVAttention(nn.Module):
         self.attention_type = layer_type
         if layer_type == "full_attention":
             self.sliding_window_size = -1
+        self.use_swa_pool = bool(
+            kv_cache_policy.layer_capacity(layer_type,
+                                           config.sliding_window_size,
+                                           "draft",
+                                           shares_target=True,
+                                           kv_dtype=config.quant.kv_cache_quant
+                                           or "fp16"))
 
         self.num_kv_heads = self._num_kv_heads_for_layer(config, layer_idx)
         self.attention_scale = config.attention_scaling
+        # FP8 K/V dequant scales of the donor target layer, set at export.
+        self.target_kv_scales = [1.0, 1.0]
 
     @staticmethod
     def _layer_type_for_layer(config: ModelConfig, layer_idx: int) -> str:
@@ -201,10 +212,11 @@ class Gemma4SharedKVAttention(nn.Module):
             attention_scale=self.attention_scale,
             enable_context_mask_selector=False,
             enable_vision_block_attention=False,
-            skip_softmax_scale_factor=0.0,
+            skip_softmax_prefill_input=0,
             attention_mask=attention_mask,
             attention_pos_id=attention_pos_id,
-            qkv_scales=self._qkv_scales,
+            qkv_scales=(self._qkv_scales if self.enable_int8_kv_cache else
+                        [1.0, *self.target_kv_scales]),
             enable_int8_kv_cache=int(self.enable_int8_kv_cache),
             enable_kv_shared=1,
         )
@@ -222,13 +234,15 @@ class Gemma4SharedKVAttention(nn.Module):
                 physical_tokens, self.num_heads,
                 self.head_dim)).reshape(physical_tokens,
                                         self.num_heads * self.head_dim)
-        swa_mode = (metadata.get("swa_kv_cache_mode")
-                    if self.sliding_window_size > 0 else None)
-        page_table = (metadata["swa_kv_page_table"]
-                      if swa_mode is not None else metadata["kv_page_table"])
-        swa_kwargs = ({
-            "swa_kv_cache_mode": swa_mode
-        } if swa_mode is not None else {})
+        page_table = metadata["kv_page_table"]
+        swa_kwargs = {}
+        if self.use_swa_pool:
+            page_table = metadata.get("swa_kv_page_table")
+            mode = metadata.get("swa_kv_cache_mode")
+            if page_table is None or mode is None:
+                raise ValueError(
+                    "Gemma4 assistant requires the donor SWA table and mode")
+            swa_kwargs["swa_kv_cache_mode"] = mode
         attn_output, _ = attention_plugin(
             query_states,
             target_past_key_value,
@@ -236,7 +250,6 @@ class Gemma4SharedKVAttention(nn.Module):
             rope_rotary_cos_sin,
             metadata["past_lengths"],
             page_table,
-            **swa_kwargs,
             num_q_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
@@ -246,15 +259,17 @@ class Gemma4SharedKVAttention(nn.Module):
             attention_scale=self.attention_scale,
             enable_context_mask_selector=False,
             enable_vision_block_attention=False,
-            skip_softmax_scale_factor=0.0,
-            qkv_scales=self._qkv_scales,
+            skip_softmax_prefill_input=0,
+            qkv_scales=(self._qkv_scales if self.enable_int8_kv_cache else
+                        [1.0, *self.target_kv_scales]),
             enable_int8_kv_cache=int(self.enable_int8_kv_cache),
             enable_kv_shared=1,
             query_start_offsets=metadata["query_start_offsets"],
             attention_sequence_lengths=metadata["attention_sequence_lengths"],
             execution_phase_marker=metadata["execution_phase_marker"],
             context_sequence_count_carrier=metadata[
-                "context_sequence_count_carrier"])
+                "context_sequence_count_carrier"],
+            **swa_kwargs)
         return self.o_proj(
             attn_output.reshape(physical_tokens,
                                 self.num_heads * self.head_dim))
@@ -620,10 +635,26 @@ class Gemma4AssistantForCausalLM(nn.Module):
                 self.model.embed_tokens.weight.to(hidden_states.dtype))
         return logits.to(torch.float32), self.post_projection(hidden_states)
 
+    def set_target_kv_scales(self, scales: List[List[float]]) -> None:
+        """Set per-layer ``[k_scale, v_scale]`` of the donated target KV."""
+        if len(scales) != len(self.model.layers):
+            raise ValueError(
+                "Gemma4 assistant target KV scales must have one entry per "
+                f"layer; got {len(scales)} for {len(self.model.layers)}.")
+        for layer, (k_scale, v_scale) in zip(self.model.layers, scales):
+            if any(not math.isfinite(scale) or scale <= 0
+                   for scale in (k_scale, v_scale)):
+                raise ValueError(
+                    "Gemma4 assistant requires positive finite donor KV scales"
+                )
+            layer.self_attn.target_kv_scales = [float(k_scale), float(v_scale)]
+
     def onnx_export_spec(self) -> OnnxSpec:
         """Return the Gemma4 assistant ONNX I/O contract."""
         config = self.config
         num_layers = len(self.model.layers)
+        use_swa_kv_cache = any(layer.self_attn.use_swa_pool
+                               for layer in self.model.layers)
         if self.masked_embedding is not None:
             self.masked_embedding.prepare_for_export(
                 self.model.embed_tokens.weight)
@@ -674,7 +705,6 @@ class Gemma4AssistantForCausalLM(nn.Module):
                                     1,
                                     dtype=torch.int32,
                                     device=device)
-        bounded = _bounded_swa_spec()
 
         positions = torch.zeros(physical_tokens,
                                 dtype=torch.int32,
@@ -707,13 +737,6 @@ class Gemma4AssistantForCausalLM(nn.Module):
                 attention_sequence_lengths, state_indices,
                 execution_phase_marker, context_sequence_count_carrier,
                 kv_page_table)
-        if bounded:
-            args = args + (torch.zeros(batch_size,
-                                       2,
-                                       1,
-                                       dtype=torch.int32,
-                                       device=device),
-                           torch.zeros(1, dtype=torch.int8, device=device))
         input_names = (
             ["inputs_embeds", "hidden_states_input"] +
             [f"past_key_values_{i}" for i in range(num_layers)] + [
@@ -722,29 +745,28 @@ class Gemma4AssistantForCausalLM(nn.Module):
                 "past_lengths", "attention_sequence_lengths", "state_indices",
                 "execution_phase_marker", "context_sequence_count_carrier",
                 "kv_page_table"
-            ] + (["swa_kv_page_table", "swa_kv_cache_mode"] if bounded else []))
+            ])
         output_names = ["logits", "hidden_states"]
         if config.sparse_logits_enabled:
             output_names.append("logit_token_ids")
+        if use_swa_kv_cache:
+            args += (torch.zeros_like(kv_page_table),
+                     torch.zeros(1, dtype=torch.int32, device=device))
+            input_names += ["swa_kv_page_table", "swa_kv_cache_mode"]
 
         tokens = torch.export.Dim("physical_tokens", min=1, max=8_388_608)
         batch = torch.export.Dim("num_sequences", min=1, max=256)
         page_batch = torch.export.Dim("page_batch", min=1, max=256)
         max_pages = torch.export.Dim("max_pages_per_seq", min=1, max=32768)
         num_pages = torch.export.Dim("num_pages", min=1, max=1048576)
+        num_swa_pages = torch.export.Dim("num_swa_pages", min=1, max=1048576)
 
         phase_extent = torch.export.Dim("execution_phase_extent", min=1, max=8)
         dynamic_shapes: list = [{0: tokens}, {0: tokens}]
-        if bounded:
-            num_swa_pages = torch.export.Dim("num_swa_pages",
-                                             min=1,
-                                             max=1048576)
-            dynamic_shapes += [{
-                1: (num_swa_pages if self.model.layers[i].self_attn.
-                    sliding_window_size > 0 else num_pages)
-            } for i in range(num_layers)]
-        else:
-            dynamic_shapes += [{1: num_pages} for _ in range(num_layers)]
+        dynamic_shapes += [{
+            1:
+            num_swa_pages if layer.self_attn.use_swa_pool else num_pages
+        } for layer in self.model.layers]
         dynamic_shapes += [{
             0: tokens
         }, {
@@ -767,13 +789,11 @@ class Gemma4AssistantForCausalLM(nn.Module):
             0: page_batch,
             2: max_pages
         }]
-        if bounded:
-            dynamic_shapes += [{
-                0: torch.export.Dim("swa_page_batch", min=1, max=256),
-                2: torch.export.Dim("swa_max_pages_per_seq", min=1, max=32768)
-            }, {}]
 
-        wrapped = _make_gemma4_assistant_flat_wrapper(self, num_layers)
+        if use_swa_kv_cache:
+            dynamic_shapes += [{0: page_batch, 2: max_pages}, {}]
+        wrapped = _make_gemma4_assistant_flat_wrapper(self, num_layers,
+                                                      use_swa_kv_cache)
         wrapped.eval()
         return OnnxSpec(wrapped=wrapped,
                         args=args,

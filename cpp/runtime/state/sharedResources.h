@@ -86,8 +86,9 @@ struct SharedResources
     //! (KV cache, RoPE pool, LoRA manager, external weight manager, zero buffer).
     //!
     //! Recurrent / conv state dtypes for hybrid models are read from
-    //! `cfg.recurrentStateDtype` / `cfg.convStateDtype` — they are parsed
-    //! strictly from `config.json` by `parseEngineConfig`.
+    //! `cfg.recurrentStateDtype` / `cfg.convStateDtype`, and the n-gram injection's from
+    //! `cfg.ngramConvStateDtype` — all parsed strictly from `config.json` by
+    //! `parseEngineConfig`.
     //!
     //! The returned `externalWeightManager` is constructed by this factory; the
     //! runtime is responsible for loading files, validating against the base
@@ -111,6 +112,14 @@ struct SharedResources
 };
 
 void allocateZeroBuffer(SharedResources& res, int64_t bytes);
+
+//! One flag per decoder layer, in absolute order: true where the layer attends. Dense over every
+//! layer so the index is the true absolute layer index; a standalone MLP/MoE layer records false.
+std::vector<bool> makeLayerIsAttention(LLMEngineConfig const& cfg);
+
+//! Companion to `makeLayerIsAttention`: true only where a non-attention layer carries recurrent
+//! state, false for attention and for standalone MLP/MoE layers.
+std::vector<bool> makeLayerIsRecurrent(LLMEngineConfig const& cfg);
 
 } // namespace rt
 } // namespace trt_edgellm

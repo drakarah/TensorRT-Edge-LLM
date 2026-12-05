@@ -40,70 +40,11 @@ import cutlass.cute.testing as testing
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import numpy as np
-from cutlass._mlir.dialects import arith, llvm
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.runtime import from_dlpack
-from cutlass.cutlass_dsl import dsl_user_op
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from cutedsl_utils import aot_placeholders  # isort: skip
-
-
-@dsl_user_op
-def _int8x4_to_f16x2x2(word, *, loc=None, ip=None):
-    """Exactly convert four signed bytes (one 32-bit word) to two fp16x2 words.
-
-    Flipping the sign bits turns each byte ``b`` into ``b + 128`` as an
-    unsigned value ``u``; ``prmt`` places ``u`` under the high byte ``0x64``,
-    which is the fp16 ``1024 + u`` (the mantissa step at 1024 is exactly 1), and
-    one ``sub.f16x2`` removes ``1152`` to leave ``b``. Every INT8 code is an
-    exact fp16, so no rounding happens; the per-tensor quantisation scale is
-    applied to the FP32 accumulators instead (K through the softmax scale, V in
-    the normalisation). One xor, two prmt and two sub.f16x2 cover four bytes.
-    """
-    i32 = cutlass.Int32.mlir_type
-    u32 = cutlass.Uint32.mlir_type
-    src = cutlass.Uint32(word).ir_value(loc=loc, ip=ip)
-    bias = arith.constant(u32, 0x64806480, loc=loc, ip=ip)  # fp16x2 {1152, 1152}
-
-    def asm(text, constraints, operands):
-        return llvm.inline_asm(
-            i32, operands, text, constraints, has_side_effects=False,
-            is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-
-    flipped = asm("xor.b32 $0, $1, 0x80808080;", "=r,r", [src])
-    lo = asm("prmt.b32 $0, $1, 0x64646464, 0x5140;", "=r,r", [flipped])
-    hi = asm("prmt.b32 $0, $1, 0x64646464, 0x5342;", "=r,r", [flipped])
-    lo = asm("sub.f16x2 $0, $1, $2;", "=r,r,r", [lo, bias])
-    hi = asm("sub.f16x2 $0, $1, $2;", "=r,r,r", [hi, bias])
-    return cutlass.Uint32(lo), cutlass.Uint32(hi)
-
-
-class _MmaI8Op(warp.mma.WarpMmaOp):
-    """``mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32``: the DSL's SM80 atom with *signed* MLIR types
-    (signless i8 lowers to the unsigned u8 instruction). Same construction as fmha_d512_ws_i8.py."""
-
-    def __init__(self):
-        object.__setattr__(self, "shape_mnk", (16, 8, 32))
-
-    def _make_trait(self, *, loc=None, ip=None, **kwargs):
-        from cutlass._mlir import ir as _ir
-
-        shape_mnk = warp.mma._pack_shape(self.shape_mnk, loc=loc, ip=ip)
-        ty = warp.mma._cute_nvgpu_ir.MmaAtomSM80Type.get(
-            shape_mnk.type.attribute,
-            _ir.IntegerType.get_signed(8),
-            _ir.IntegerType.get_signed(8),
-            _ir.IntegerType.get_signed(32),
-        )
-        return warp.mma.MmaF16BF16Trait(warp.mma.make_atom(ty, loc=loc, ip=ip))
-
-    def _verify_fragment_A(self, input, *, loc=None, ip=None):
-        return True
-
-    def _verify_fragment_B(self, input, *, loc=None, ip=None):
-        return True
 
 
 """FMHA-v2 Ampere-floor forward kernel (CuTe DSL), AOT-export build.
@@ -122,7 +63,7 @@ all KV tiles internally with FA2-style online softmax (rescale-on-shift).
 
 Variant axes baked at compile time:
   * ``head_dim``  — whole-D MMA partitioning; runtime mode-3 not honored.
-  * ``is_causal`` — separate compiled kernel for causal vs dense masking.
+  * ``is_causal`` — compile-time selection of causal or non-causal attention.
 
 Runtime-dynamic axes (no recompile needed across these): batch size,
 seqlen_q, seqlen_k, num_head (Q heads), ``num_kv_heads`` (GQA — passed as a
@@ -140,20 +81,56 @@ prefix length for chunked prefill).  Padding K/V positions are never
 attended by valid rows, and padding Q rows are residual-masked in the masked
 steps so padding NaNs cannot corrupt valid rows.
 
-Vision-block overlay (Gemma4 Unified): two optional ``(B, S_q)`` Int32
+Vision-block overlay (Gemma4 Unified): two optional Int32 tensors with
+shape ``(B, S_q)`` for padded Q or ``(total_q,)`` for packed Q. These
 tensors ``mBlockBegin`` / ``mBlockEnd`` carry, per query row, an extra
 allowed KV interval ``[blockBegin[q], blockEnd[q]]`` (sentinel ``-1`` /
-``-1`` for text rows — the empty interval).  Every image-placeholder run
+``-2`` for text rows — the empty interval).  Every image-placeholder run
 gets one contiguous block that contains the row's own diagonal position
 (``blockBegin[q] <= q + offset_b <= blockEnd[q]``), so
 ``allow(q, k) = causal(q, k) OR blockBegin[q] <= k <= blockEnd[q]``.  KV
 tiles between the causal diagonal and the Q tile's largest ``blockEnd``
 are additionally visited through the masked path (blocks are short —
 O(hundreds of tokens) past the diagonal — so the extra work is bounded).
-Passing ``None`` for both tensors compiles the overlay away entirely: the
+Packed boundaries are indexed by ``cu_q[b] + q`` and their values remain
+sequence-relative KV positions, including the cached prefix. Passing
+``None`` for both tensors compiles the overlay away entirely: the
 generated kernel and its AOT C ABI are identical to the plain causal
 variant.
+
+Skip-softmax (BLASST, ``skip_softmax=True``, native-paged causal only): the
+kernel takes the calibrated scale table as a trailing runtime ``Int32[2N]``
+tensor of ``(seqlen_bin, S)`` pairs (a flat ``S`` is the one-row table
+``[0, S]``), floor-looks-up ``S`` by each sequence's KV length and derives
+``lambda = S / seqlen_kv``.  For every KV tile after the diagonal, a warp
+skips exp / rescale / ``P @ V`` when all of its rows satisfy
+``(tile_max - running_max) * scale < ln(lambda)``; the skipped tile's mass is
+below ``lambda`` of the running max, so O and the row sum are left as they
+are.  Sequences below the first bin or with ``S >= seqlen_kv`` skip nothing.
+Without ``skip_softmax`` the generated kernel and its ABI are identical to the
+plain native-paged variant.
 """
+
+
+@cute.jit
+def skip_softmax_threshold_log2_from_table(skip_softmax_scale_table, seqlen_k):
+    """Per-sequence log2(lambda), lambda = S / seqlen_k, with S the floor-bin
+    lookup of seqlen_k in the flattened [bin_0, S_0, bin_1, S_1, ...] table
+    (bins ascending). Below the first bin, or when S >= seqlen_k (lambda >= 1
+    would pass every tile), returns -2^100 so no tile can win the vote: the
+    sequence runs dense inside the skip kernel. Once per CTA, off the KV loop.
+    Branch-free on purpose: the scf.if form costs 6% in the all-skip bound on
+    GB10 (ptxas -O2 register allocation), the select form none."""
+    num_rows = cute.size(skip_softmax_scale_table) // 2
+    scale = cutlass.Int32(0)
+    for row in cutlass.range(num_rows, unroll=1):
+        if skip_softmax_scale_table[2 * row] <= seqlen_k:
+            scale = skip_softmax_scale_table[2 * row + 1]
+    valid = cutlass.Float32(cutlass.Int32((scale > 0) and (scale < seqlen_k)))
+    threshold_log2 = cute.math.log2(
+        cute.arch.fmax(cutlass.Float32(scale), cutlass.Float32(1.0)), fastmath=True
+    ) - cute.math.log2(cutlass.Float32(seqlen_k), fastmath=True)
+    return threshold_log2 * valid - cutlass.Float32(2.0**100) * (1.0 - valid)
 
 
 class FMHAV2Ampere:
@@ -169,9 +146,8 @@ class FMHAV2Ampere:
         packed_varlen: bool = False,
         skip_rescale: bool = False,
         hybrid_exp2: bool = False,
-        has_sink: bool = False,
-        kv_int8: bool = False,
-        qk_int8: bool = False,
+        skip_softmax: bool = False,
+        software_fp8: bool = False,
     ):
         """Initialize the FMHA-v2 Ampere-floor kernel.
 
@@ -192,29 +168,11 @@ class FMHAV2Ampere:
             line with the upstream xlite-dev/ffpa-attn tuning.
         :param hybrid_exp2: scaffold for FA4-style 75 % MUFU + 25 % polynomial
             exp2 in softmax.  Not validated in this variant; defer.
-        :param has_sink: compile in learned attention sinks (paged context
-            entry ``__call_context_paged_sink__`` only).  Each query head ``h``
-            owns one FP32 logit ``sink[h]`` that joins the softmax denominator
-            as an extra column with no value contribution.  ``False`` (the
-            default) generates exactly the sink-free kernel.
-        :param kv_int8: paged context entry ``__call_context_paged_i8__`` only.
-            The KV pool is INT8 with one static dequantisation scale for K and
-            one for V.  Tiles are staged with 8-byte cp.async and expanded to
-            exact FP16 codes in shared memory (no dense FP16 K/V copy exists);
-            the K scale joins the softmax scale and the V scale multiplies the
-            normalised output, so the result differs from gather + FP16 only by
-            the rounding that gather applied to ``code * scale``.
+        :param skip_softmax: compile the skip-softmax (BLASST) path in: a
+            warp skips softmax + P@V for a KV tile when every one of its rows
+            has ``(tile_max - running_max) * scale < ln(lambda)``.  Adds the
+            runtime ``skip_softmax_scale_table`` to the native-paged ABI.
         """
-        self._kv_int8 = kv_int8
-        # qk_int8 (paged INT8 pool entry ``__call_context_paged_i8qk__``): Q.K^T runs on s8 MMA with INT32
-        # accumulate. Q arrives as per-row INT8 (a 16-bit view with D/2 columns, per-row fp32 scales) and K is
-        # read straight from the pool as the same 16-bit view, so K needs no staging or conversion. P.V stays FP16
-        # (V is staged and expanded as with kv_int8).
-        self._qk_int8 = qk_int8
-        if qk_int8 and not kv_int8:
-            raise ValueError("qk_int8 requires kv_int8")
-        self._kv_vector_bytes = 8 if kv_int8 else 16
-        self._has_sink = has_sink
         self._head_dim = head_dim
         self._m_block_size = m_block_size
         self._n_block_size = n_block_size
@@ -222,9 +180,6 @@ class FMHAV2Ampere:
         # D80 instead of wasting a full extra 32-element slice at D96.  Keep
         # the established 32-element padding for every other variant.
         self._head_dim_padded = 80 if head_dim == 72 else (head_dim + 31) // 32 * 32
-        # Columns (16-bit elements) of a Q or K tile and of the Q head dim as the Q predicate sees it.
-        self._qk_cols = self._head_dim_padded // 2 if qk_int8 else self._head_dim_padded
-        self._q_head_dim = self._head_dim // 2 if qk_int8 else self._head_dim
         # D512 uses two CTAs per logical Q tile. Each CTA repeats QK/softmax
         # but owns only one 256-column V/O slice, keeping the FP32 output
         # accumulator small enough to stay in registers.
@@ -239,6 +194,8 @@ class FMHAV2Ampere:
         # matches the long/ragged reference exactly.
         self._skip_rescale = skip_rescale and head_dim != 72
         self._hybrid_exp2 = hybrid_exp2
+        self._skip_softmax = skip_softmax
+        self._software_fp8 = software_fp8
         self._async_load_cache_mode = (
             cpasync.LoadCacheMode.ALWAYS
             if head_dim == 72
@@ -472,8 +429,13 @@ class FMHAV2Ampere:
             mCuSeqLenK,
             mBlockBegin,
             mBlockEnd,
+            None,
+            cutlass.Int32(0),
             softmax_scale_log2,
             num_kv_heads,
+            None,
+            None,
+            None,
             None,
             None,
             sQ_layout,
@@ -540,9 +502,9 @@ class FMHAV2Ampere:
 
         smem_k_block_size = (
             64
-            if self._qk_cols % 64 == 0
+            if self._head_dim_padded % 64 == 0
             else 32
-            if self._qk_cols % 32 == 0
+            if self._head_dim_padded % 32 == 0
             else 16
         )
         swizzle_bits = 3 if smem_k_block_size == 64 else 2 if smem_k_block_size == 32 else 1
@@ -553,28 +515,16 @@ class FMHAV2Ampere:
         )
         sQ_layout = cute.tile_to_shape(
             sQ_layout_atom,
-            (self._m_block_size, self._qk_cols),
+            (self._m_block_size, self._head_dim_padded),
             (0, 1),
         )
         sKV_layout = cute.tile_to_shape(
             sQ_layout_atom,
-            (self._n_block_size, self._qk_cols),
+            (self._n_block_size, self._head_dim_padded),
             (0, 1),
         )
         sV_layout = sKV_layout
         sO_layout = sQ_layout
-        if cutlass.const_expr(self._qk_int8):
-            # Q and K tiles hold D/2 16-bit columns (INT8 pairs); V and O are full-width FP16.
-            sV_layout = cute.tile_to_shape(
-                sQ_layout_atom,
-                (self._n_block_size, self._head_dim_padded),
-                (0, 1),
-            )
-            sO_layout = cute.tile_to_shape(
-                sQ_layout_atom,
-                (self._m_block_size, self._head_dim_padded),
-                (0, 1),
-            )
         if cutlass.const_expr(self._num_output_blocks == 2):
             sV_layout = cute.tile_to_shape(
                 sQ_layout_atom,
@@ -662,9 +612,14 @@ class FMHAV2Ampere:
             cum_seqlen_k,
             block_begin,
             block_end,
+            None,
+            cutlass.Int32(0),
             softmax_scale_log2,
             num_kv_heads,
             runtime_window,
+            None,
+            None,
+            None,
             None,
             sQ_layout,
             sKV_layout,
@@ -694,11 +649,17 @@ class FMHAV2Ampere:
         attention_scale: cutlass.Float32,
         sm_count: cutlass.Int32,
         stream: cuda.CUstream,
-        sink_tensor: Optional[cute.Tensor] = None,
-        k_scale: Optional[cutlass.Float32] = None,
-        v_scale: Optional[cutlass.Float32] = None,
-        q_scale: Optional[cute.Tensor] = None,
-        k_pool16: Optional[cute.Tensor] = None,
+        attention_sinks: Optional[cute.Tensor],
+        enable_attention_sink: cutlass.Int32,
+        skip_softmax_scale_table: Optional[cute.Tensor] = None,
+        skip_softmax_count: Optional[cute.Tensor] = None,
+        total_softmax_count: Optional[cute.Tensor] = None,
+        scale_k: Optional[cutlass.Float32] = None,
+        scale_v: Optional[cutlass.Float32] = None,
+        action_pool: Optional[cute.Tensor] = None,
+        action_pages: Optional[cute.Tensor] = None,
+        block_begin: Optional[cute.Tensor] = None,
+        block_end: Optional[cute.Tensor] = None,
     ):
         """Launch FMHA-v2 directly against Edge-LLM's paged NHD KV cache.
 
@@ -710,65 +671,49 @@ class FMHAV2Ampere:
 
         ``cum_seqlen_q`` and ``cum_seqlen_k`` carry the actual per-batch
         logical lengths. The page size is fixed at 128 tokens. ``Bc`` must
-        divide 128 so each K/V tile remains within one physical page.
+        divide 128 so each K/V tile remains within one physical page. For
+        non-causal mode, every valid query row attends to all valid paged KV rows
+        in its sequence; partial pages are bounded by ``cum_seqlen_k``.
 
-        ``sink_tensor`` is the optional ``(H_q,)`` FP32 learned-sink logit
-        vector; it must be given exactly when the kernel was built with
-        ``has_sink=True``.
+        ``skip_softmax_scale_table`` is the skip-softmax variants' Int32[2N]
+        ``(seqlen_bin, S)`` table; the kernel looks up S by each sequence's
+        ``cum_seqlen_k`` length (actual here, unlike the optimized kernel's
+        padded primary) and derives lambda = S / seqlen_kv.  The two Int32[1]
+        counters are self-test instrumentation only.
         """
-        if cutlass.const_expr((sink_tensor is not None) != self._has_sink):
-            raise TypeError(
-                "FMHA-v2 paged attention: sink_tensor must be provided if and "
-                "only if the kernel is built with has_sink=True"
-            )
         if cutlass.const_expr(
             q_tensor.element_type != cutlass.Float16
+            or kv_cache_pool.element_type not in (cutlass.Float16, cutlass.Float8E4M3FN)
             or o_tensor.element_type != cutlass.Float16
-            or kv_cache_pool.element_type
-            != (cutlass.Int8 if self._kv_int8 else cutlass.Float16)
         ):
-            raise TypeError(
-                "FMHA-v2 paged attention requires Float16 Q and O and an "
-                "FP16 (or, with kv_int8, INT8) K/V pool"
-            )
+            raise TypeError("FMHA-v2 paged attention requires Float16 Q/O and Float16 or Float8E4M3FN KV")
+        if cutlass.const_expr((block_begin is None) != (block_end is None)):
+            raise TypeError("Vision-block attention requires both range tensors")
+        if cutlass.const_expr(block_begin is not None):
+            if cutlass.const_expr(not self._packed_varlen or not self._is_causal
+                                 or self._head_dim not in (256, 512)):
+                raise TypeError("Paged vision-block attention requires packed causal D256 or D512")
         if cutlass.const_expr(
-            self._qk_int8 and (q_scale is None or k_pool16 is None or k_pool16.element_type != cutlass.Float16)
+            (skip_softmax_scale_table is not None) != self._skip_softmax
         ):
             raise TypeError(
-                "FMHA-v2 INT8 Q.K^T paged attention needs the per-row Q scales and the pool's 16-bit K view"
+                "pass skip_softmax_scale_table iff the class was built with skip_softmax"
             )
-        if cutlass.const_expr((q_scale is not None) != self._qk_int8):
-            raise TypeError("FMHA-v2 paged attention: q_scale/k_pool16 belong to qk_int8 only")
-        if cutlass.const_expr(
-            self._kv_int8
-            and (
-                k_scale is None
-                or v_scale is None
-                or self._num_output_blocks != 1
-                or self._has_sink
-                or self._packed_varlen
-            )
-        ):
+        if cutlass.const_expr(128 % self._n_block_size != 0):
             raise TypeError(
-                "FMHA-v2 INT8 paged attention needs k/v scales and a single "
-                "output block (head_dim <= 256), no sink, no packed varlen"
+                "FMHA-v2 paged attention requires a 128-token page and Bc "
+                "that divides 128"
             )
-        if cutlass.const_expr((k_scale is not None) != self._kv_int8):
-            raise TypeError("FMHA-v2 paged attention: scales belong to kv_int8 only")
-        if cutlass.const_expr(
-            not self._is_causal or 128 % self._n_block_size != 0
-        ):
-            raise TypeError(
-                "FMHA-v2 paged attention requires causal Q/O, a 128-token "
-                "page, and Bc that divides 128"
-            )
+        if cutlass.const_expr(kv_cache_pool.element_type == cutlass.Float8E4M3FN):
+            if cutlass.const_expr(self._head_dim != 128 or self._is_causal or scale_k is None or scale_v is None):
+                raise TypeError("FP8 paged KV requires d128 non-causal attention and K/V dequantization scales")
         self._dtype = q_tensor.element_type
 
         smem_k_block_size = (
             64
-            if self._qk_cols % 64 == 0
+            if self._head_dim_padded % 64 == 0
             else 32
-            if self._qk_cols % 32 == 0
+            if self._head_dim_padded % 32 == 0
             else 16
         )
         swizzle_bits = 3 if smem_k_block_size == 64 else 2 if smem_k_block_size == 32 else 1
@@ -779,28 +724,16 @@ class FMHAV2Ampere:
         )
         sQ_layout = cute.tile_to_shape(
             sQ_layout_atom,
-            (self._m_block_size, self._qk_cols),
+            (self._m_block_size, self._head_dim_padded),
             (0, 1),
         )
         sKV_layout = cute.tile_to_shape(
             sQ_layout_atom,
-            (self._n_block_size, self._qk_cols),
+            (self._n_block_size, self._head_dim_padded),
             (0, 1),
         )
         sV_layout = sKV_layout
         sO_layout = sQ_layout
-        if cutlass.const_expr(self._qk_int8):
-            # Q and K tiles hold D/2 16-bit columns (INT8 pairs); V and O are full-width FP16.
-            sV_layout = cute.tile_to_shape(
-                sQ_layout_atom,
-                (self._n_block_size, self._head_dim_padded),
-                (0, 1),
-            )
-            sO_layout = cute.tile_to_shape(
-                sQ_layout_atom,
-                (self._m_block_size, self._head_dim_padded),
-                (0, 1),
-            )
         if cutlass.const_expr(self._num_output_blocks == 2):
             sV_layout = cute.tile_to_shape(
                 sQ_layout_atom,
@@ -813,10 +746,6 @@ class FMHAV2Ampere:
                 (0, 1),
             )
 
-        kq_elems = (
-            self._n_block_size * self._head_dim_padded if self._kv_int8 else 16
-        )
-
         @cute.struct
         class SharedStorage:
             sQ: cute.struct.Align[
@@ -827,12 +756,6 @@ class FMHAV2Ampere:
             ]
             sV: cute.struct.Align[
                 cute.struct.MemRange[self._dtype, cute.cosize(sV_layout)], 1024
-            ]
-            # INT8 staging for one K or V tile; a single buffer is enough
-            # because every thread consumes its own staged bytes before it
-            # issues the next load (see _dequant_kv_tile).
-            sKq: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Int8, kq_elems], 1024
             ]
 
         universal_copy_bits = 128
@@ -859,48 +782,11 @@ class FMHAV2Ampere:
         gmem_tiled_copy_O = cute.make_tiled_copy_tv(
             atom_universal_copy, tQKV_layout, vQKV_layout
         )
-        # INT8 K/V: the same thread tiling with one 8-byte vector per thread,
-        # so every thread stages exactly the 8 columns it later expands. The
-        # 8-byte cp.async needs the L1-allocating (.ca) cache mode.
-        gmem_tiled_copy_KV8 = None
-        gmem_tiled_copy_DQ = None
-        sKq_layout = None
-        if cutlass.const_expr(self._kv_int8):
-            atom_async_copy_i8 = cute.make_copy_atom(
-                cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.ALWAYS),
-                cutlass.Int8,
-                num_bits_per_copy=64,
-            )
-            # One warp spans one full 256-byte row: 32 threads x 8 bytes. The
-            # global read is a single coalesced segment and the shared-memory
-            # staging accesses are bank-conflict free.
-            row_threads = self._head_dim_padded // 8
-            tKV8_layout = cute.make_layout(
-                (self._num_threads // row_threads, row_threads),
-                stride=(row_threads, 1),
-            )
-            gmem_tiled_copy_KV8 = cute.make_tiled_copy_tv(
-                atom_async_copy_i8, tKV8_layout, cute.make_layout((1, 8))
-            )
-            gmem_tiled_copy_DQ = cute.make_tiled_copy_tv(
-                atom_universal_copy, tKV8_layout, vQKV_layout
-            )
-            sKq_layout = cute.make_layout(
-                (self._n_block_size, self._head_dim_padded),
-                stride=(self._head_dim_padded, 1),
-            )
         tiled_mma = cute.make_tiled_mma(
             warp.MmaF16BF16Op(self._dtype, cutlass.Float32, (16, 8, 16)),
             (self._num_threads // 32, 1, 1),
             permutation_mnk=(self._num_threads // 32 * 16, 16, 16),
         )
-        tiled_mma_i8 = None
-        if cutlass.const_expr(self._qk_int8):
-            tiled_mma_i8 = cute.make_tiled_mma(
-                _MmaI8Op(),
-                (self._num_threads // 32, 1, 1),
-                permutation_mnk=(self._num_threads // 32 * 16, 16, 32),
-            )
 
         if cutlass.const_expr(self._packed_varlen):
             grid_m = cute.ceil_div(max_seqlen_q, self._m_block_size)
@@ -924,12 +810,7 @@ class FMHAV2Ampere:
                 cute.size(q_tensor.shape[0]),
             )
         log2_e = 1.4426950408889634074
-        if cutlass.const_expr(self._kv_int8):
-            # S = Q . (k_scale * code)^T = k_scale * (Q . code^T): the exact
-            # INT8 codes feed the MMA and k_scale joins the softmax scale.
-            softmax_scale_log2 = (attention_scale * k_scale) * log2_e
-        else:
-            softmax_scale_log2 = attention_scale * log2_e
+        softmax_scale_log2 = attention_scale * log2_e
         _ = sm_count
         runtime_window = (
             window_size_left
@@ -946,12 +827,17 @@ class FMHAV2Ampere:
             o_tensor,
             cum_seqlen_q,
             cum_seqlen_k,
-            None,
-            None,
+            block_begin,
+            block_end,
+            attention_sinks,
+            enable_attention_sink,
             softmax_scale_log2,
             kv_cache_pool.shape[1],
             runtime_window,
             max_seqlen_q,
+            skip_softmax_scale_table,
+            skip_softmax_count,
+            total_softmax_count,
             sQ_layout,
             sKV_layout,
             sV_layout,
@@ -960,14 +846,10 @@ class FMHAV2Ampere:
             gmem_tiled_copy_O,
             tiled_mma,
             SharedStorage,
-            sink_tensor,
-            gmem_tiled_copy_KV8,
-            sKq_layout,
-            v_scale,
-            gmem_tiled_copy_DQ,
-            q_scale,
-            k_pool16,
-            tiled_mma_i8,
+            scale_k,
+            scale_v,
+            action_pool,
+            action_pages,
         ).launch(
             grid=grid_dim,
             block=[self._num_threads, 1, 1],
@@ -1000,10 +882,31 @@ class FMHAV2Ampere:
             attention_scale,
             sm_count,
             stream,
+            None,
+            cutlass.Int32(0),
         )
 
     @cute.jit
-    def __call_context_paged_i8__(
+    def __call_context_paged_two_pool__(
+        self, q_tensor: cute.Tensor, kv_cache_pool: cute.Tensor,
+        kv_cache_page_list: cute.Tensor, o_tensor: cute.Tensor,
+        cum_seqlen_q: cute.Tensor, cum_seqlen_k: cute.Tensor,
+        window_size_left: cutlass.Int32, attention_scale: cutlass.Float32,
+        sm_count: cutlass.Int32, stream: cuda.CUstream,
+        scale_k: cutlass.Float32, scale_v: cutlass.Float32,
+        action_pool: cute.Tensor, action_pages: cute.Tensor,
+    ):
+        self._launch_context_paged(
+            q_tensor, kv_cache_pool, kv_cache_page_list, o_tensor,
+            cum_seqlen_q, cum_seqlen_k, None, window_size_left,
+            attention_scale, sm_count, stream,
+            attention_sinks=None, enable_attention_sink=cutlass.Int32(0),
+            scale_k=scale_k, scale_v=scale_v,
+            action_pool=action_pool, action_pages=action_pages,
+        )
+
+    @cute.jit
+    def __call_context_paged_skipsoftmax__(
         self,
         q_tensor: cute.Tensor,
         kv_cache_pool: cute.Tensor,
@@ -1013,15 +916,15 @@ class FMHAV2Ampere:
         cum_seqlen_k: cute.Tensor,
         window_size_left: cutlass.Int32,
         attention_scale: cutlass.Float32,
-        k_scale: cutlass.Float32,
-        v_scale: cutlass.Float32,
         sm_count: cutlass.Int32,
         stream: cuda.CUstream,
+        skip_softmax_scale_table: cute.Tensor,
     ):
-        """Paged causal context attention over an INT8 pool (``kv_int8=True``).
-
-        ``k_scale``/``v_scale`` are the pool's static quant-to-original scales.
-        """
+        """Native-paged ABI plus the trailing Int32[2N] skip-softmax scale table
+        (after ``stream``, as in the optimized ``fmha_d*_skipsoftmax_paged`` ABI,
+        which additionally takes actual KV lengths — redundant here, see
+        ``_launch_context_paged``). This is the ABI of the shipped causal paged
+        kernels; a table that yields no S (e.g. the row [0, 0]) runs dense."""
         self._launch_context_paged(
             q_tensor,
             kv_cache_pool,
@@ -1035,34 +938,29 @@ class FMHAV2Ampere:
             sm_count,
             stream,
             None,
-            k_scale,
-            v_scale,
+            cutlass.Int32(0),
+            skip_softmax_scale_table,
         )
 
     @cute.jit
-    def __call_context_paged_i8qk__(
+    def __call_context_paged_skipsoftmax_verify__(
         self,
         q_tensor: cute.Tensor,
-        q_scale: cute.Tensor,
         kv_cache_pool: cute.Tensor,
-        k_pool16: cute.Tensor,
         kv_cache_page_list: cute.Tensor,
         o_tensor: cute.Tensor,
         cum_seqlen_q: cute.Tensor,
         cum_seqlen_k: cute.Tensor,
         window_size_left: cutlass.Int32,
         attention_scale: cutlass.Float32,
-        k_scale: cutlass.Float32,
-        v_scale: cutlass.Float32,
         sm_count: cutlass.Int32,
         stream: cuda.CUstream,
+        skip_softmax_scale_table: cute.Tensor,
+        skip_softmax_count: cute.Tensor,
+        total_softmax_count: cute.Tensor,
     ):
-        """Paged causal context attention with Q.K^T on INT8 MMA (``kv_int8=True, qk_int8=True``).
-
-        ``q_tensor`` is INT8 Q viewed as 16-bit, ``(B, S, Hq, D/2)``; ``q_scale`` ``(B, Hq, S)`` fp32 per-row
-        scales (amax / 127). ``kv_cache_pool`` is the INT8 pool (V is read from it) and ``k_pool16`` the same
-        memory as a 16-bit ``(2P, Hkv, 128, D/2)`` view (K is read from it).
-        """
+        """Self-test only: the skip-softmax ABI plus (skipped, visited) warp-tile
+        counters. Not exported."""
         self._launch_context_paged(
             q_tensor,
             kv_cache_pool,
@@ -1076,46 +974,10 @@ class FMHAV2Ampere:
             sm_count,
             stream,
             None,
-            k_scale,
-            v_scale,
-            q_scale,
-            k_pool16,
-        )
-
-    @cute.jit
-    def __call_context_paged_sink__(
-        self,
-        q_tensor: cute.Tensor,
-        kv_cache_pool: cute.Tensor,
-        kv_cache_page_list: cute.Tensor,
-        o_tensor: cute.Tensor,
-        cum_seqlen_q: cute.Tensor,
-        cum_seqlen_k: cute.Tensor,
-        sink_tensor: cute.Tensor,
-        window_size_left: cutlass.Int32,
-        attention_scale: cutlass.Float32,
-        sm_count: cutlass.Int32,
-        stream: cuda.CUstream,
-    ):
-        """Paged context entry with learned attention sinks (``has_sink=True``).
-
-        Same as ``__call_context_paged__`` plus ``sink_tensor``, a contiguous
-        ``(H_q,)`` FP32 vector of per-query-head sink logits in scaled-logit
-        space (used raw; not multiplied by ``attention_scale``).
-        """
-        self._launch_context_paged(
-            q_tensor,
-            kv_cache_pool,
-            kv_cache_page_list,
-            o_tensor,
-            cum_seqlen_q,
-            cum_seqlen_k,
-            None,
-            window_size_left,
-            attention_scale,
-            sm_count,
-            stream,
-            sink_tensor,
+            cutlass.Int32(0),
+            skip_softmax_scale_table,
+            skip_softmax_count,
+            total_softmax_count,
         )
 
     @cute.jit
@@ -1127,6 +989,8 @@ class FMHAV2Ampere:
         o_tensor: cute.Tensor,
         cum_seqlen_q: cute.Tensor,
         cum_seqlen_k: cute.Tensor,
+        attention_sinks: cute.Tensor,
+        enable_attention_sink: cutlass.Int32,
         max_seqlen_q: cutlass.Int32,
         window_size_left: cutlass.Int32,
         attention_scale: cutlass.Float32,
@@ -1145,6 +1009,45 @@ class FMHAV2Ampere:
             attention_scale,
             sm_count,
             stream,
+            attention_sinks=attention_sinks,
+            enable_attention_sink=enable_attention_sink,
+        )
+
+    @cute.jit
+    def __call_context_paged_ragged_vision__(
+        self,
+        q_tensor: cute.Tensor,
+        kv_cache_pool: cute.Tensor,
+        kv_cache_page_list: cute.Tensor,
+        o_tensor: cute.Tensor,
+        cum_seqlen_q: cute.Tensor,
+        cum_seqlen_k: cute.Tensor,
+        attention_sinks: cute.Tensor,
+        enable_attention_sink: cutlass.Int32,
+        max_seqlen_q: cutlass.Int32,
+        window_size_left: cutlass.Int32,
+        attention_scale: cutlass.Float32,
+        sm_count: cutlass.Int32,
+        stream: cuda.CUstream,
+        block_begin: cute.Tensor,
+        block_end: cute.Tensor,
+    ):
+        self._launch_context_paged(
+            q_tensor,
+            kv_cache_pool,
+            kv_cache_page_list,
+            o_tensor,
+            cum_seqlen_q,
+            cum_seqlen_k,
+            max_seqlen_q,
+            window_size_left,
+            attention_scale,
+            sm_count,
+            stream,
+            attention_sinks=attention_sinks,
+            enable_attention_sink=enable_attention_sink,
+            block_begin=block_begin,
+            block_end=block_end,
         )
 
     @cute.jit
@@ -1292,10 +1195,15 @@ class FMHAV2Ampere:
             cu_seqlens,
             None,
             None,
+            None,
+            cutlass.Int32(0),
             scale_softmax_log2,
             k_tensor.shape[1],
             None,
             max_seqlen,
+            None,
+            None,
+            None,
             sQ_layout,
             sKV_layout,
             sV_layout,
@@ -1324,10 +1232,15 @@ class FMHAV2Ampere:
         mCuSeqLenK: cute.Tensor,
         mBlockBegin: Optional[cute.Tensor],
         mBlockEnd: Optional[cute.Tensor],
+        mAttentionSinks: Optional[cute.Tensor],
+        enable_attention_sink: cutlass.Int32,
         softmax_scale_log2: cutlass.Float32,
         num_kv_heads: cutlass.Int32,
         window_size_left: Optional[cutlass.Int32],
         max_seqlen: Optional[cutlass.Int32],
+        skip_softmax_scale_table: Optional[cute.Tensor],
+        skip_softmax_count: Optional[cute.Tensor],
+        total_softmax_count: Optional[cute.Tensor],
         sQ_layout: cute.ComposedLayout,
         sKV_layout: cute.ComposedLayout,
         sV_layout: cute.ComposedLayout,
@@ -1336,14 +1249,10 @@ class FMHAV2Ampere:
         gmem_tiled_copy_O: cute.TiledCopy,
         tiled_mma: cute.TiledMma,
         SharedStorage: cutlass.Constexpr,
-        mSink: Optional[cute.Tensor] = None,
-        gmem_tiled_copy_KV8: Optional[cute.TiledCopy] = None,
-        sKq_layout: Optional[cute.Layout] = None,
-        kv_scale_v: Optional[cutlass.Float32] = None,
-        gmem_tiled_copy_DQ: Optional[cute.TiledCopy] = None,
-        mQs: Optional[cute.Tensor] = None,
-        mPagedK16: Optional[cute.Tensor] = None,
-        tiled_mma_i8: Optional[cute.TiledMma] = None,
+        scale_k: Optional[cutlass.Float32] = None,
+        scale_v: Optional[cutlass.Float32] = None,
+        action_pool: Optional[cute.Tensor] = None,
+        action_pages: Optional[cute.Tensor] = None,
     ):
         """FA2 kernel body: prologue cp.async Q/K, KV outer loop in reverse,
         ``compute_one_n_block`` for BMM1 → softmax_rescale → BMM2.  Epilogue
@@ -1382,7 +1291,23 @@ class FMHAV2Ampere:
         if cutlass.const_expr(mCuSeqLenQ is not None):
             seqlen_q_b = mCuSeqLenQ[batch_size + 1] - mCuSeqLenQ[batch_size]
         seqlen_k_b = mCuSeqLenK[batch_size + 1] - mCuSeqLenK[batch_size]
+        prefix_length = None
+        action_base = None
+        if cutlass.const_expr(action_pool is not None):
+            prefix_length = seqlen_k_b - seqlen_q_b
+            action_base = cute.ceil_div(prefix_length, self._n_block_size) * self._n_block_size
+            seqlen_k_b = action_base + seqlen_q_b
         offset_b = seqlen_k_b - seqlen_q_b
+        q_start = cutlass.Int32(0)
+        if cutlass.const_expr(self._packed_varlen):
+            q_start = mCuSeqLenQ[batch_size]
+        # Skip-softmax: per-sequence lambda = S(seqlen_kv) / seqlen_kv, so
+        # mixed-length batches each get their calibrated threshold.
+        skip_softmax_threshold_log2 = None
+        if cutlass.const_expr(skip_softmax_scale_table is not None):
+            skip_softmax_threshold_log2 = skip_softmax_threshold_log2_from_table(
+                skip_softmax_scale_table, seqlen_k_b
+            )
 
         n_block_max = cute.ceil_div(seqlen_k_b, self._n_block_size)
         if self._is_causal:
@@ -1413,7 +1338,7 @@ class FMHAV2Ampere:
         # A block that crosses the upper Q-tile edge is the only interval that
         # can exceed the tile's causal bound, so its endpoint row supplies the
         # extension.  The extra tiles always take the masked path.  With no
-        # block at that edge (blockEnd == -1), the extension is zero and the
+        # block at that edge (blockEnd < 0), the extension is zero and the
         # traversal matches the plain causal kernel.
         n_block_max_causal = n_block_max
         extra_mask_steps = 0
@@ -1431,13 +1356,20 @@ class FMHAV2Ampere:
                 # the tile are already covered by those endpoint rows'
                 # analytic attention span.  Sampling the two endpoints avoids
                 # a redundant Br-element global scan in every CTA thread.
-                block_begin_first = mBlockBegin[batch_size, row_lo]
-                block_end_first = mBlockEnd[batch_size, row_lo]
+                if cutlass.const_expr(self._packed_varlen):
+                    block_begin_first = mBlockBegin[q_start + row_lo]
+                    block_end_first = mBlockEnd[q_start + row_lo]
+                else:
+                    block_begin_first = mBlockBegin[batch_size, row_lo]
+                    block_end_first = mBlockEnd[batch_size, row_lo]
                 if block_begin_first <= block_end_first:
                     block_begin_tile_min = cutlass.min(
                         block_begin_tile_min, cutlass.max(block_begin_first, 0)
                     )
-                block_end_tile_max = mBlockEnd[batch_size, row_hi - 1]
+                if cutlass.const_expr(self._packed_varlen):
+                    block_end_tile_max = mBlockEnd[q_start + row_hi - 1]
+                else:
+                    block_end_tile_max = mBlockEnd[batch_size, row_hi - 1]
             n_block_ext = cutlass.min(
                 cute.ceil_div(block_end_tile_max + 1, self._n_block_size),
                 cute.ceil_div(seqlen_k_b, self._n_block_size),
@@ -1452,7 +1384,7 @@ class FMHAV2Ampere:
         # nearly full-causal work.  Start at the tile containing the earliest
         # sliding-window key instead.  A vision-block interval is OR-ed with
         # the sliding/causal interval, so include its earliest valid begin as
-        # well; the -1/-1 text-row sentinel does not lower the bound.
+        # well; the -1/-2 text-row sentinel does not lower the bound.
         n_block_min = cutlass.Int32(0)
         if cutlass.const_expr(self._use_sliding_window):
             first_query_row = m_block * self._m_block_size
@@ -1505,18 +1437,16 @@ class FMHAV2Ampere:
         else:
             gQ = cute.local_tile(
                 mQ[batch_size, None, num_head, None],
-                (self._m_block_size, self._qk_cols),
+                (self._m_block_size, self._head_dim_padded),
                 (m_block, 0),
             )
         kv_capacity = 0
         kv_head_dim = 0
-        kv_head_dim_k = 0
         if cutlass.const_expr(mPagedKV is not None):
             kv_capacity = mPageList.shape[2] * 128
+            if cutlass.const_expr(action_pool is not None):
+                kv_capacity += action_pages.shape[2] * 128
             kv_head_dim = mPagedKV.shape[3]
-            kv_head_dim_k = kv_head_dim
-            if cutlass.const_expr(self._qk_int8):
-                kv_head_dim_k = mPagedK16.shape[3]
         elif cutlass.const_expr(mKV is not None):
             kv_capacity = mKV.shape[3]
             kv_head_dim = mKV.shape[4]
@@ -1594,11 +1524,6 @@ class FMHAV2Ampere:
         # ///////////////////////////////////////////////////////////////////////////////
         # Get shared memory buffer
         # ///////////////////////////////////////////////////////////////////////////////
-        # K is read from the 16-bit view of the pool in the INT8-QK kernel, from the pool itself otherwise.
-        mPagedK = mPagedKV
-        if cutlass.const_expr(self._qk_int8):
-            mPagedK = mPagedK16
-
         smem = cutlass.utils.SmemAllocator()
 
         storage = smem.allocate(SharedStorage)
@@ -1626,37 +1551,6 @@ class FMHAV2Ampere:
             tVgV = gmem_thr_copy_QKV.partition_S(gV)
         tKsK = gmem_thr_copy_QKV.partition_D(sK)
         tVsV = gmem_thr_copy_QKV.partition_D(sV)
-        # K/V global->shared copies go through ``gmem_tiled_copy_KV`` into the
-        # destination ``tKdst``/``tVdst``: the FP16 tiles themselves, or for an
-        # INT8 pool the staging buffer that _dequant_kv_tile expands.
-        gmem_tiled_copy_KV = gmem_tiled_copy_QKV
-        gmem_thr_copy_KV = gmem_thr_copy_QKV
-        tKdst = tKsK
-        tVdst = tVsV
-        # tKz/tVz: this thread's view of the FP16 tiles in the same thread
-        # mapping as the global copy; used to zero-fill and to expand INT8.
-        tKz = tKsK
-        tVz = tVsV
-        # K copy mapping: the INT8 path stages K like V; the INT8-QK path reads K as 16-bit pairs with the
-        # ordinary FP16 mapping straight into the K tile.
-        gmem_tiled_copy_K = gmem_tiled_copy_KV
-        gmem_thr_copy_K = gmem_thr_copy_KV
-        if cutlass.const_expr(self._kv_int8):
-            sKq = storage.sKq.get_tensor(sKq_layout)
-            gmem_tiled_copy_KV = gmem_tiled_copy_KV8
-            gmem_thr_copy_KV = gmem_tiled_copy_KV8.get_slice(tidx)
-            tKdst = gmem_thr_copy_KV.partition_D(sKq)
-            tVdst = tKdst
-            dq_thr_copy = gmem_tiled_copy_DQ.get_slice(tidx)
-            tKz = dq_thr_copy.partition_D(sK)
-            tVz = dq_thr_copy.partition_D(sV)
-            gmem_tiled_copy_K = gmem_tiled_copy_KV
-            gmem_thr_copy_K = gmem_thr_copy_KV
-            if cutlass.const_expr(self._qk_int8):
-                gmem_tiled_copy_K = gmem_tiled_copy_QKV
-                gmem_thr_copy_K = gmem_thr_copy_QKV
-                tKdst = tKsK
-                tKz = tKsK
 
         # ///////////////////////////////////////////////////////////////////////////////
         # Tile MMA compute thread partitions and allocate accumulators
@@ -1705,16 +1599,13 @@ class FMHAV2Ampere:
         # Predicate: mark indices that need to copy when problem_shape isn't a
         # multiple of tile_shape.
         # ///////////////////////////////////////////////////////////////////////////////
-        if cutlass.const_expr(not self._qk_int8):
-            # Dense and packed layouts do not set it above; K has V's column count unless Q.K^T runs on INT8.
-            kv_head_dim_k = kv_head_dim
-        mcQ = cute.make_identity_tensor((1, q_extent, 1, self._q_head_dim))
+        mcQ = cute.make_identity_tensor((1, q_extent, 1, self._head_dim))
         # Use a synthetic rank-4 identity tensor for K/V coordinates so the
         # predicate logic is shared by the BSND and packed-varlen paths.
         mcKV = cute.make_identity_tensor((1, kv_capacity, 1, kv_head_dim))
         cQ = cute.local_tile(
             mcQ[0, None, 0, None],
-            (self._m_block_size, self._qk_cols),
+            (self._m_block_size, self._head_dim_padded),
             (m_block, 0),
         )
         cKV = cute.local_tile(
@@ -1724,19 +1615,8 @@ class FMHAV2Ampere:
         )
 
         tQcQ = gmem_thr_copy_QKV.partition_S(cQ)
-        tKVcKV = gmem_thr_copy_KV.partition_S(cKV)
+        tKVcKV = gmem_thr_copy_QKV.partition_S(cKV)
         tVcV = tKVcKV
-        # K coordinates follow the K copy mapping and K's own column count (they differ from V's only in the
-        # INT8-QK kernel, where K is a 16-bit view of D/2 columns).
-        tKcK = tKVcKV
-        if cutlass.const_expr(self._qk_int8):
-            mcK = cute.make_identity_tensor((1, kv_capacity, 1, kv_head_dim_k))
-            cK = cute.local_tile(
-                mcK[0, None, 0, None],
-                (self._n_block_size, self._qk_cols),
-                (n_block, 0),
-            )
-            tKcK = gmem_thr_copy_K.partition_S(cK)
         if cutlass.const_expr(self._num_output_blocks == 2):
             cV = cute.local_tile(
                 mcKV[0, None, 0, None],
@@ -1760,43 +1640,25 @@ class FMHAV2Ampere:
         tKVpKV = cute.make_rmem_tensor(
             cute.make_layout(
                 (
-                    tKdst.shape[0][1],
-                    cute.size(tKdst, mode=[1]),
-                    cute.size(tKdst, mode=[2]),
+                    tKsK.shape[0][1],
+                    cute.size(tKsK, mode=[1]),
+                    cute.size(tKsK, mode=[2]),
                 ),
-                stride=(cute.size(tKdst, mode=[2]), 0, 1),
+                stride=(cute.size(tKsK, mode=[2]), 0, 1),
             ),
             cutlass.Boolean,
         )
         for rest_v in cutlass.range_constexpr(tQpQ.shape[0]):
             for rest_k in cutlass.range_constexpr(tQpQ.shape[2]):
                 tQpQ[rest_v, 0, rest_k] = cute.elem_less(
-                    tQcQ[(0, rest_v), 0, rest_k][3], self._q_head_dim
+                    tQcQ[(0, rest_v), 0, rest_k][3], self._head_dim
                 )
         for rest_v in cutlass.range_constexpr(tKVpKV.shape[0]):
             for rest_k in cutlass.range_constexpr(tKVpKV.shape[2]):
                 tKVpKV[rest_v, 0, rest_k] = cute.elem_less(
-                    tKcK[(0, rest_v), 0, rest_k][3], kv_head_dim_k
+                    tKVcKV[(0, rest_v), 0, rest_k][3], kv_head_dim
                 )
         tVpV = tKVpKV
-        if cutlass.const_expr(self._qk_int8):
-            # V keeps the byte-staging mapping, whose predicate shape differs from K's.
-            tVpV = cute.make_rmem_tensor(
-                cute.make_layout(
-                    (
-                        tVdst.shape[0][1],
-                        cute.size(tVdst, mode=[1]),
-                        cute.size(tVdst, mode=[2]),
-                    ),
-                    stride=(cute.size(tVdst, mode=[2]), 0, 1),
-                ),
-                cutlass.Boolean,
-            )
-            for rest_v in cutlass.range_constexpr(tVpV.shape[0]):
-                for rest_k in cutlass.range_constexpr(tVpV.shape[2]):
-                    tVpV[rest_v, 0, rest_k] = cute.elem_less(
-                        tVcV[(0, rest_v), 0, rest_k][3], kv_head_dim
-                    )
         if cutlass.const_expr(self._num_output_blocks == 2):
             tVpV = cute.make_rmem_tensor(
                 cute.make_layout(
@@ -1843,28 +1705,31 @@ class FMHAV2Ampere:
         # logical bound is applied here and in the first V load below; interior
         # blocks are entirely below seqlen_k_b and keep the fast full copies.
         if n_block >= 0:
-            if cutlass.const_expr(mPagedKV is not None):
+            if cutlass.const_expr(action_pool is not None):
+                self._copy_paged_two_pool_tile(
+                    mPagedKV, mPageList, action_pool, action_pages,
+                    batch_size, num_head_kv, 0, n_block, prefix_length,
+                    action_base, seqlen_q_b, gmem_thr_copy_QKV,
+                    gmem_tiled_copy_QKV, tKsK, tKVpKV, scale_k,
+                )
+            elif cutlass.const_expr(mPagedKV is not None):
                 tPagedK = self._paged_partition(
-                    mPagedK,
+                    mPagedKV,
                     mPageList,
                     batch_size,
                     num_head_kv,
                     0,
                     n_block,
-                    gmem_thr_copy_K,
-                    self._qk_cols,
-                    16 if self._qk_int8 else 0,
+                    gmem_thr_copy_QKV,
                 )
-                for n in cutlass.range_constexpr(cute.size(tKdst.shape[1])):
-                    if cute.elem_less(tKcK[0, n, 0][1], seqlen_k_b):
-                        cute.copy(
-                            gmem_tiled_copy_K,
-                            tPagedK[None, n, None],
-                            tKdst[None, n, None],
-                            pred=tKVpKV[None, n, None],
+                for n in cutlass.range_constexpr(cute.size(tKsK.shape[1])):
+                    if cute.elem_less(tKVcKV[0, n, 0][1], seqlen_k_b):
+                        self._copy_paged_kv(
+                            gmem_tiled_copy_QKV, tPagedK[None, n, None],
+                            tKsK[None, n, None], tKVpKV[None, n, None], scale_k,
                         )
                     else:
-                        tKz[None, n, None].fill(0)
+                        tKsK[None, n, None].fill(0)
             else:
                 for n in cutlass.range_constexpr(cute.size(tKsK.shape[1])):
                     if cute.elem_less(tKVcKV[0, n, 0][1], seqlen_k_b):
@@ -1890,25 +1755,18 @@ class FMHAV2Ampere:
         )
         row_max.fill(-cutlass.Float32.inf)
         row_sum.fill(0.0)
-
-        # INT8 Q.K^T: per-row dequantisation scale q_scale[row] * softmax_scale_log2 (the K scale is already inside
-        # softmax_scale_log2); rows at or past the query length get 0. The softmax then runs with scale 1.
-        row_scale = None
-        softmax_scale_eff = softmax_scale_log2
-        if cutlass.const_expr(self._qk_int8):
-            tScS = thr_mma.partition_C(
-                cute.make_identity_tensor((self._m_block_size, self._n_block_size))
-            )
-            tScS_mn = self._make_acc_tensor_mn_view(tScS)
-            row_scale = cute.make_rmem_tensor(
-                (cute.size(tScS_mn, mode=[0]),), cutlass.Float32
-            )
-            for r in cutlass.range_constexpr(cute.size(row_scale)):
-                row = m_block * self._m_block_size + tScS_mn[r, 0][0]
-                row_scale[r] = 0.0
-                if row < seqlen_q_b:
-                    row_scale[r] = mQs[batch_size, num_head, row] * softmax_scale_log2
-            softmax_scale_eff = cutlass.Float32(1.0)
+        if cutlass.const_expr(mAttentionSinks is not None):
+            if enable_attention_sink != 0:
+                # Online softmax stores raw QK scores; convert the natural-log sink to that scale.
+                sink_score = (
+                    mAttentionSinks[num_head]
+                    / softmax_scale_log2
+                    * 1.4426950408889634
+                )
+                row_max.fill(sink_score)
+                # row_sum is reduced across four lanes, so seed one lane per quad.
+                if cute.arch.lane_idx() % 4 == 0:
+                    row_sum.fill(1.0)
 
         basic_params = SimpleNamespace(
             m_block=m_block,
@@ -1918,7 +1776,10 @@ class FMHAV2Ampere:
             num_head=num_head,
             seqlen_q_b=seqlen_q_b,
             seqlen_k_b=seqlen_k_b,
+            prefix_length=prefix_length,
+            action_base=action_base,
             offset_b=offset_b,
+            q_start=q_start,
             mBlockBegin=mBlockBegin,
             mBlockEnd=mBlockEnd,
             kv_capacity=kv_capacity,
@@ -1934,10 +1795,12 @@ class FMHAV2Ampere:
             tSrK=tSrK,
             tOrVt=tOrVt,
             acc_O=acc_O,
-            tiled_mma_i8=tiled_mma_i8,
-            row_scale=row_scale,
         )
         gmem_copy_params = SimpleNamespace(
+            scale_k=scale_k,
+            scale_v=scale_v,
+            action_pool=action_pool,
+            action_pages=action_pages,
             gmem_tiled_copy_QKV=gmem_tiled_copy_QKV,
             gmem_thr_copy_QKV=gmem_thr_copy_QKV,
             tKVcKV=tKVcKV,
@@ -1953,16 +1816,6 @@ class FMHAV2Ampere:
             batch_size=batch_size,
             num_head_kv=num_head_kv,
             output_column_offset=output_column_offset,
-            gmem_tiled_copy_KV=gmem_tiled_copy_KV,
-            gmem_thr_copy_KV=gmem_thr_copy_KV,
-            tKdst=tKdst,
-            tVdst=tVdst,
-            tKz=tKz,
-            tVz=tVz,
-            mPagedK=mPagedK,
-            gmem_tiled_copy_K=gmem_tiled_copy_K,
-            gmem_thr_copy_K=gmem_thr_copy_K,
-            tKcK=tKcK,
         )
         smem_copy_params = SimpleNamespace(
             smem_tiled_copy_Q=smem_tiled_copy_Q,
@@ -1978,7 +1831,10 @@ class FMHAV2Ampere:
         softmax_params = SimpleNamespace(
             row_max=row_max,
             row_sum=row_sum,
-            softmax_scale_log2=softmax_scale_eff,
+            softmax_scale_log2=softmax_scale_log2,
+            skip_softmax_threshold_log2=skip_softmax_threshold_log2,
+            skip_softmax_count=skip_softmax_count,
+            total_softmax_count=total_softmax_count,
         )
 
         # Two flavours of N-block iteration: masking (the block straddling the
@@ -2005,6 +1861,7 @@ class FMHAV2Ampere:
                     gmem_copy_params,
                     smem_copy_params,
                     softmax_params,
+                    enable_attention_sink,
                     is_first_n_block=True,
                     in_mask_steps=True,
                 )
@@ -2059,6 +1916,7 @@ class FMHAV2Ampere:
                         gmem_copy_params,
                         smem_copy_params,
                         softmax_params,
+                        enable_attention_sink,
                         is_first_n_block=False,
                         in_mask_steps=True,
                     )
@@ -2073,6 +1931,7 @@ class FMHAV2Ampere:
                         gmem_copy_params,
                         smem_copy_params,
                         softmax_params,
+                        enable_attention_sink,
                         is_first_n_block=False,
                         in_mask_steps=False,
                     )
@@ -2087,6 +1946,7 @@ class FMHAV2Ampere:
                         gmem_copy_params,
                         smem_copy_params,
                         softmax_params,
+                        enable_attention_sink,
                         is_first_n_block=False,
                         in_mask_steps=True,
                     )
@@ -2102,6 +1962,7 @@ class FMHAV2Ampere:
                         gmem_copy_params,
                         smem_copy_params,
                         softmax_params,
+                        enable_attention_sink,
                         is_first_n_block=False,
                         in_mask_steps=True,
                     )
@@ -2117,6 +1978,7 @@ class FMHAV2Ampere:
                             gmem_copy_params,
                             smem_copy_params,
                             softmax_params,
+                            enable_attention_sink,
                             is_first_n_block=(n_tile == 0),
                             in_mask_steps=True,
                         )
@@ -2128,6 +1990,7 @@ class FMHAV2Ampere:
                             gmem_copy_params,
                             smem_copy_params,
                             softmax_params,
+                            enable_attention_sink,
                             is_first_n_block=True,
                             in_mask_steps=True,
                         )
@@ -2144,6 +2007,7 @@ class FMHAV2Ampere:
                         gmem_copy_params,
                         smem_copy_params,
                         softmax_params,
+                        enable_attention_sink,
                         is_first_n_block=False,
                         in_mask_steps=True,
                     )
@@ -2158,6 +2022,7 @@ class FMHAV2Ampere:
                     gmem_copy_params,
                     smem_copy_params,
                     softmax_params,
+                    enable_attention_sink,
                     is_first_n_block=False,
                     in_mask_steps=False,
                 )
@@ -2165,21 +2030,9 @@ class FMHAV2Ampere:
         # ///////////////////////////////////////////////////////////////////////////////
         # Epilogue: normalize acc_O, rmem → smem (aliased over sQ) → gmem.
         # ///////////////////////////////////////////////////////////////////////////////
-        if cutlass.const_expr(self._has_sink):
-            self.normalize_softmax_with_sink(
-                acc_O,
-                row_sum,
-                row_max,
-                mSink[num_head],
-                softmax_scale_log2,
-            )
-        else:
-            self.normalize_softmax(acc_O, row_sum, kv_scale_v)
+        self.normalize_softmax(acc_O, row_sum)
         rO = cute.make_fragment_like(acc_O, self._dtype)
         rO.store(acc_O.load().to(self._dtype))
-        if cutlass.const_expr(self._qk_int8):
-            # The INT8-QK output tile (Br x D fp16) spans the Q, K and V tiles, which other warps may still read.
-            self.cta_sync_barrier.arrive_and_wait()
         sO = cute.make_tensor(sQ.iterator, sO_layout)
 
         smem_copy_atom_O = cute.make_copy_atom(
@@ -2307,11 +2160,6 @@ class FMHAV2Ampere:
         page_stride = mPagedKV.layout.stride[0]
         head_stride = mPagedKV.layout.stride[1]
         token_stride = mPagedKV.layout.stride[2]
-        if cutlass.const_expr(self._kv_int8):
-            # Row slices of the 8-byte copy step by only a few rows; tell the
-            # compiler the token stride (Hkv * head_dim bytes) is a multiple
-            # of 16 so their addresses stay 8-byte aligned.
-            token_stride = cute.assume(token_stride, divby=16)
         element_offset = (
             physical_page * page_stride
             + num_head_kv * head_stride
@@ -2335,6 +2183,54 @@ class FMHAV2Ampere:
         return cute.make_tensor(gPagedKV.iterator.align(16), gPagedKV.layout)
 
     @cute.jit
+    def _copy_paged_kv(self, tiled_copy, source, destination, predicate, scale):
+        if cutlass.const_expr(source.element_type == cutlass.Float8E4M3FN):
+            # D128 fills the head extent; callers predicate invalid token rows.
+            for i in cutlass.range_constexpr(cute.size(destination.shape)):
+                if cutlass.const_expr(self._software_fp8):
+                    # Ampere lacks native E4M3 converts; decode the byte without FP8 arithmetic.
+                    bits = source[i].bitcast(cutlass.Uint8).to(cutlass.Uint32)
+                    magnitude = bits & 0x7F
+                    sign = (bits & 0x80) << 24
+                    # E4M3 bias 7 -> FP32 bias 127; align the three mantissa bits.
+                    decoded = (((magnitude << 20) + 0x3C000000) | sign).bitcast(cutlass.Float32)
+                    if magnitude < 8:
+                        subnormal = magnitude.to(cutlass.Float32) * (1.0 / 512.0)
+                        decoded = (subnormal.bitcast(cutlass.Uint32) | sign).bitcast(cutlass.Float32)
+                    if magnitude == 0x7F:
+                        decoded = (cutlass.Uint32(0x7FC00000) | sign).bitcast(cutlass.Float32)
+                else:
+                    decoded = source[i].to(cutlass.Float32)
+                destination[i] = (decoded * scale).to(cutlass.Float16)
+        else:
+            cute.copy(tiled_copy, source, destination, pred=predicate)
+
+    @cute.jit
+    def _copy_source_tile(self, pool, pages, batch, head, plane, block,
+                          length, thr_copy, tiled_copy, dest, predicate, scale):
+        source = self._paged_partition(pool, pages, batch, head, plane, block, thr_copy)
+        coords = thr_copy.partition_S(cute.make_identity_tensor((self._n_block_size, self._head_dim_padded)))
+        for n in cutlass.range_constexpr(cute.size(dest.shape[1])):
+            if block * self._n_block_size + coords[0, n, 0][0] < length:
+                self._copy_paged_kv(tiled_copy, source[None, n, None],
+                                    dest[None, n, None], predicate[None, n, None], scale)
+            else:
+                dest[None, n, None].fill(0)
+
+    @cute.jit
+    def _copy_paged_two_pool_tile(self, prefix_pool, prefix_pages, action_pool, action_pages,
+                            batch, head, plane: cutlass.Constexpr, block,
+                            prefix_length, action_base, action_length,
+                            thr_copy, tiled_copy, dest, predicate, scale):
+        if block * self._n_block_size < action_base:
+            self._copy_source_tile(prefix_pool, prefix_pages, batch, head, plane,
+                                   block, prefix_length, thr_copy, tiled_copy, dest, predicate, scale)
+        else:
+            self._copy_source_tile(action_pool, action_pages, batch, head, plane,
+                                   block - action_base // self._n_block_size, action_length,
+                                   thr_copy, tiled_copy, dest, predicate, cutlass.Float32(1.0))
+
+    @cute.jit
     def _paged_partition(
         self,
         mPagedKV: cute.Tensor,
@@ -2344,16 +2240,8 @@ class FMHAV2Ampere:
         kv_plane: cutlass.Constexpr,
         n_block: cutlass.Int32,
         gmem_thr_copy_QKV: cute.TiledCopy,
-        cols: cutlass.Constexpr = 0,
-        vec_bytes: cutlass.Constexpr = 0,
     ):
-        """Return this thread's source partition for one FP16 paged KV tile.
-
-        ``cols`` / ``vec_bytes`` override the tile width and the per-thread copy vector size (the INT8-QK
-        kernel reads K as 16-bit pairs of D/2 columns next to V as bytes of D columns).
-        """
-        tile_cols = cols if cols else self._head_dim_padded
-        vector_bytes = vec_bytes if vec_bytes else self._kv_vector_bytes
+        """Return this thread's source partition for one paged KV tile."""
         gPagedKV = self._paged_tile(
             mPagedKV,
             mPageList,
@@ -2362,16 +2250,12 @@ class FMHAV2Ampere:
             kv_plane,
             n_block,
             0,
-            tile_cols,
+            self._head_dim_padded,
         )
         tPagedKV = gmem_thr_copy_QKV.partition_S(gPagedKV)
-        # Dynamic page/head/token offsets make partitioning conservatively
-        # drop the ABI's 16-byte alignment. Each thread still begins on one
-        # complete copy vector (16 B FP16, 8 B INT8), so restore that fact at
-        # the copy edge.
-        return cute.make_tensor(
-            tPagedKV.iterator.align(vector_bytes), tPagedKV.layout
-        )
+        # Each thread starts on eight elements: 16 bytes for FP16, eight for FP8.
+        alignment = 8 if cutlass.const_expr(mPagedKV.element_type == cutlass.Float8E4M3FN) else 16
+        return cute.make_tensor(tPagedKV.iterator.align(alignment), tPagedKV.layout)
 
     @cute.jit
     def _paged_partition_from_physical_page(
@@ -2381,24 +2265,19 @@ class FMHAV2Ampere:
         physical_page: cutlass.Int32,
         n_block: cutlass.Int32,
         gmem_thr_copy_QKV: cute.TiledCopy,
-        cols: cutlass.Constexpr = 0,
-        vec_bytes: cutlass.Constexpr = 0,
     ):
-        """Partition one FP16 KV tile after its page-table entry is prefetched."""
-        tile_cols = cols if cols else self._head_dim_padded
-        vector_bytes = vec_bytes if vec_bytes else self._kv_vector_bytes
+        """Partition one KV tile after its page-table entry is prefetched."""
         gPagedKV = self._paged_tile_from_physical_page(
             mPagedKV,
             num_head_kv,
             physical_page,
             n_block,
             0,
-            tile_cols,
+            self._head_dim_padded,
         )
         tPagedKV = gmem_thr_copy_QKV.partition_S(gPagedKV)
-        return cute.make_tensor(
-            tPagedKV.iterator.align(vector_bytes), tPagedKV.layout
-        )
+        alignment = 8 if cutlass.const_expr(mPagedKV.element_type == cutlass.Float8E4M3FN) else 16
+        return cute.make_tensor(tPagedKV.iterator.align(alignment), tPagedKV.layout)
 
     @cute.jit
     def _paged_partition_output(
@@ -2448,63 +2327,6 @@ class FMHAV2Ampere:
         return cute.make_tensor(tPagedV.iterator.align(16), tPagedV.layout)
 
     @cute.jit
-    def _dequant_kv_tile(
-        self,
-        gmem_copy_params: SimpleNamespace,
-        tDst: cute.Tensor,
-        is_first_n_block: cutlass.Constexpr,
-        seqlen_k_b: cutlass.Int32,
-    ):
-        """Expand this thread's staged INT8 K or V codes into the FP16 tile.
-
-        The codes become exact fp16 values (see ``_int8x4_to_f16x2x2``); the
-        per-tensor scale is applied elsewhere. The thread reads back the very
-        bytes it issued with cp.async (same thread/value tiling), so the only
-        synchronisation needed is the caller's cp.async wait; the CTA barrier
-        that follows publishes the FP16 tile to the other threads. Rows at or
-        past ``seqlen_k_b`` in the boundary tile keep the zero fill written by
-        the prologue.
-        """
-        ld_atom = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), cutlass.Int8, num_bits_per_copy=64
-        )
-        st_atom = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), self._dtype, num_bits_per_copy=128
-        )
-        tSrc = gmem_copy_params.tVdst  # the staging partition (same object as tKdst when K is staged too)
-        for n in cutlass.range_constexpr(cute.size(tDst.shape[1])):
-            if cutlass.const_expr(is_first_n_block):
-                if cute.elem_less(
-                    gmem_copy_params.tKVcKV[0, n, 0][1], seqlen_k_b
-                ):
-                    self._dequant_slice(
-                        ld_atom, st_atom, tSrc[None, n, None], tDst[None, n, None]
-                    )
-            else:
-                self._dequant_slice(
-                    ld_atom, st_atom, tSrc[None, n, None], tDst[None, n, None]
-                )
-
-    @cute.jit
-    def _dequant_slice(
-        self,
-        ld_atom: cute.CopyAtom,
-        st_atom: cute.CopyAtom,
-        src: cute.Tensor,
-        dst: cute.Tensor,
-    ):
-        codes = cute.make_fragment_like(src)
-        cute.copy(ld_atom, src, codes)
-        halves = cute.make_fragment_like(dst)
-        code_words = cute.recast_tensor(codes, cutlass.Uint32)
-        half_words = cute.recast_tensor(halves, cutlass.Uint32)
-        for w in cutlass.range_constexpr(cute.size(code_words)):
-            lo, hi = _int8x4_to_f16x2x2(code_words[w])
-            half_words[2 * w] = lo
-            half_words[2 * w + 1] = hi
-        cute.copy(st_atom, halves, dst)
-
-    @cute.jit
     def compute_one_n_block(
         self,
         basic_params: SimpleNamespace,
@@ -2512,25 +2334,24 @@ class FMHAV2Ampere:
         gmem_copy_params: SimpleNamespace,
         smem_copy_params: SimpleNamespace,
         softmax_params: SimpleNamespace,
+        enable_attention_sink: cutlass.Int32,
         is_first_n_block: cutlass.Constexpr,
         in_mask_steps: cutlass.Constexpr,
     ):
         """One outer N-block: BMM1 (Q @ K^T → S) → online softmax → BMM2 (P @ V → O)."""
+        in_mask_steps = in_mask_steps or cutlass.const_expr(gmem_copy_params.action_pool is not None)
         acc_shape_S = mma_params.thr_mma.partition_shape_C(
             (self._m_block_size, self._n_block_size)
         )
         acc_S = cute.make_rmem_tensor(acc_shape_S, cutlass.Float32)
         acc_S.fill(0.0)
-        if cutlass.const_expr(self._qk_int8):
-            acc_i = cute.make_rmem_tensor(acc_shape_S, cutlass.Int32)
-            acc_i.fill(0)
 
         # Start both dependent page-table reads before waiting for the current
         # K tile. Their scalar results stay live in registers while cp.async
         # and BMM1 make forward progress.
         current_v_page = cutlass.Int32(0)
         next_k_page = cutlass.Int32(0)
-        if cutlass.const_expr(gmem_copy_params.mPagedKV is not None):
+        if cutlass.const_expr(gmem_copy_params.mPagedKV is not None and gmem_copy_params.action_pool is None):
             blocks_per_page = 128 // self._n_block_size
             current_v_logical_page = basic_params.n_block // blocks_per_page
             current_v_page = gmem_copy_params.mPageList[
@@ -2545,19 +2366,22 @@ class FMHAV2Ampere:
                 ]
 
         cute.arch.cp_async_wait_group(0)
-        if cutlass.const_expr(self._kv_int8 and not self._qk_int8):
-            self._dequant_kv_tile(
-                gmem_copy_params,
-                gmem_copy_params.tKz,
-                is_first_n_block,
-                basic_params.seqlen_k_b,
-            )
         self.cta_sync_barrier.arrive_and_wait()
         # First tile: load V into smem with the n-residue predicate (otherwise
         # a single vectorised copy is enough — the `if` here is a constexpr).
         # First tile == the boundary K/V block: zero-fill V rows at logical
         # positions >= seqlen_k_b (NaN hardening — see the prologue K load).
-        if cutlass.const_expr(gmem_copy_params.mPagedKV is not None):
+        if cutlass.const_expr(gmem_copy_params.action_pool is not None):
+            self._copy_paged_two_pool_tile(
+                gmem_copy_params.mPagedKV, gmem_copy_params.mPageList,
+                gmem_copy_params.action_pool, gmem_copy_params.action_pages,
+                gmem_copy_params.batch_size, gmem_copy_params.num_head_kv,
+                1, basic_params.n_block, basic_params.prefix_length, basic_params.action_base,
+                basic_params.seqlen_q_b, gmem_copy_params.gmem_thr_copy_QKV,
+                gmem_copy_params.gmem_tiled_copy_QKV, gmem_copy_params.tVsV,
+                gmem_copy_params.tVpV, gmem_copy_params.scale_v,
+            )
+        elif cutlass.const_expr(gmem_copy_params.mPagedKV is not None):
             if cutlass.const_expr(self._num_output_blocks == 2):
                 tPagedV = self._paged_partition_output_from_physical_page(
                     gmem_copy_params.mPagedKV,
@@ -2573,30 +2397,27 @@ class FMHAV2Ampere:
                     gmem_copy_params.num_head_kv,
                     current_v_page,
                     basic_params.n_block,
-                    gmem_copy_params.gmem_thr_copy_KV,
+                    gmem_copy_params.gmem_thr_copy_QKV,
                 )
             if is_first_n_block:
                 for n in cutlass.range_constexpr(
-                    cute.size(gmem_copy_params.tVdst.shape[1])
+                    cute.size(gmem_copy_params.tVsV.shape[1])
                 ):
                     if cute.elem_less(
                         gmem_copy_params.tVcV[0, n, 0][1],
                         basic_params.seqlen_k_b,
                     ):
-                        cute.copy(
-                            gmem_copy_params.gmem_tiled_copy_KV,
-                            tPagedV[None, n, None],
-                            gmem_copy_params.tVdst[None, n, None],
-                            pred=gmem_copy_params.tVpV[None, n, None],
+                        self._copy_paged_kv(
+                            gmem_copy_params.gmem_tiled_copy_QKV,
+                            tPagedV[None, n, None], gmem_copy_params.tVsV[None, n, None],
+                            gmem_copy_params.tVpV[None, n, None], gmem_copy_params.scale_v,
                         )
                     else:
-                        gmem_copy_params.tVz[None, n, None].fill(0.0)
+                        gmem_copy_params.tVsV[None, n, None].fill(0.0)
             else:
-                cute.copy(
-                    gmem_copy_params.gmem_tiled_copy_KV,
-                    tPagedV,
-                    gmem_copy_params.tVdst,
-                    pred=gmem_copy_params.tVpV,
+                self._copy_paged_kv(
+                    gmem_copy_params.gmem_tiled_copy_QKV, tPagedV,
+                    gmem_copy_params.tVsV, gmem_copy_params.tVpV, gmem_copy_params.scale_v,
                 )
         else:
             if is_first_n_block:
@@ -2653,56 +2474,39 @@ class FMHAV2Ampere:
                 smem_copy_params.tSsK[None, None, k_next],
                 smem_copy_params.tSrK_copy_view[None, None, k_next],
             )
-            if cutlass.const_expr(self._qk_int8):
-                # INT8 pairs in the 16-bit fragments are read as s8: one k32 s8 MMA per 16-bit k16 step.
-                cute.gemm(
-                    mma_params.tiled_mma_i8,
-                    acc_i,
-                    cute.recast_tensor(mma_params.tSrQ[None, None, k], cutlass.Int8),
-                    cute.recast_tensor(mma_params.tSrK[None, None, k], cutlass.Int8),
-                    acc_i,
-                )
-            else:
-                cute.gemm(
-                    mma_params.tiled_mma,
-                    acc_S,
-                    mma_params.tSrQ[None, None, k],
-                    mma_params.tSrK[None, None, k],
-                    acc_S,
-                )
-        if cutlass.const_expr(self._qk_int8):
-            # Exact INT32 sums to FP32, then S *= q_scale[row] * k_scale * softmax_scale_log2.
-            acc_S.store(acc_i.load().to(cutlass.Float32))
-            acc_S_mn = self._make_acc_tensor_mn_view(acc_S)
-            for r in cutlass.range_constexpr(cute.size(acc_S_mn, mode=[0])):
-                acc_S_mn[r, None] = acc_S_mn[r, None].load() * mma_params.row_scale[r]
+            cute.gemm(
+                mma_params.tiled_mma,
+                acc_S,
+                mma_params.tSrQ[None, None, k],
+                mma_params.tSrK[None, None, k],
+                acc_S,
+            )
 
         cute.arch.cp_async_wait_group(0)
-        if cutlass.const_expr(self._kv_int8):
-            self._dequant_kv_tile(
-                gmem_copy_params,
-                gmem_copy_params.tVz,
-                is_first_n_block,
-                basic_params.seqlen_k_b,
-            )
         self.cta_sync_barrier.arrive_and_wait()
 
         if basic_params.n_block > basic_params.n_block_min:
-            if cutlass.const_expr(gmem_copy_params.mPagedKV is not None):
+            if cutlass.const_expr(gmem_copy_params.action_pool is not None):
+                self._copy_paged_two_pool_tile(
+                    gmem_copy_params.mPagedKV, gmem_copy_params.mPageList,
+                    gmem_copy_params.action_pool, gmem_copy_params.action_pages,
+                    gmem_copy_params.batch_size, gmem_copy_params.num_head_kv,
+                    0, basic_params.n_block - 1, basic_params.prefix_length, basic_params.action_base,
+                    basic_params.seqlen_q_b, gmem_copy_params.gmem_thr_copy_QKV,
+                    gmem_copy_params.gmem_tiled_copy_QKV, gmem_copy_params.tKsK,
+                    gmem_copy_params.tKVpKV, gmem_copy_params.scale_k,
+                )
+            elif cutlass.const_expr(gmem_copy_params.mPagedKV is not None):
                 tPagedKNext = self._paged_partition_from_physical_page(
-                    gmem_copy_params.mPagedK,
+                    gmem_copy_params.mPagedKV,
                     gmem_copy_params.num_head_kv,
                     next_k_page,
                     basic_params.n_block - 1,
-                    gmem_copy_params.gmem_thr_copy_K,
-                    self._qk_cols,
-                    16 if self._qk_int8 else 0,
+                    gmem_copy_params.gmem_thr_copy_QKV,
                 )
-                cute.copy(
-                    gmem_copy_params.gmem_tiled_copy_K,
-                    tPagedKNext,
-                    gmem_copy_params.tKdst,
-                    pred=gmem_copy_params.tKVpKV,
+                self._copy_paged_kv(
+                    gmem_copy_params.gmem_tiled_copy_QKV, tPagedKNext,
+                    gmem_copy_params.tKsK, gmem_copy_params.tKVpKV, gmem_copy_params.scale_k,
                 )
             else:
                 cute.copy(
@@ -2717,20 +2521,35 @@ class FMHAV2Ampere:
         # ///////////////////////////////////////////////////////////////////////////////
         # Online softmax: rescale row_max/row_sum/acc_O, compute P = softmax(S).
         # ///////////////////////////////////////////////////////////////////////////////
-        self.softmax_rescale_O(
+        skip_tile = self.softmax_rescale_O(
             basic_params,
             mma_params,
             softmax_params,
             acc_S,
             is_first_n_block,
             in_mask_steps,
+            enable_attention_sink,
         )
 
+        # A skipped tile leaves row_max/row_sum/acc_O untouched, so P@V is
+        # elided outright (P would be exact zeros). No CTA barrier sits between
+        # here and the next tile's cp.async wait, so the per-warp branch is safe.
+        if cutlass.const_expr(self._skip_softmax):
+            if not skip_tile:
+                self.bmm2(acc_S, mma_params, smem_copy_params)
+        else:
+            self.bmm2(acc_S, mma_params, smem_copy_params)
+
+    @cute.jit
+    def bmm2(
+        self,
+        acc_S: cute.Tensor,
+        mma_params: SimpleNamespace,
+        smem_copy_params: SimpleNamespace,
+    ):
+        """O += P @ V (BMM2) for this warp's rows; ``acc_S`` already holds P."""
         rP = cute.make_fragment_like(acc_S, self._dtype)
         rP.store(acc_S.load().to(self._dtype))
-        # ///////////////////////////////////////////////////////////////////////////////
-        # O += P @ V  (BMM2)
-        # ///////////////////////////////////////////////////////////////////////////////
         # mma.m16n8k16 layout: rearrange P from (4, MMA_M, MMA_N)
         # to ((4, 2), MMA_M, MMA_N / 2) to match the operand-A shape.
         rP_layout_divided = cute.logical_divide(rP.layout, (None, None, 2))
@@ -2777,6 +2596,7 @@ class FMHAV2Ampere:
         acc_S: cute.Tensor,
         is_first_n_block: cutlass.Constexpr,
         in_mask_steps: cutlass.Constexpr,
+        enable_attention_sink: cutlass.Int32,
     ):
         """Apply online softmax to ``acc_S`` and rescale ``acc_O``.
 
@@ -2785,6 +2605,9 @@ class FMHAV2Ampere:
         ``skip_rescale`` is enabled and ``exp2(m_prev - m_cur) ≈ 1``, the
         rescale factor is snapped to exactly ``1.0`` to suppress precision
         wobble (see the upstream implementation).
+
+        Returns the warp-uniform skip-softmax decision for this tile (Python
+        ``False`` when the skip path is compiled out).
         """
         acc_S_mn = self._make_acc_tensor_mn_view(acc_S)
         acc_O_mn = self._make_acc_tensor_mn_view(mma_params.acc_O)
@@ -2794,8 +2617,10 @@ class FMHAV2Ampere:
                 softmax_params.row_max, cutlass.Float32
             )
             cute.basic_copy(softmax_params.row_max, row_max_prev)
+        # The first tile never skips; a ragged launch may seed its online state with the sink.
+        enable_skip = self._skip_softmax and not is_first_n_block
         tScS_mn = None
-        if cutlass.const_expr(in_mask_steps):
+        if cutlass.const_expr(in_mask_steps or enable_skip):
             mcS = cute.make_identity_tensor(
                 (
                     1,
@@ -2812,131 +2637,242 @@ class FMHAV2Ampere:
             tScS = mma_params.thr_mma.partition_C(cS)
             tScS_mn = self._make_acc_tensor_mn_view(tScS)
 
-        for r in cutlass.range_constexpr(cute.size(softmax_params.row_max)):
-            if cutlass.const_expr(in_mask_steps):
-                # Per-batch variable-length masking:
-                #   residual K: mask index_k >= seqlen_k_b (padding keys)
-                #   causal:     bottom-right aligned, limit = qi + offset_b + 1
-                #   residual Q: padding rows (qi >= seqlen_q_b) fully masked
-                #     (masked steps only — in unmasked blocks padding rows
-                #     still accumulate bounded valid-V combinations)
-                row_idx = tScS_mn[r, 0][1]
-                if cutlass.const_expr(not self._is_causal):
-                    col_idx_limit = basic_params.seqlen_k_b
-                else:
-                    col_idx_limit = cutlass.min(
-                        row_idx + 1 + basic_params.offset_b, basic_params.seqlen_k_b
+        skip_tile = False
+        if cutlass.const_expr(not enable_skip):
+            for r in cutlass.range_constexpr(cute.size(softmax_params.row_max)):
+                if cutlass.const_expr(in_mask_steps):
+                    self.mask_score_row(basic_params, acc_S_mn, tScS_mn, r)
+                row_max_cur_row = self._threadquad_reduce_max(
+                    acc_S_mn[r, None].load().reduce(
+                        cute.ReductionOp.MAX, -cutlass.Float32.inf, 0
                     )
-                col_idx_limit = (
-                    0 if row_idx + 1 > basic_params.seqlen_q_b else col_idx_limit
                 )
-                col_idx_begin = cutlass.Int32(0)
-                if cutlass.const_expr(basic_params.window_size_left is not None):
-                    # AttentionPlugin passes W-1.  Therefore the first allowed
-                    # key for a query row q is q-(W-1), i.e. this inclusive
-                    # lower bound has no additional +1.
-                    col_idx_begin = cutlass.max(
-                        row_idx + basic_params.offset_b
-                        - basic_params.window_size_left,
-                        0,
-                    )
-                if cutlass.const_expr(basic_params.mBlockBegin is not None):
-                    # Vision-block overlay: this row's extra allowed KV
-                    # interval.  The 0/-1 default keeps the interval empty
-                    # for padding rows (also guarding the (B, S_q) gather
-                    # against out-of-bounds row indices in residual tiles);
-                    # text rows store the -1/-1 sentinel which is empty for
-                    # the same reason (no key satisfies col <= -1).
-                    block_begin_r = cutlass.Int32(0)
-                    block_end_r = cutlass.Int32(-1)
-                    if row_idx < basic_params.seqlen_q_b:
-                        block_begin_r = basic_params.mBlockBegin[
-                            basic_params.batch_size, row_idx
-                        ]
-                        block_end_r = cutlass.min(
-                            basic_params.mBlockEnd[
-                                basic_params.batch_size, row_idx
-                            ],
-                            basic_params.seqlen_k_b - 1,
+                if cutlass.const_expr(is_first_n_block):
+                    if enable_attention_sink != 0:
+                        row_max_prev_row = softmax_params.row_max[r]
+                        self.softmax_row(
+                            softmax_params,
+                            acc_S_mn,
+                            acc_O_mn,
+                            r,
+                            cute.arch.fmax(row_max_prev_row, row_max_cur_row),
+                            row_max_prev_row,
+                            False,
                         )
-                    for c in cutlass.range_constexpr(cute.size(tScS_mn.shape[1])):
-                        col_idx = tScS_mn[0, c][3]
-                        # Masked iff outside the analytic sliding-causal
-                        # interval AND outside the row's vision block.
-                        if cute.elem_less(col_idx, block_begin_r):
-                            if cute.elem_less(col_idx + 1, col_idx_begin + 1):
-                                acc_S_mn[r, c] = -cutlass.Float32.inf
-                            if cute.elem_less(col_idx_limit, col_idx + 1):
-                                acc_S_mn[r, c] = -cutlass.Float32.inf
-                        if cute.elem_less(block_end_r, col_idx):
-                            if cute.elem_less(col_idx + 1, col_idx_begin + 1):
-                                acc_S_mn[r, c] = -cutlass.Float32.inf
-                            if cute.elem_less(col_idx_limit, col_idx + 1):
-                                acc_S_mn[r, c] = -cutlass.Float32.inf
+                    else:
+                        self.softmax_row(
+                            softmax_params,
+                            acc_S_mn,
+                            acc_O_mn,
+                            r,
+                            row_max_cur_row,
+                            None,
+                            True,
+                        )
                 else:
-                    for c in cutlass.range_constexpr(cute.size(tScS_mn.shape[1])):
-                        col_idx = tScS_mn[0, c][3]
-                        if cute.elem_less(col_idx + 1, col_idx_begin + 1):
-                            acc_S_mn[r, c] = -cutlass.Float32.inf
-                        if cute.elem_less(col_idx_limit, col_idx + 1):
-                            acc_S_mn[r, c] = -cutlass.Float32.inf
-
-            acc_S_row = acc_S_mn[r, None].load()
-            row_max_cur_row = acc_S_row.reduce(
-                cute.ReductionOp.MAX, -cutlass.Float32.inf, 0
+                    row_max_prev_row = row_max_prev[r]
+                    self.softmax_row(
+                        softmax_params,
+                        acc_S_mn,
+                        acc_O_mn,
+                        r,
+                        cute.arch.fmax(row_max_prev_row, row_max_cur_row),
+                        row_max_prev_row,
+                        False,
+                    )
+        else:
+            # Skip-softmax (BLASST): per-row masked tile max first, then ONE
+            # warp-wide vote. Each warp owns its rows' O accumulator outright,
+            # so a unanimous warp skips exp/rescale/P@V with no CTA exchange.
+            # Per-thread predicate: (tile_max - running_max) * scale_log2 <
+            # log2(lambda). Padding rows never contribute; they vote skip.
+            tile_row_max = cute.make_fragment_like(
+                softmax_params.row_max, cutlass.Float32
             )
-            row_max_cur_row = self._threadquad_reduce_max(row_max_cur_row)
-            row_max_prev_row = None
-            if cutlass.const_expr(not is_first_n_block):
-                row_max_prev_row = row_max_prev[r]
-                row_max_cur_row = cute.arch.fmax(row_max_prev_row, row_max_cur_row)
-            # Use a finite max for exponent arithmetic on fully-masked rows,
-            # but preserve -inf in the running max until a valid score arrives.
-            row_max_safe_row = (
-                0.0 if row_max_cur_row == -cutlass.Float32.inf else row_max_cur_row
-            )
+            thread_wants_skip = cutlass.Boolean(True)
+            thread_all_oob = cutlass.Boolean(True)
+            for r in cutlass.range_constexpr(cute.size(softmax_params.row_max)):
+                if cutlass.const_expr(in_mask_steps):
+                    self.mask_score_row(basic_params, acc_S_mn, tScS_mn, r)
+                tile_row_max[r] = self._threadquad_reduce_max(
+                    acc_S_mn[r, None].load().reduce(
+                        cute.ReductionOp.MAX, -cutlass.Float32.inf, 0
+                    )
+                )
+                row_is_oob = tScS_mn[r, 0][1] >= basic_params.seqlen_q_b
+                row_wants_skip = (
+                    (tile_row_max[r] - row_max_prev[r])
+                    * softmax_params.softmax_scale_log2
+                    < softmax_params.skip_softmax_threshold_log2
+                ) or row_is_oob
+                thread_wants_skip = thread_wants_skip and row_wants_skip
+                thread_all_oob = thread_all_oob and row_is_oob
+            skip_tile = cute.arch.vote_all_sync(thread_wants_skip)
+            if cutlass.const_expr(softmax_params.skip_softmax_count is not None):
+                # Self-test counters: exclude all-padding warps, which always
+                # vote skip by construction and would inflate the ratio.
+                warp_all_oob = cute.arch.vote_all_sync(thread_all_oob)
+                if not warp_all_oob:
+                    if cute.arch.lane_idx() == 0:
+                        if skip_tile:
+                            cute.arch.atomic_add(
+                                softmax_params.skip_softmax_count.iterator.llvm_ptr,
+                                cutlass.Int32(1),
+                            )
+                        cute.arch.atomic_add(
+                            softmax_params.total_softmax_count.iterator.llvm_ptr,
+                            cutlass.Int32(1),
+                        )
+            if not skip_tile:
+                for r in cutlass.range_constexpr(cute.size(softmax_params.row_max)):
+                    row_max_prev_row = row_max_prev[r]
+                    self.softmax_row(
+                        softmax_params,
+                        acc_S_mn,
+                        acc_O_mn,
+                        r,
+                        cute.arch.fmax(row_max_prev_row, tile_row_max[r]),
+                        row_max_prev_row,
+                        is_first_n_block,
+                    )
+        return skip_tile
 
-            acc_S_row_exp = cute.math.exp2(
-                acc_S_row * softmax_params.softmax_scale_log2
+    @cute.jit
+    def mask_score_row(
+        self,
+        basic_params: SimpleNamespace,
+        acc_S_mn: cute.Tensor,
+        tScS_mn: cute.Tensor,
+        r: cutlass.Constexpr,
+    ):
+        """Per-batch variable-length masking of score row ``r``:
+        residual K: mask index_k >= seqlen_k_b (padding keys);
+        causal:     bottom-right aligned, limit = qi + offset_b + 1;
+        residual Q: padding rows (qi >= seqlen_q_b) fully masked
+        (masked steps only — in unmasked blocks padding rows still
+        accumulate bounded valid-V combinations).
+        """
+        row_idx = tScS_mn[r, 0][1]
+        if cutlass.const_expr(not self._is_causal):
+            col_idx_limit = basic_params.seqlen_k_b
+        else:
+            col_idx_limit = cutlass.min(
+                row_idx + 1 + basic_params.offset_b, basic_params.seqlen_k_b
+            )
+        col_idx_limit = (
+            0 if row_idx + 1 > basic_params.seqlen_q_b else col_idx_limit
+        )
+        col_idx_begin = cutlass.Int32(0)
+        if cutlass.const_expr(basic_params.window_size_left is not None):
+            # AttentionPlugin passes W-1.  Therefore the first allowed
+            # key for a query row q is q-(W-1), i.e. this inclusive
+            # lower bound has no additional +1.
+            col_idx_begin = cutlass.max(
+                row_idx + basic_params.offset_b
+                - basic_params.window_size_left,
+                0,
+            )
+        if cutlass.const_expr(basic_params.mBlockBegin is not None):
+            # Vision-block overlay: this row's extra allowed KV
+            # interval.  The 0/-1 default keeps the interval empty
+            # for padding rows (also guarding the (B, S_q) gather
+            # against out-of-bounds row indices in residual tiles);
+            # text rows store the -1/-2 sentinel which is empty for
+            # the same reason (no key satisfies col <= -2).
+            block_begin_r = cutlass.Int32(0)
+            block_end_r = cutlass.Int32(-1)
+            if row_idx < basic_params.seqlen_q_b:
+                if cutlass.const_expr(self._packed_varlen):
+                    block_begin_r = basic_params.mBlockBegin[basic_params.q_start + row_idx]
+                    block_end_r = basic_params.mBlockEnd[basic_params.q_start + row_idx]
+                else:
+                    block_begin_r = basic_params.mBlockBegin[basic_params.batch_size, row_idx]
+                    block_end_r = basic_params.mBlockEnd[basic_params.batch_size, row_idx]
+                block_end_r = cutlass.min(block_end_r, basic_params.seqlen_k_b - 1)
+            for c in cutlass.range_constexpr(cute.size(tScS_mn.shape[1])):
+                col_idx = tScS_mn[0, c][3]
+                # Masked iff outside the analytic sliding-causal
+                # interval AND outside the row's vision block.
+                if cute.elem_less(col_idx, block_begin_r):
+                    if cute.elem_less(col_idx + 1, col_idx_begin + 1):
+                        acc_S_mn[r, c] = -cutlass.Float32.inf
+                    if cute.elem_less(col_idx_limit, col_idx + 1):
+                        acc_S_mn[r, c] = -cutlass.Float32.inf
+                if cute.elem_less(block_end_r, col_idx):
+                    if cute.elem_less(col_idx + 1, col_idx_begin + 1):
+                        acc_S_mn[r, c] = -cutlass.Float32.inf
+                    if cute.elem_less(col_idx_limit, col_idx + 1):
+                        acc_S_mn[r, c] = -cutlass.Float32.inf
+        else:
+            for c in cutlass.range_constexpr(cute.size(tScS_mn.shape[1])):
+                col_idx = tScS_mn[0, c][3]
+                if cute.elem_less(col_idx + 1, col_idx_begin + 1):
+                    acc_S_mn[r, c] = -cutlass.Float32.inf
+                if cute.elem_less(col_idx_limit, col_idx + 1):
+                    acc_S_mn[r, c] = -cutlass.Float32.inf
+
+        if cutlass.const_expr(basic_params.prefix_length is not None):
+            for c in cutlass.range_constexpr(cute.size(tScS_mn.shape[1])):
+                col_idx = tScS_mn[0, c][3]
+                if col_idx >= basic_params.prefix_length and col_idx < basic_params.action_base:
+                    acc_S_mn[r, c] = -cutlass.Float32.inf
+
+    @cute.jit
+    def softmax_row(
+        self,
+        softmax_params: SimpleNamespace,
+        acc_S_mn: cute.Tensor,
+        acc_O_mn: cute.Tensor,
+        r: cutlass.Constexpr,
+        row_max_cur_row: cutlass.Float32,
+        row_max_prev_row: Optional[cutlass.Float32],
+        is_first_n_block: cutlass.Constexpr,
+    ):
+        """Row ``r``: P = exp2(S*scale - max*scale), fold row_sum, rescale acc_O."""
+        acc_S_row = acc_S_mn[r, None].load()
+        # Use a finite max for exponent arithmetic on fully-masked rows,
+        # but preserve -inf in the running max until a valid score arrives.
+        row_max_safe_row = (
+            0.0 if row_max_cur_row == -cutlass.Float32.inf else row_max_cur_row
+        )
+
+        acc_S_row_exp = cute.math.exp2(
+            acc_S_row * softmax_params.softmax_scale_log2
+            - row_max_safe_row * softmax_params.softmax_scale_log2,
+            fastmath=True,
+        )
+        acc_S_row_sum = acc_S_row_exp.reduce(
+            cute.ReductionOp.ADD, cutlass.Float32.zero, 0
+        )
+        if cutlass.const_expr(not is_first_n_block):
+            prev_minus_cur_exp = cute.math.exp2(
+                row_max_prev_row * softmax_params.softmax_scale_log2
                 - row_max_safe_row * softmax_params.softmax_scale_log2,
                 fastmath=True,
             )
-            acc_S_row_sum = acc_S_row_exp.reduce(
-                cute.ReductionOp.ADD, cutlass.Float32.zero, 0
+            # skip_rescale: snap a near-unity rescale factor (within 2^-8)
+            # to exactly 1.0 — trades one FFMA for a stabilized rescale.
+            if cutlass.const_expr(self._skip_rescale):
+                prev_minus_cur_exp = (
+                    cutlass.Float32(1.0)
+                    if prev_minus_cur_exp > cutlass.Float32(0.99609375)
+                    else prev_minus_cur_exp
+                )
+            acc_S_row_sum = (
+                acc_S_row_sum + softmax_params.row_sum[r] * prev_minus_cur_exp
             )
-            if cutlass.const_expr(not is_first_n_block):
-                prev_minus_cur_exp = cute.math.exp2(
-                    row_max_prev_row * softmax_params.softmax_scale_log2
-                    - row_max_safe_row * softmax_params.softmax_scale_log2,
-                    fastmath=True,
-                )
-                # skip_rescale: snap a near-unity rescale factor (within 2^-8)
-                # to exactly 1.0 — trades one FFMA for a stabilized rescale.
-                if cutlass.const_expr(self._skip_rescale):
-                    prev_minus_cur_exp = (
-                        cutlass.Float32(1.0)
-                        if prev_minus_cur_exp > cutlass.Float32(0.99609375)
-                        else prev_minus_cur_exp
-                    )
-                acc_S_row_sum = (
-                    acc_S_row_sum + softmax_params.row_sum[r] * prev_minus_cur_exp
-                )
-                acc_O_mn[r, None] = acc_O_mn[r, None].load() * prev_minus_cur_exp
-            softmax_params.row_max[r] = row_max_cur_row
-            softmax_params.row_sum[r] = acc_S_row_sum
-            acc_S_mn[r, None] = acc_S_row_exp
+            acc_O_mn[r, None] = acc_O_mn[r, None].load() * prev_minus_cur_exp
+        softmax_params.row_max[r] = row_max_cur_row
+        softmax_params.row_sum[r] = acc_S_row_sum
+        acc_S_mn[r, None] = acc_S_row_exp
 
     @cute.jit
     def normalize_softmax(
         self,
         acc_O: cute.Tensor,
         row_sum: cute.Tensor,
-        out_scale: Optional[cutlass.Float32] = None,
     ):
-        """Final softmax normalisation: ``acc_O[r, :] /= row_sum[r]``.
-
-        ``out_scale`` (INT8 V pool) multiplies the result: O = v_scale * (P . code_V).
-        """
+        """Final softmax normalisation: ``acc_O[r, :] /= row_sum[r]``."""
         acc_O_mn = self._make_acc_tensor_mn_view(acc_O)
         for r in cutlass.range_constexpr(cute.size(row_sum)):
             row_sum[r] = self._threadquad_reduce_sum(row_sum[r])
@@ -2946,52 +2882,6 @@ class FMHAV2Ampere:
                 1.0 if acc_O_mn_row_is_zero_or_nan else cute.arch.rcp_approx(row_sum[r])
             )
 
-            if cutlass.const_expr(out_scale is not None):
-                scale = scale * out_scale
-            acc_O_mn[r, None] = acc_O_mn[r, None].load() * scale
-
-    @cute.jit
-    def normalize_softmax_with_sink(
-        self,
-        acc_O: cute.Tensor,
-        row_sum: cute.Tensor,
-        row_max: cute.Tensor,
-        sink: cutlass.Float32,
-        softmax_scale_log2: cutlass.Float32,
-    ):
-        """Final normalisation with a learned sink column in the denominator.
-
-        ``row_max`` is in raw (unscaled) score units and is already
-        quad-consistent (the running max is threadquad-reduced on every KV
-        step); ``row_sum`` is the per-thread partial sum relative to that max
-        and is reduced across the quad here.  The sink logit ``sink`` lives in
-        scaled-logit space and is used raw, so with ``m_s = row_max * scale``
-        the merged max is ``max(m_s, sink)`` and
-
-            out = acc_O * e^(m_s - new_max)
-                  / (row_sum * e^(m_s - new_max) + e^(sink - new_max)),
-
-        all in base 2.  Including the sink in the max keeps this finite for any
-        sink value (a huge sink drives the output to zero, a very negative one
-        reproduces the sink-free result).  A fully masked row has
-        ``row_max == -inf``: its correction factor is 0, the denominator is
-        ``e^0 = 1`` and the zero ``acc_O`` stays zero.
-        """
-        acc_O_mn = self._make_acc_tensor_mn_view(acc_O)
-        log2_e = 1.4426950408889634074
-        # Clamp so a -inf sink behaves as "no sink" instead of producing
-        # exp2(-inf - -inf) = NaN on fully masked rows.
-        sink_log2 = cute.arch.fmax(sink * log2_e, cutlass.Float32(-1.0e30))
-        for r in cutlass.range_constexpr(cute.size(row_sum)):
-            row_sum_r = self._threadquad_reduce_sum(row_sum[r])
-            row_max_log2 = row_max[r] * softmax_scale_log2
-            new_max_log2 = cute.arch.fmax(row_max_log2, sink_log2)
-            # row_max_log2 may be -inf (fully masked row): exp2(-inf) = 0.
-            correction = cute.math.exp2(row_max_log2 - new_max_log2, fastmath=True)
-            denom = row_sum_r * correction + cute.math.exp2(
-                sink_log2 - new_max_log2, fastmath=True
-            )
-            scale = correction * cute.arch.rcp_approx(denom)
             acc_O_mn[r, None] = acc_O_mn[r, None].load() * scale
 
     def _make_acc_tensor_mn_view(self, acc: cute.Tensor) -> cute.Tensor:
@@ -3047,10 +2937,10 @@ class FMHAV2Ampere:
 
 
 def _cutlass_to_cupy_dtype(cutlass_dtype):
+    if cutlass_dtype == cutlass.Float8E4M3FN:
+        return cp.uint8
     if cutlass_dtype == cutlass.Float16:
         return cp.float16
-    if cutlass_dtype == cutlass.Int8:
-        return cp.int8
     if cutlass_dtype == cutlass.BFloat16:
         # CuPy lacks a native bf16 dtype; store as raw uint16 bytes — `from_dlpack`
         # plus `element_type = cutlass.BFloat16` interpret it correctly device-side.
@@ -3131,8 +3021,8 @@ def _create_paged_kv_pool_tensor(
     exposes the logical ``(2P, H_kv, tokens_per_page, D)`` view consumed by
     ``__call_context_paged__`` while preserving physical NHD strides.
     """
-    if dtype not in (cutlass.Float16, cutlass.Int8):
-        raise ValueError("FMHA-v2 paged attention supports Float16 or Int8 K/V only")
+    if dtype not in (cutlass.Float16, cutlass.Float8E4M3FN):
+        raise ValueError("FMHA-v2 paged attention requires Float16 or Float8E4M3FN KV")
     if tokens_per_page != 128:
         raise ValueError("FMHA-v2 paged attention requires 128-token pages")
 
@@ -3229,13 +3119,24 @@ def _create_shd_tensor(
     return t, arr
 
 
+def _create_packed_block_range_tensor(total_q: int, fill: int = -1,
+                                      storage_free: bool = False):
+    """Create sequence-relative KV intervals indexed by packed query row."""
+    if storage_free:
+        return aot_placeholders.make_compact_tensor(
+            cutlass.Int32, (total_q,), stride_order=(0,), assumed_align=16
+        ).mark_compact_shape_dynamic(mode=0), None
+    values = cp.full((total_q,), fill, dtype=cp.int32)
+    return from_dlpack(values, assumed_align=16).mark_compact_shape_dynamic(mode=0), values
+
+
 def _create_block_range_tensor(batch_size: int, seqlen: int, fill: int = -1,
                                *, storage_free: bool = False):
     """(B, S) Int32 vision-block interval tensor (``mBlockBegin`` / ``mBlockEnd``).
 
-    The -1 fill is the text-row sentinel: the ``[begin, end]`` interval is
-    empty, so the kernel degenerates to plain causal masking.  B and S are
-    runtime-dynamic; the row stride is derived from S (compact packing).
+    Text rows use fill=-1 for begin and fill=-2 for end, forming an empty
+    interval with negative endpoints.  B and S are runtime-dynamic; the row
+    stride is derived from S (compact packing).
     """
     if storage_free:
         arr = None
@@ -3252,26 +3153,6 @@ def _create_block_range_tensor(batch_size: int, seqlen: int, fill: int = -1,
     )
     return t, arr
 
-
-
-def _create_scale_tensor(b: int, h: int, n: int, *, storage_free: bool = False):
-    """(B, H, N) Float32 dequantisation scales for the INT8 Q·Kᵀ kernel (all modes runtime-dynamic)."""
-    shape = (b, h, n)
-    if storage_free:
-        arr = None
-        t = aot_placeholders.make_compact_tensor(
-            cutlass.Float32, shape, stride_order=(2, 1, 0), assumed_align=16
-        )
-    else:
-        arr = cp.ones(shape, dtype=cp.float32)
-        t = from_dlpack(arr, assumed_align=16)
-    so = (0, 1, 2)
-    t = (
-        t.mark_compact_shape_dynamic(mode=0, stride_order=so)
-        .mark_compact_shape_dynamic(mode=1, stride_order=so)
-        .mark_compact_shape_dynamic(mode=2, stride_order=so)
-    )
-    return t, arr
 
 def _create_cu_seqlens_tensor(batch_size: int, seqlen: int,
                               *, storage_free: bool = False):
@@ -3290,6 +3171,36 @@ def _create_cu_seqlens_tensor(batch_size: int, seqlen: int,
         )
     else:
         arr = cp.arange(batch_size + 1, dtype=cp.int32) * seqlen
+        t = from_dlpack(arr, assumed_align=16)
+    t = t.mark_layout_dynamic(leading_dim=0).mark_compact_shape_dynamic(
+        mode=0, stride_order=(0,)
+    )
+    return t, arr
+
+
+def _create_attention_sink_tensor(num_q_heads: int, *, storage_free: bool = False):
+    """Create the per-query-head FP32 attention-sink descriptor."""
+    if storage_free:
+        arr = None
+        t = aot_placeholders.make_compact_tensor(
+            cutlass.Float32, (num_q_heads,), stride_order=(0,), assumed_align=16
+        )
+    else:
+        arr = cp.zeros(num_q_heads, dtype=cp.float32)
+        t = from_dlpack(arr, assumed_align=16)
+    return t, arr
+
+
+def _create_skip_softmax_scale_table(scale_factor: int, *,
+                                     storage_free: bool = False):
+    """(2,) Int32 one-row skip-softmax scale table ``[0, S]`` (flat S)."""
+    if storage_free:
+        arr = None
+        t = aot_placeholders.make_compact_tensor(
+            cutlass.Int32, (2,), stride_order=(0,), assumed_align=16,
+        )
+    else:
+        arr = cp.asarray([0, scale_factor], dtype=cp.int32)
         t = from_dlpack(arr, assumed_align=16)
     t = t.mark_layout_dynamic(leading_dim=0).mark_compact_shape_dynamic(
         mode=0, stride_order=(0,)
@@ -3325,13 +3236,8 @@ def _fmha_v2_reference(
     *,
     is_causal: bool,
     window_size_left: int,
-    sinks: Optional[cp.ndarray] = None,
 ) -> cp.ndarray:
-    """Small CuPy FP32 oracle for standalone FMHA-v2 kernel validation.
-
-    ``sinks`` (optional, ``(H_q,)`` FP32, scaled-logit space) adds a learned
-    attention-sink column to each query head's softmax denominator.
-    """
+    """Small CuPy FP32 oracle for standalone FMHA-v2 kernel validation."""
     batch_size, seqlen_q, num_q_heads, head_dim = q.shape
     seqlen_k = k.shape[1]
     num_kv_heads = k.shape[2]
@@ -3355,15 +3261,9 @@ def _fmha_v2_reference(
             scores = q_head_f32 @ k_head_f32.T
             scores *= softmax_scale
             scores = cp.where(mask, scores, -cp.inf)
-            row_max = cp.max(scores, axis=1, keepdims=True)
-            if sinks is not None:
-                row_max = cp.maximum(row_max, sinks[q_head])
-            scores -= row_max
+            scores -= cp.max(scores, axis=1, keepdims=True)
             probabilities = cp.exp(scores)
-            denominator = cp.sum(probabilities, axis=1, keepdims=True)
-            if sinks is not None:
-                denominator += cp.exp(sinks[q_head] - row_max)
-            probabilities /= denominator
+            probabilities /= cp.sum(probabilities, axis=1, keepdims=True)
             reference[batch, :, q_head, :] = probabilities @ v_head_f32
     return reference
 
@@ -3432,6 +3332,10 @@ def run(
     fmha_v2_context: bool = False,
     paged_kv: bool = False,
     paged_kv_ragged: bool = False,
+    paged_kv_non_causal: bool = False,
+    paged_kv_fp8: bool = False,
+    target_sm: Optional[int] = None,
+    paged_kv_two_pool: bool = False,
     paged_q_seqlens: Optional[Tuple[int, ...]] = None,
     paged_kv_seqlens: Optional[Tuple[int, ...]] = None,
     fmha_v2_vit: bool = False,
@@ -3439,11 +3343,8 @@ def run(
     window_size_left: int = -1,
     skip_rescale: bool = True,
     hybrid_exp2: bool = False,
-    d512_ws: bool = False,
-    d512_ws_i8: bool = False,
-    attention_sink: bool = False,
-    paged_kv_int8: bool = False,
-    paged_kv_i8qk: bool = False,
+    skip_softmax_threshold: Optional[float] = None,
+    skip_softmax: bool = False,
     warmup_iterations: int = 3,
     iterations: int = 10,
     skip_ref_check: bool = False,
@@ -3497,21 +3398,27 @@ def run(
         raise ValueError(f"{_tag} packed ViT mode is bidirectional; do not pass --is_causal")
     if fmha_v2_vit and vision_block:
         raise ValueError(f"{_tag} vision-block overlay is a Context FMHA mode, not packed ViT")
-    if paged_kv and vision_block:
+    if paged_kv and vision_block and not paged_kv_ragged:
         raise ValueError(f"{_tag} --paged_kv does not support the vision-block overlay")
-    if attention_sink and (not paged_kv or paged_kv_ragged):
-        raise ValueError(f"{_tag} --attention_sink requires --paged_kv (not --paged_kv_ragged)")
-    if paged_kv and not is_causal:
-        raise ValueError(f"{_tag} --paged_kv requires --is_causal")
-    if paged_kv_i8qk and not paged_kv_int8:
-        raise ValueError(f"{_tag} --paged_kv_i8qk requires --paged_kv_int8")
-    if paged_kv_int8 and (
-        not paged_kv or paged_kv_ragged or attention_sink or not export_only or head_dim > 256
-    ):
-        raise ValueError(
-            f"{_tag} --paged_kv_int8 requires --paged_kv with --export_only, head_dim <= 256, "
-            "no sink and no ragged variant (numerics are covered by test_fmha_v2_paged_i8.py)"
-        )
+    if paged_kv_ragged and vision_block and not export_only:
+        raise ValueError("Use contextAttentionTest for ragged vision-block numerical validation")
+    if paged_kv_ragged and vision_block and (head_dim not in (256, 512) or not is_causal):
+        raise ValueError("Ragged vision-block attention requires causal FP16 D256 or D512")
+    if paged_kv_two_pool and (not export_only or not paged_kv_non_causal or head_dim != 128):
+        raise ValueError("--paged_kv_two_pool is a d128 non-causal AOT export; use plugin tests for numerical validation")
+    if paged_kv_fp8 and not paged_kv_two_pool:
+        raise ValueError("FP8 paged prefix loading requires --paged_kv_two_pool")
+    if paged_kv_non_causal and not paged_kv_two_pool:
+        raise ValueError("Paged non-causal attention requires --paged_kv_two_pool")
+    if paged_kv_fp8 and (not paged_kv_non_causal or not paged_kv or head_dim != 128):
+        raise ValueError("FP8 paged KV requires --paged_kv --paged_kv_non_causal --head_dim 128")
+    if paged_kv_non_causal:
+        if not paged_kv:
+            raise ValueError(f"{_tag} --paged_kv_non_causal requires --paged_kv or --paged_kv_ragged")
+        if is_causal:
+            raise ValueError(f"{_tag} --paged_kv_non_causal is non-causal; do not pass --is_causal")
+    if paged_kv and not is_causal and not paged_kv_non_causal:
+        raise ValueError(f"{_tag} --paged_kv non-causal mode requires --paged_kv_non_causal")
     if paged_kv and (
         dtype != cutlass.Float16
         or n_block_size <= 0
@@ -3521,6 +3428,19 @@ def run(
             f"{_tag} --paged_kv requires Float16 Q/K/V/O and Bc that "
             "divides the 128-token page size"
         )
+    skip_softmax = skip_softmax or skip_softmax_threshold is not None
+    if skip_softmax and skip_softmax_threshold is None:
+        skip_softmax_threshold = 1e-6  # self-test lambda; the exported ABI takes the table
+    if skip_softmax:
+        if not paged_kv or paged_kv_ragged or window_size_left >= 0:
+            raise ValueError(
+                f"{_tag} --skip_softmax / --skip_softmax_threshold require --paged_kv (causal, "
+                "non-ragged) without --window_size_left"
+            )
+        if not 0.0 < skip_softmax_threshold < 1.0:
+            raise ValueError(f"{_tag} --skip_softmax_threshold must be in (0, 1)")
+        if seqlen_k < seqlen_q:
+            raise ValueError(f"{_tag} skip-softmax self-test needs seqlen_k >= seqlen_q")
     if vit_seqlens is not None:
         if not fmha_v2_vit:
             raise ValueError(f"{_tag} --vit_seqlens requires --fmha_v2_vit")
@@ -3555,7 +3475,7 @@ def run(
             f"head_dim={head_dim}, is_causal={is_causal}, "
             f"paged_kv={paged_kv}, kv_group={kv_group_size}, "
             f"Br={m_block_size}, Bc={n_block_size}, threads={num_threads}, "
-            f"skip_rescale={skip_rescale}"
+            f"skip_rescale={skip_rescale}, skip_softmax={skip_softmax}"
         )
     else:
         print(f"{_tag} Running FMHA-v2 CuTe DSL forward with:")
@@ -3563,9 +3483,12 @@ def run(
         print(f"{_tag}   B={batch_size}, S_q={seqlen_q}, S_k={seqlen_k}, "
               f"H_q={num_head}, kv_group={kv_group_size}")
         print(f"{_tag}   softmax_scale={softmax_scale}, is_causal={is_causal}")
-        print(f"{_tag}   paged_kv={paged_kv}")
+        print(f"{_tag}   paged_kv={paged_kv}, paged_kv_fp8={paged_kv_fp8}")
         print(f"{_tag}   Br={m_block_size}, Bc={n_block_size}, threads={num_threads}")
         print(f"{_tag}   skip_rescale={skip_rescale}, hybrid_exp2={hybrid_exp2}")
+        if skip_softmax:
+            print(f"{_tag}   skip_softmax lambda={skip_softmax_threshold} "
+                  f"(scale_factor S = lambda * seqlen_k = {skip_softmax_threshold * seqlen_k})")
         print(f"{_tag}   warmup={warmup_iterations}, iterations={iterations}, "
               f"skip_ref_check={skip_ref_check}, use_cold_l2={use_cold_l2}")
 
@@ -3590,9 +3513,8 @@ def run(
             fill_random=not export_only, storage_free=export_only,
         )
     else:
-        # INT8-QK: Q is INT8 data seen as 16-bit pairs, so D/2 columns.
         q_dyn, q_arr = _create_bsnd_tensor(
-            batch_size, seqlen_q, h_q, head_dim // 2 if paged_kv_i8qk else head_dim, dtype,
+            batch_size, seqlen_q, h_q, head_dim, dtype,
             fill_random=not export_only, storage_free=export_only,
         )
     k_dyn, k_arr = _create_bsnd_tensor(
@@ -3603,6 +3525,33 @@ def run(
         batch_size, seqlen_k, h_kv, head_dim, dtype,
         fill_random=not export_only, storage_free=export_only,
     )
+    # Skip-softmax self-test data: K on the causal diagonal (key i + offset for
+    # query i) is 8*Q of the group's first head, so each row's running max is
+    # set by its first (diagonal) tile and every earlier tile falls far below
+    # lambda (diagonal score ~ 8*D/3/sqrt(D) vs off-diagonal sigma ~ 8/3, i.e.
+    # >= 5 sigma even at D=64, so the skipped mass is negligible and the dense
+    # reference gate still applies). Uniform random data almost never trips the
+    # predicate, so --skip_ref_check (random data) benchmarks the never-firing
+    # skip build against dense; FMHA_V2_HOT_DIAGONAL=1 keeps the hot data under
+    # --skip_ref_check to benchmark the all-skip bound at lengths whose FP32
+    # reference would not fit in memory.
+    hot_diagonal = skip_softmax and not export_only and (
+        not skip_ref_check or bool(os.getenv("FMHA_V2_HOT_DIAGONAL"))
+    )
+
+    def make_hot_diagonal(q_hot, k_hot):
+        diag_offset = seqlen_k - seqlen_q
+        for kv_head in range(h_kv):
+            # Every Q head of the GQA group shares the first head's rows so all
+            # of them see the hot diagonal (else only 1/kv_group_size skips).
+            for q_head in range(kv_head * kv_group_size + 1, (kv_head + 1) * kv_group_size):
+                q_hot[:, :, q_head, :] = q_hot[:, :, kv_head * kv_group_size, :]
+            k_hot[:, diag_offset:diag_offset + seqlen_q, kv_head, :] = (
+                8 * q_hot[:, :, kv_head * kv_group_size, :]
+            )
+
+    if hot_diagonal:
+        make_hot_diagonal(q_arr, k_arr)
     if paged_kv_ragged:
         o_dyn, o_arr = _create_shd_tensor(
             total_q_seq_len, h_q, head_dim, dtype,
@@ -3631,12 +3580,15 @@ def run(
         )
     block_begin_dyn = None
     block_end_dyn = None
-    if vision_block:
+    if vision_block and paged_kv_ragged:
+        block_begin_dyn, _ = _create_packed_block_range_tensor(total_q_seq_len, storage_free=export_only)
+        block_end_dyn, _ = _create_packed_block_range_tensor(total_q_seq_len, fill=-2, storage_free=export_only)
+    elif vision_block:
         block_begin_dyn, _ = _create_block_range_tensor(
             batch_size, seqlen_q, storage_free=export_only
         )
         block_end_dyn, _ = _create_block_range_tensor(
-            batch_size, seqlen_q, storage_free=export_only
+            batch_size, seqlen_q, fill=-2, storage_free=export_only
         )
 
     kv_pool_dyn = None
@@ -3654,15 +3606,9 @@ def run(
             tokens_per_page,
             h_kv,
             head_dim,
-            cutlass.Int8 if paged_kv_int8 else dtype,
+            cutlass.Float8E4M3FN if paged_kv_fp8 else dtype,
             storage_free=export_only,
         )
-        kv_pool16_dyn = None
-        if paged_kv_i8qk:
-            # The same pool memory as a 16-bit (2P, Hkv, 128, D/2) view: K is read through it.
-            kv_pool16_dyn, _ = _create_paged_kv_pool_tensor(
-                num_flat_pages, tokens_per_page, h_kv, head_dim // 2, cutlass.Float16, storage_free=True
-            )
         if export_only:
             page_list_dyn = _make_page_list_placeholder(
                 batch_size, max_pages_per_seq
@@ -3734,52 +3680,9 @@ def run(
         packed_varlen=fmha_v2_vit or paged_kv_ragged,
         skip_rescale=skip_rescale,
         hybrid_exp2=hybrid_exp2,
-        has_sink=attention_sink,
-        kv_int8=paged_kv_int8,
-        qk_int8=paged_kv_i8qk,
+        skip_softmax=skip_softmax,
+        software_fp8=target_sm in (80, 86, 87),
     )
-    sink_dyn = None
-    sink_arr = None
-    if attention_sink:
-        if export_only:
-            sink_dyn = aot_placeholders.make_compact_tensor(
-                cutlass.Float32, (h_q,), stride_order=(0,), assumed_align=16
-            )
-        else:
-            # Spread of sink logits: well below, near and above typical scaled logits.
-            sink_arr = cp.linspace(-4.0, 8.0, h_q).astype(cp.float32)
-            sink_dyn = from_dlpack(sink_arr, assumed_align=16)
-        sink_dyn = sink_dyn.mark_layout_dynamic(leading_dim=0).mark_compact_shape_dynamic(
-            mode=0, stride_order=(0,)
-        )
-    if d512_ws:
-        # Warp-specialized head-512 causal context kernel (same ABI as
-        # __call_context__); see fmha_d512_ws.py.
-        if not (fmha_v2_context and head_dim in (256, 512) and is_causal and window_size_left < 0
-                and not vision_block):
-            raise ValueError(f"{_tag} --d512_ws needs --fmha_v2_context, head_dim 256 or 512, causal, no window")
-        from fmha_d512_ws import FMHAV2D512WS
-        fa2_fwd = FMHAV2D512WS(is_causal=True, skip_rescale=skip_rescale, head_dim=head_dim)
-    if d512_ws_i8:
-        # INT8 Q·Kᵀ variant (fmha_d512_ws_i8.py): Q/K are int8 passed as a 16-bit view with D = 256,
-        # plus per-row Q scales (B, H, Sq) and per-32-key-tile K scales (B, Hkv, ceil(Sk / 32)).
-        if not (fmha_v2_context and head_dim in (256, 512) and is_causal and window_size_left < 0
-                and not vision_block):
-            raise ValueError(f"{_tag} --d512_ws_i8 needs --fmha_v2_context, head_dim 256 or 512, causal, no window")
-        from fmha_d512_ws_i8 import FMHAV2D512WSI8
-        fa2_fwd = FMHAV2D512WSI8(is_causal=True, skip_rescale=skip_rescale, head_dim=head_dim)
-        q_dyn, q_arr = _create_bsnd_tensor(
-            batch_size, seqlen_q, h_q, head_dim // 2, dtype,
-            fill_random=False, storage_free=export_only,
-        )
-        k_dyn, k_arr = _create_bsnd_tensor(
-            batch_size, seqlen_k, h_kv, head_dim // 2, dtype,
-            fill_random=False, storage_free=export_only,
-        )
-        q_scale_dyn, _ = _create_scale_tensor(batch_size, h_q, seqlen_q, storage_free=export_only)
-        k_scale_dyn, _ = _create_scale_tensor(
-            batch_size, h_kv, (seqlen_k + 31) // 32, storage_free=export_only
-        )
 
     current_stream = (
         aot_placeholders.make_stream()
@@ -3795,6 +3698,33 @@ def run(
         else cutlass.Int32(utils.HardwareInfo().get_device_multiprocessor_count())
     )
 
+    # Skip-softmax runtime args: the exported ABI takes only the scale table
+    # (one row [0, S], S = lambda * seqlen_k); the reference self-test build
+    # additionally takes two Int32[1] (skipped, visited) warp-tile counters.
+    # Benchmarks (--skip_ref_check) use the exported ABI.
+    skip_softmax_args = ((cutlass.Float32(0.03125), cutlass.Float32(0.015625))
+                         if paged_kv_fp8 else ())
+    skip_count_arr = total_count_arr = None
+    skip_softmax_verify = skip_softmax and not export_only and not skip_ref_check
+    if paged_kv_two_pool:
+        action_pool_dyn, _ = _create_paged_kv_pool_tensor(
+            2 * batch_size, 128, h_kv, head_dim, cutlass.Float16, storage_free=True)
+        action_pages_dyn = _make_page_list_placeholder(batch_size, 1)
+        skip_softmax_args = (cutlass.Float32(0.03125), cutlass.Float32(0.015625),
+                             action_pool_dyn, action_pages_dyn)
+    if skip_softmax:
+        skip_table_dyn, _skip_table_arr = _create_skip_softmax_scale_table(
+            int(skip_softmax_threshold * seqlen_k), storage_free=export_only
+        )
+        skip_softmax_args = (skip_table_dyn,)
+        if skip_softmax_verify:
+            skip_count_arr = cp.zeros(1, dtype=cp.int32)
+            total_count_arr = cp.zeros(1, dtype=cp.int32)
+            skip_softmax_args += (
+                from_dlpack(skip_count_arr, assumed_align=16),
+                from_dlpack(total_count_arr, assumed_align=16),
+            )
+
     # Optional ptxas pass-through (FMHA_V2_PTXAS_VERBOSE=1 / FMHA_V2_PTXAS_OPTS=...).
     _ptx_parts = []
     if os.getenv("FMHA_V2_PTXAS_VERBOSE"):
@@ -3802,6 +3732,12 @@ def run(
     _extra_ptx = os.getenv("FMHA_V2_PTXAS_OPTS", "")
     if _extra_ptx:
         _ptx_parts.append(_extra_ptx)
+    if skip_softmax and "-O" not in _extra_ptx:
+        # ptxas -O3 mis-allocates the skip build once acc_O reaches 128 regs/thread
+        # (D >= 256): the same PTX assembles to 32 regs + 17 KB of spills at -O3 and
+        # to 249 regs, 0 spills at -O2 (CUDA 13.1, sm_100a). -O2 is also faster for
+        # D = 64/128 here.
+        _ptx_parts.append("-O2")
     compile_options = (
         {"options": f"--ptxas-options={','.join(_ptx_parts)}"} if _ptx_parts else {}
     )
@@ -3809,77 +3745,40 @@ def run(
     print(f"{_tag} Compiling kernel...")
     t0 = time.time()
     if paged_kv_ragged:
+        attention_sinks_dyn, _attention_sinks_arr = _create_attention_sink_tensor(
+            h_q, storage_free=export_only
+        )
         compiled_fa2 = cute.compile(
-            fa2_fwd.__call_context_paged_ragged__,
+            (fa2_fwd.__call_context_paged_ragged_vision__
+             if vision_block else fa2_fwd.__call_context_paged_ragged__),
             q_dyn,
             kv_pool_dyn,
             page_list_dyn,
             o_dyn,
             cu_q_dyn,
             cu_k_dyn,
+            attention_sinks_dyn,
+            cutlass.Int32(0),
             cutlass.Int32(max_q_seq_len),
             cutlass.Int32(max(window_size_left, 0)),
             cutlass.Float32(softmax_scale),
             _sm_count,
             current_stream,
-            **compile_options,
-        )
-    elif paged_kv and attention_sink:
-        compiled_fa2 = cute.compile(
-            fa2_fwd.__call_context_paged_sink__,
-            q_dyn,
-            kv_pool_dyn,
-            page_list_dyn,
-            o_dyn,
-            cu_q_dyn,
-            cu_k_dyn,
-            sink_dyn,
-            cutlass.Int32(max(window_size_left, 0)),
-            cutlass.Float32(softmax_scale),
-            _sm_count,
-            current_stream,
-            **compile_options,
-        )
-    elif paged_kv and paged_kv_i8qk:
-        q_scale_dyn, _ = _create_scale_tensor(batch_size, h_q, seqlen_q, storage_free=True)
-        compiled_fa2 = cute.compile(
-            fa2_fwd.__call_context_paged_i8qk__,
-            q_dyn,
-            q_scale_dyn,
-            kv_pool_dyn,
-            kv_pool16_dyn,
-            page_list_dyn,
-            o_dyn,
-            cu_q_dyn,
-            cu_k_dyn,
-            cutlass.Int32(max(window_size_left, 0)),
-            cutlass.Float32(softmax_scale),
-            cutlass.Float32(1.0),  # k_scale
-            cutlass.Float32(1.0),  # v_scale
-            _sm_count,
-            current_stream,
-            **compile_options,
-        )
-    elif paged_kv and paged_kv_int8:
-        compiled_fa2 = cute.compile(
-            fa2_fwd.__call_context_paged_i8__,
-            q_dyn,
-            kv_pool_dyn,
-            page_list_dyn,
-            o_dyn,
-            cu_q_dyn,
-            cu_k_dyn,
-            cutlass.Int32(max(window_size_left, 0)),
-            cutlass.Float32(softmax_scale),
-            cutlass.Float32(1.0),  # k_scale
-            cutlass.Float32(1.0),  # v_scale
-            _sm_count,
-            current_stream,
+            *([block_begin_dyn, block_end_dyn] if vision_block else []),
             **compile_options,
         )
     elif paged_kv:
+        paged_entry = fa2_fwd.__call_context_paged__
+        if paged_kv_two_pool:
+            paged_entry = fa2_fwd.__call_context_paged_two_pool__
+        if skip_softmax:
+            paged_entry = (
+                fa2_fwd.__call_context_paged_skipsoftmax_verify__
+                if skip_softmax_verify
+                else fa2_fwd.__call_context_paged_skipsoftmax__
+            )
         compiled_fa2 = cute.compile(
-            fa2_fwd.__call_context_paged__,
+            paged_entry,
             q_dyn,
             kv_pool_dyn,
             page_list_dyn,
@@ -3890,6 +3789,7 @@ def run(
             cutlass.Float32(softmax_scale),
             _sm_count,
             current_stream,
+            *skip_softmax_args,
             **compile_options,
         )
     elif fmha_v2_vit:
@@ -3932,31 +3832,6 @@ def run(
             current_stream,
             **compile_options,
         )
-    elif d512_ws_i8:
-        compiled_fa2 = cute.compile(
-            fa2_fwd.__call_context__,
-            q_dyn,
-            k_dyn,
-            v_dyn,
-            o_dyn,
-            q_scale_dyn,
-            k_scale_dyn,
-            cu_k_dyn,
-            block_begin_dyn,
-            block_end_dyn,
-            cutlass.Int32(max(window_size_left, 0)),
-            cutlass.Float32(softmax_scale),
-            cutlass.Float32(1.0),
-            cutlass.Float32(1.0),
-            cutlass.Float32(1.0),
-            cutlass.Float32(1.0),
-            _sm_count,
-            current_stream,
-            **compile_options,
-        )
-        if not export_only:
-            print(f"{_tag} --d512_ws_i8 runs only as an export here; test it with test_i8.py")
-            return None
     elif fmha_v2_context:
         compiled_fa2 = cute.compile(
             fa2_fwd.__call_context__,
@@ -4019,25 +3894,14 @@ def run(
             o_dyn,
             cu_q_dyn,
             cu_k_dyn,
+            attention_sinks_dyn,
+            cutlass.Int32(0),
             cutlass.Int32(max_q_seq_len),
             cutlass.Int32(max(window_size_left, 0)),
             cutlass.Float32(softmax_scale),
             cutlass.Int32(utils.HardwareInfo().get_device_multiprocessor_count()),
             current_stream,
-        )
-    elif paged_kv and attention_sink:
-        compiled_fa2(
-            q_dyn,
-            kv_pool_dyn,
-            page_list_dyn,
-            o_dyn,
-            cu_q_dyn,
-            cu_k_dyn,
-            sink_dyn,
-            cutlass.Int32(max(window_size_left, 0)),
-            cutlass.Float32(softmax_scale),
-            _sm_count,
-            current_stream,
+            *([block_begin_dyn, block_end_dyn] if vision_block else []),
         )
     elif paged_kv:
         compiled_fa2(
@@ -4051,6 +3915,7 @@ def run(
             cutlass.Float32(softmax_scale),
             _sm_count,
             current_stream,
+            *skip_softmax_args,
         )
     elif fmha_v2_vit:
         compiled_fa2(
@@ -4101,7 +3966,6 @@ def run(
             else _fmha_v2_reference(
                 q_arr, k_arr, v_arr, softmax_scale,
                 is_causal=is_causal, window_size_left=window_size_left,
-                sinks=sink_arr,
             )
         )
         _report_reference_error(
@@ -4133,21 +3997,25 @@ def run(
         )
     elif paged_kv:
         print(f"{_tag} PAGED_KV_REFERENCE_SKIPPED")
-
-    if attention_sink:
-        # The benchmark harness below has no sink-aware tensor sets; the
-        # reference check above is the validation for this variant.
-        print(f"{_tag} ATTENTION_SINK_DONE: benchmark skipped for the sink variant")
-        return None
+    if skip_softmax_verify:
+        skipped = int(skip_count_arr.get()[0])
+        visited = int(total_count_arr.get()[0])
+        print(
+            f"{_tag} skip_softmax: skipped {skipped} / {visited} non-diagonal "
+            f"warp-tiles (rate {skipped / max(visited, 1):.4f})"
+        )
+        if skipped == 0:
+            raise RuntimeError(f"{_tag} skip-softmax self-test: no warp-tile was skipped")
 
     def generate_tensors():
         if paged_kv:
+            q_w_arr = None
             if paged_kv_ragged:
                 q_w, _ = _create_shd_tensor(
                     total_q_seq_len, h_q, head_dim, dtype, fill_random=True
                 )
             else:
-                q_w, _ = _create_bsnd_tensor(
+                q_w, q_w_arr = _create_bsnd_tensor(
                     batch_size, seqlen_q, h_q, head_dim, dtype, fill_random=True
                 )
             k_w, k_w_arr = _create_bsnd_tensor(
@@ -4156,6 +4024,8 @@ def run(
             v_w, v_w_arr = _create_bsnd_tensor(
                 batch_size, seqlen_k, h_kv, head_dim, dtype, fill_random=True
             )
+            if hot_diagonal:
+                make_hot_diagonal(q_w_arr, k_w_arr)
             if paged_kv_ragged:
                 o_w, _ = _create_shd_tensor(
                     total_q_seq_len, h_q, head_dim, dtype, fill_random=False
@@ -4209,6 +4079,8 @@ def run(
                     o_w,
                     cu_q_w,
                     cu_k_w,
+                    attention_sinks_dyn,
+                    cutlass.Int32(0),
                     cutlass.Int32(max_q_seq_len),
                     cutlass.Int32(max(window_size_left, 0)),
                     cutlass.Float32(softmax_scale),
@@ -4226,6 +4098,7 @@ def run(
                 cutlass.Float32(softmax_scale),
                 _sm_count,
                 current_stream,
+                *skip_softmax_args,
             )
         if fmha_v2_vit:
             total_s = sum(packed_lengths)
@@ -4273,7 +4146,7 @@ def run(
             block_end_w = None
             if vision_block:
                 block_begin_w, _ = _create_block_range_tensor(batch_size, seqlen_q)
-                block_end_w, _ = _create_block_range_tensor(batch_size, seqlen_q)
+                block_end_w, _ = _create_block_range_tensor(batch_size, seqlen_q, fill=-2)
             return testing.JitArguments(
                 q_w,
                 k_w,
@@ -4309,7 +4182,7 @@ def run(
         block_end_w = None
         if vision_block:
             block_begin_w, _ = _create_block_range_tensor(batch_size, seqlen_q)
-            block_end_w, _ = _create_block_range_tensor(batch_size, seqlen_q)
+            block_end_w, _ = _create_block_range_tensor(batch_size, seqlen_q, fill=-2)
         return testing.JitArguments(
             q_w, k_w, v_w, o_w, cu_q_w, cu_k_w, block_begin_w, block_end_w,
             softmax_scale, h_kv, current_stream
@@ -4401,6 +4274,15 @@ def _parse_args(argv=None):
         action="store_true",
         help="Export native paged FMHA-v2 with packed [total_q, H, D] Q/O.",
     )
+    p.add_argument("--paged_kv_two_pool", action="store_true", help="Separate read-only prefix and FP16 action pools")
+    p.add_argument("--paged_kv_fp8", action="store_true", help="FP8 E4M3 paged KV with FP16 Q/O")
+    p.add_argument("--target_sm", type=int, default=None, help="Explicit AOT target SM for FP8 conversion")
+    p.add_argument(
+        "--paged_kv_non_causal",
+        action="store_true",
+        help="Explicitly compile native paged non-causal attention; "
+        "requires --paged_kv or --paged_kv_ragged and forbids --is_causal.",
+    )
     p.add_argument(
         "--benchmark_paged_kv_ragged",
         action="store_true",
@@ -4440,16 +4322,23 @@ def _parse_args(argv=None):
                    help="Tier-1: clamp rescale factor to 1.0 when within 2^-8 of unity.")
     p.add_argument("--hybrid_exp2", action="store_true",
                    help="Scaffold for FA4-style 75%% MUFU + 25%% polynomial exp2 (not validated).")
-    p.add_argument("--d512_ws", action="store_true",
-                   help="Use the warp-specialized causal context kernel (fmha_d512_ws.py; head 256 or 512).")
-    p.add_argument("--d512_ws_i8", action="store_true",
-                   help="Causal context with INT8 Q·Kᵀ (fmha_d512_ws_i8.py; head 256 or 512); export only.")
-    p.add_argument("--attention_sink", action="store_true",
-                   help="Compile the learned attention-sink paged context variant (requires --paged_kv).")
-    p.add_argument("--paged_kv_int8", action="store_true",
-                   help="Compile the INT8-pool paged context variant (requires --paged_kv --export_only).")
-    p.add_argument("--paged_kv_i8qk", action="store_true",
-                   help="With --paged_kv_int8: Q.K^T on INT8 MMA (Q per-row INT8, K read from the pool as 16-bit pairs).")
+    p.add_argument(
+        "--skip_softmax",
+        action="store_true",
+        help="Compile the skip-softmax (BLASST) path into the native-paged causal "
+        "kernel with the scale-table ABI (what the AOT paged kernels ship); the "
+        "local self-test then uses lambda = 1e-6.",
+    )
+    p.add_argument(
+        "--skip_softmax_threshold",
+        type=float,
+        default=None,
+        help="Compile the skip-softmax (BLASST) path into the native-paged causal "
+        "kernel: a warp skips a KV tile when exp(scale*(tile_max - running_max)) "
+        "< lambda for all its rows. The VALUE only drives the local self-test "
+        "(lambda in (0,1)); the exported kernel takes the calibrated scale "
+        "factor S as a trailing runtime argument and derives lambda = S / seqlen_kv.",
+    )
     p.add_argument("--warmup_iterations", type=int, default=3)
     p.add_argument("--iterations", type=int, default=10)
     p.add_argument("--skip_ref_check", action="store_true")
@@ -4497,6 +4386,10 @@ def main():
         fmha_v2_context=args.fmha_v2_context,
         paged_kv=args.paged_kv,
         paged_kv_ragged=args.paged_kv_ragged or args.benchmark_paged_kv_ragged,
+        paged_kv_non_causal=args.paged_kv_non_causal,
+        paged_kv_fp8=args.paged_kv_fp8,
+        target_sm=args.target_sm,
+        paged_kv_two_pool=args.paged_kv_two_pool,
         paged_q_seqlens=paged_q_seqlens,
         paged_kv_seqlens=paged_kv_seqlens,
         fmha_v2_vit=args.fmha_v2_vit,
@@ -4504,11 +4397,8 @@ def main():
         window_size_left=args.window_size_left,
         skip_rescale=args.skip_rescale,
         hybrid_exp2=args.hybrid_exp2,
-        d512_ws=args.d512_ws,
-        d512_ws_i8=args.d512_ws_i8,
-        attention_sink=args.attention_sink,
-        paged_kv_int8=args.paged_kv_int8,
-        paged_kv_i8qk=args.paged_kv_i8qk,
+        skip_softmax_threshold=args.skip_softmax_threshold,
+        skip_softmax=args.skip_softmax,
         warmup_iterations=args.warmup_iterations,
         iterations=args.iterations,
         skip_ref_check=args.skip_ref_check or args.benchmark_paged_kv_ragged,

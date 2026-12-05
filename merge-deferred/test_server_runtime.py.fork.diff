@@ -1,0 +1,41 @@
+diff --git a/tests/python-unittests/test_server_runtime.py b/tests/python-unittests/test_server_runtime.py
+index 2819ca9..2e72dd8 100644
+--- a/tests/python-unittests/test_server_runtime.py
++++ b/tests/python-unittests/test_server_runtime.py
+@@ -175,7 +175,7 @@ def _message_runtime():
+                            MessageToolCall=_NativeMessageValue)
+ 
+ 
+-def test_message_conversion_preserves_string_tool_call_arguments():
++def test_message_conversion_parses_string_tool_call_arguments_to_objects():
+     messages = _convert_messages_to_cpp(
+         _message_runtime(),
+         [{
+@@ -197,7 +197,8 @@ def test_message_conversion_preserves_string_tool_call_arguments():
+     assert messages[0].has_tool_calls
+     assert messages[0].has_content
+     assert messages[0].content_is_null
+-    assert messages[0].tool_calls[0].arguments_is_string
++    # String arguments are parsed and handed to the template as an object (provider templates iterate them).
++    assert not messages[0].tool_calls[0].arguments_is_string
+     assert messages[0].tool_calls[0].arguments == '{"city":"Paris"}'
+ 
+ 
+@@ -690,7 +691,7 @@ def test_native_chat_template_derives_hybrid_mtp_replay_tail(monkeypatch):
+     llm = _bare_llm(SimpleNamespace(has_draft_model=lambda: True))
+     llm._rt = runtime_module
+     llm._context_cache_config = ContextCacheConfig(enabled=True)
+-    llm._prepare_messages_for_runtime = lambda _messages: ([], [])
++    llm._prepare_messages_for_runtime = lambda _messages, _apply_chat_template=True: ([], [])
+     monkeypatch.setattr(engine_module, "_load_audio_buffers",
+                         lambda *_args: [])
+ 
+@@ -752,6 +753,8 @@ def test_runtime_load_forwards_context_cache_config(monkeypatch, engine_type):
+     llm._media_dir = ""
+     llm._model_dir = "/model"
+     llm._draft_model_dir = "/draft"
++    llm._checkpoint_dir = "/model"
++    llm._draft_checkpoint_dir = "/draft"
+     llm._draft_top_k = 4
+     llm._draft_step = 3
+     llm._verify_tree_size = 8

@@ -64,19 +64,13 @@ struct ContextCacheMetrics
     ContextCachePoolMetrics draftKvPages;
     ContextCachePoolMetrics recurrentSnapshots;
     ContextCachePoolMetrics partialKvSnapshots;
+    ContextCachePoolMetrics swaKvPages;
     uint64_t evictedRecords{};
     uint64_t reclaimedBaseKvPages{};
     uint64_t reclaimedDraftKvPages{};
     uint64_t reclaimedRecurrentSnapshots{};
     uint64_t reclaimedPartialKvSnapshots{};
-    //! Host KV tier: records moved to host slots, restored on a hit, dropped to make host room, and pages copied back.
-    uint64_t demotedRecords{};
-    uint64_t promotedRecords{};
-    uint64_t hostEvictedRecords{};
-    uint64_t restoredPages{};
-    uint64_t supersededRecords{};
-    //! Host slots in use out of the pool (capacity 0 when the tier is off).
-    ContextCachePoolMetrics hostKvSlots;
+    uint64_t reclaimedSwaKvPages{};
 };
 
 } // namespace rt

@@ -1,0 +1,45 @@
+--- registryBuilder.cpp
++++ registryBuilder.cpp
+@@ -223,7 +230,11 @@ TensorRegistry buildRegistryForLLM(LLMEngineConfig const& cfg, std::optional<int
+                 || cfg.specDecodeType == SpecDecodeMode::kDSpark)
+             {
+                 bool const useReplay = cfg.recurrentSpecVerifyUsesReplay;
+-                if (useReplay)
++                if (convOnly)
++                {
++                    // conv-only layer: only the intermediate conv state below
++                }
++                else if (useReplay)
+                 {
+                     // replay_da_state_%d: [tokens, recurrentNumHeads]
+                     addMambaTensor(binding_names::kReplayDaStateTemplate, TensorIO::kOutput, nvinfer1::DataType::kFLOAT,
+@@ -335,7 +347,7 @@ TensorRegistry buildRegistryForSpecDecodeDraft(DeploymentConfig const& bundle)
+ 
+     // hidden_states_from_draft: [physicalTokens, draftHiddenSize] HALF
+     reg.addTensor({binding_names::kDraftModelHiddenStates, TensorIO::kInput, nvinfer1::DataType::kHALF,
+-        {sym(&InferenceDims::seqLen), fixed(draftHiddenSize)}});
++        {sym(&InferenceDims::seqLen), fixed(draftStateWidth)}});
+ 
+     addKVPageTableSpec(reg, cfg);
+ 
+@@ -368,7 +380,7 @@ TensorRegistry buildRegistryForSpecDecodeDraft(DeploymentConfig const& bundle)
+ 
+     // hidden_states (output): [selectedRows, draftHiddenSize] HALF
+     reg.addTensor({binding_names::kOutputHiddenStates, TensorIO::kOutput, nvinfer1::DataType::kHALF,
+-        {sym(&InferenceDims::selectLen), fixed(draftHiddenSize)}});
++        {sym(&InferenceDims::selectLen), fixed(draftStateWidth)}});
+ 
+     // ---------------------------------------------------------------
+     // KV cache (draft engine always uses plugin path)
+@@ -432,8 +444,9 @@ TensorRegistry buildRegistryForDFlashDraft(DeploymentConfig const& bundle)
+     {
+         int32_t const proposalLen = bundle.specConfig->dflashBlockSize - 1;
+         int32_t const selectorTopK = cfg.specSelectorTopK;
+-        check::check(proposalLen >= 1 && proposalLen <= 15 && selectorTopK == 16,
+-            "DFlash2 draft registry requires runtime block_size in [2, 16] and selector_top_k=16");
++        check::check(proposalLen >= 1 && proposalLen <= 15
++                && (cfg.specUbtree ? (selectorTopK >= 2 && selectorTopK <= 64) : selectorTopK == 16),
++            "DFlash2 draft registry requires runtime block_size in [2, 16] and selector_top_k=16 (2 to 64 for UBTree)");
+         reg.addTensor({binding_names::kSpecProposalSupportIds, TensorIO::kOutput, nvinfer1::DataType::kINT32,
+             {sym(&InferenceDims::batch), fixed(proposalLen), fixed(selectorTopK)}});
+         reg.addTensor({binding_names::kSpecProposalUnaryValues, TensorIO::kOutput, nvinfer1::DataType::kFLOAT,

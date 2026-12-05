@@ -73,7 +73,8 @@ AOT_PLACEHOLDER_V = 128
 AOT_PLACEHOLDER_SEQLEN = 2
 
 
-def _define_prefill_kernel():
+def _define_prefill_kernel(packed_varlen=False):
+    """``packed_varlen``: token-major q/k/v/a/b/o and context_lengths as exclusive token offsets [n + 1]."""
     @cute.kernel
     def gdn_kernel_prefill(
         h0_source: cute.Tensor,
@@ -101,8 +102,12 @@ def _define_prefill_kernel():
         block_id, _, _ = cute.arch.block_idx()
         v_tile = block_id % num_v_tiles
         batch_idx = block_id // num_v_tiles
-        HV = v.layout.shape[2]
-        H = q.layout.shape[2]
+        if cutlass.const_expr(packed_varlen):
+            HV = v.layout.shape[1]
+            H = q.layout.shape[1]
+        else:
+            HV = v.layout.shape[2]
+            H = q.layout.shape[2]
         i_n = batch_idx // HV
         i_hv = batch_idx % HV
         i_h = i_hv // (HV // H)
@@ -114,7 +119,15 @@ def _define_prefill_kernel():
         v_in_tile = warp_idx * V_PER_WARP + lane % V_PER_WARP
         v_global = v_tile * TILE_V + v_in_tile
         k_base = k_part * K_PER_THREAD
-        ctx_len = cutlass.Int32(context_lengths[i_n])
+        token_begin = cutlass.Int32(0)
+        if cutlass.const_expr(packed_varlen):
+            total_tokens = q.layout.shape[0]
+            token_begin = max(0, min(cutlass.Int32(context_lengths[i_n]), total_tokens))
+            token_end = max(token_begin, min(cutlass.Int32(context_lengths[i_n + 1]), total_tokens))
+            ctx_len = token_end - token_begin
+            seq_len = ctx_len
+        else:
+            ctx_len = cutlass.Int32(context_lengths[i_n])
         r_A = cute.exp(cutlass.Float32(A_log[i_hv]))
         r_dt_bias = cutlass.Float32(dt_bias[i_hv])
 
@@ -143,8 +156,12 @@ def _define_prefill_kernel():
                     sum_q = cutlass.Float32(0.0)
                     sum_k = cutlass.Float32(0.0)
                     for j in cutlass.range_constexpr(K_PER_LANE):
-                        rk[j] = cutlass.Float32(k[i_n, t, i_h, lane * K_PER_LANE + j])
-                        rq[j] = cutlass.Float32(q[i_n, t, i_h, lane * K_PER_LANE + j])
+                        if cutlass.const_expr(packed_varlen):
+                            rk[j] = cutlass.Float32(k[token_begin + t, i_h, lane * K_PER_LANE + j])
+                            rq[j] = cutlass.Float32(q[token_begin + t, i_h, lane * K_PER_LANE + j])
+                        else:
+                            rk[j] = cutlass.Float32(k[i_n, t, i_h, lane * K_PER_LANE + j])
+                            rq[j] = cutlass.Float32(q[i_n, t, i_h, lane * K_PER_LANE + j])
                         sum_k += rk[j] * rk[j]
                         sum_q += rq[j] * rq[j]
                     k_scale = cutlass.Float32(1.0)
@@ -158,10 +175,18 @@ def _define_prefill_kernel():
                     for j in cutlass.range_constexpr(K_PER_LANE):
                         sK[(c, lane * K_PER_LANE + j)] = rk[j] * k_scale
                         sQ[(c, lane * K_PER_LANE + j)] = rq[j] * q_scale
-                    sV[(c, lane)] = cutlass.Float32(v[i_n, t, i_hv, v_tile * TILE_V + lane])
+                    if cutlass.const_expr(packed_varlen):
+                        sV[(c, lane)] = cutlass.Float32(v[token_begin + t, i_hv, v_tile * TILE_V + lane])
+                    else:
+                        sV[(c, lane)] = cutlass.Float32(v[i_n, t, i_hv, v_tile * TILE_V + lane])
                     if lane == 0:
                         # g = exp(-exp(A_log) * softplus(a + dt_bias)), beta = sigmoid(b).
-                        x = cutlass.Float32(a[i_n, t, i_hv]) + r_dt_bias
+                        if cutlass.const_expr(packed_varlen):
+                            x = cutlass.Float32(a[token_begin + t, i_hv]) + r_dt_bias
+                            b_t = cutlass.Float32(b[token_begin + t, i_hv])
+                        else:
+                            x = cutlass.Float32(a[i_n, t, i_hv]) + r_dt_bias
+                            b_t = cutlass.Float32(b[i_n, t, i_hv])
                         softplus_x = x
                         if softplus_beta * x <= softplus_threshold:
                             softplus_x = cutlass.Float32(
@@ -170,7 +195,7 @@ def _define_prefill_kernel():
                             )
                         sG[c] = cute.exp(-r_A * softplus_x)
                         sBeta[c] = cutlass.Float32(1.0) / (
-                            cutlass.Float32(1.0) + cute.exp(-cutlass.Float32(b[i_n, t, i_hv])))
+                            cutlass.Float32(1.0) + cute.exp(-b_t))
             cute.arch.barrier()
 
             # ---- Recurrence over the chunk.
@@ -197,10 +222,14 @@ def _define_prefill_kernel():
                         for offset in [V_PER_WARP, 2 * V_PER_WARP]:
                             sum_hq += cute.arch.shuffle_sync_bfly(sum_hq, offset=offset, mask=-1, mask_and_clamp=31)
                         if k_part == 0:
-                            o[(i_n, t, i_hv, v_global)] = cutlass.Float16(sum_hq)
+                            if cutlass.const_expr(packed_varlen):
+                                o[(token_begin + t, i_hv, v_global)] = cutlass.Float16(sum_hq)
+                            else:
+                                o[(i_n, t, i_hv, v_global)] = cutlass.Float16(sum_hq)
                     else:
-                        if k_part == 0:
-                            o[(i_n, t, i_hv, v_global)] = cutlass.Float16(0.0)
+                        if cutlass.const_expr(not packed_varlen):
+                            if k_part == 0:
+                                o[(i_n, t, i_hv, v_global)] = cutlass.Float16(0.0)
             cute.arch.barrier()
 
         for i in cutlass.range_constexpr(K_PER_THREAD):
@@ -212,8 +241,8 @@ def _define_prefill_kernel():
 _jit_function_prefill = None
 
 
-def _create_jit_function_prefill():
-    gdn_prefill_kernel = _define_prefill_kernel()
+def _create_jit_function_prefill(packed_varlen=False):
+    gdn_prefill_kernel = _define_prefill_kernel(packed_varlen)
 
     @cute.jit
     def run_prefill(
@@ -237,9 +266,14 @@ def _create_jit_function_prefill():
         use_qk_l2norm: cutlass.Constexpr[bool],
         stream: cuda.CUstream,
     ):
-        n_batch = q.layout.shape[0]
-        hv_dim = v.layout.shape[2]
-        num_v_tiles = cute.ceil_div(v.layout.shape[3], TILE_V)
+        if cutlass.const_expr(packed_varlen):
+            n_batch = context_lengths.layout.shape[0] - 1
+            hv_dim = v.layout.shape[1]
+            num_v_tiles = cute.ceil_div(v.layout.shape[2], TILE_V)
+        else:
+            n_batch = q.layout.shape[0]
+            hv_dim = v.layout.shape[2]
+            num_v_tiles = cute.ceil_div(v.layout.shape[3], TILE_V)
         smem_bytes = 4 * (2 * CHUNK * TILE_K + CHUNK * TILE_V + 2 * CHUNK) + 5 * 16
         gdn_prefill_kernel(
             h0_source,
@@ -377,16 +411,51 @@ def _make_aot_cute_tensors(n, h, hv, k, v, seq_len):
     }
 
 
-def _compile_prefill(n, h, hv, k, v, seq_len, stream, gpu_arch="", export_only=False):
-    if "_" in _compiled_kernels_prefill:
-        return _compiled_kernels_prefill["_"]
+def _make_aot_packed_cute_tensors(n, h, hv, k, v, total_tokens):
+    def dynamic(dtype, shape, assumed_align=16):
+        rank = len(shape)
+        tensor = aot_placeholders.make_compact_tensor(
+            dtype, shape, stride_order=tuple(reversed(range(rank))), assumed_align=assumed_align
+        ).mark_layout_dynamic(leading_dim=rank - 1)
+        for mode in range(rank - 1):
+            tensor = tensor.mark_compact_shape_dynamic(mode=mode, stride_order=tuple(range(rank)))
+        return tensor
 
-    if export_only:
+    state = aot_placeholders.make_compact_tensor(
+        cutlass.Float32, (n, hv, k, v), stride_order=(3, 2, 1, 0), assumed_align=32
+    )
+    return {
+        "q": dynamic(cutlass.Float16, (total_tokens, h, k)),
+        "k": dynamic(cutlass.Float16, (total_tokens, h, k)),
+        "v": dynamic(cutlass.Float16, (total_tokens, hv, v)),
+        "a": dynamic(cutlass.Float16, (total_tokens, hv)),
+        "b": dynamic(cutlass.Float16, (total_tokens, hv)),
+        "A_log": dynamic(cutlass.Float32, (hv,)),
+        "dt_bias": dynamic(cutlass.Float16, (hv,)),
+        "h0_source": _mark_h0_source_dynamic(state),
+        "state_indices": dynamic(cutlass.Int32, (n,)),
+        "context_lengths": dynamic(cutlass.Int32, (n + 1,)),
+        "o": dynamic(cutlass.Float16, (total_tokens, hv, v)),
+    }
+
+
+def _compile_prefill(n, h, hv, k, v, seq_len, stream, gpu_arch="", export_only=False, packed_varlen=False):
+    cache_key = (gpu_arch, packed_varlen)
+    if cache_key in _compiled_kernels_prefill:
+        return _compiled_kernels_prefill[cache_key]
+
+    if packed_varlen:
+        if not export_only:
+            raise ValueError("Packed-varlen prefill uses the AOT export path.")
+        t = _make_aot_packed_cute_tensors(n, h, hv, k, v, seq_len)
+        run_prefill = _create_jit_function_prefill(packed_varlen=True)
+    elif export_only:
         t = _make_aot_cute_tensors(n, h, hv, k, v, seq_len)
+        run_prefill = _get_jit_function_prefill()
     else:
         ph = _make_placeholder_tensors(n, h, hv, k, v, seq_len)
         t = _to_cute_tensors(ph)
-    run_prefill = _get_jit_function_prefill()
+        run_prefill = _get_jit_function_prefill()
     # Only the export path may pin a foreign target arch in the compile
     # options; a native JIT run must compile for the local GPU (see the
     # native-vs-cross note in cutedsl_utils/cutedsl_compile_wrapper.py).
@@ -406,19 +475,19 @@ def _compile_prefill(n, h, hv, k, v, seq_len, stream, gpu_arch="", export_only=F
         stream=stream,
         **(dict(options=compile_opts) if compile_opts else {}),
     )
-    _compiled_kernels_prefill["_"] = compiled
+    _compiled_kernels_prefill[cache_key] = compiled
     return compiled
 
 
 def export_gdn_prefill(n, h, hv, k, v, seq_len,
-                       output_dir, file_name, function_prefix, gpu_arch=""):
+                       output_dir, file_name, function_prefix, gpu_arch="", packed_varlen=False):
     if seq_len < 2:
         raise ValueError("Prefill requires seq_len >= 2.")
     stream = aot_placeholders.make_stream()
     print("[gdn_prefill] AOT compile gpu_arch=%r" % (gpu_arch or "default"))
     t0 = time.time()
     compiled = _compile_prefill(
-        n, h, hv, k, v, seq_len, stream, gpu_arch=gpu_arch, export_only=True
+        n, h, hv, k, v, seq_len, stream, gpu_arch=gpu_arch, export_only=True, packed_varlen=packed_varlen
     )
     print("[gdn_prefill] Compilation time: %.4fs" % (time.time() - t0))
 
@@ -627,8 +696,12 @@ def main():
             file_name=args.file_name,
             function_prefix=args.function_prefix,
             gpu_arch=args.gpu_arch,
+            packed_varlen=args.varlen,
         )
         return
+
+    if args.varlen:
+        raise ValueError("--varlen requires --export_only.")
 
     if cp.cuda.runtime.getDeviceCount() == 0:
         raise RuntimeError("GPU required.")
@@ -651,6 +724,7 @@ def _parse_args(argv=None):
         description="CuTe DSL GDN prefill: AOT export and test (CuPy only, Ampere+)."
     )
     p.add_argument("--export_only", action="store_true")
+    p.add_argument("--varlen", action="store_true", help="Export packed prefill with exclusive token offsets.")
     p.add_argument("--output_dir", type=str, default="./gdn_aot_artifacts")
     p.add_argument("--file_name", type=str, default="gdn_prefill")
     p.add_argument("--function_prefix", type=str, default="gdn_prefill")

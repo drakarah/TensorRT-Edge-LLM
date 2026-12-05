@@ -13,6 +13,9 @@ This guide describes the input JSON format for the LLM inference tool. The forma
     "sampling_seed": 123456789,
     "spec_proposal_sampling": "auto",
     "logit_bias": {"123": -100.0},
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0,
     "max_generate_length": 256,
     "num_logprobs": 0,
     "apply_chat_template": true,
@@ -60,13 +63,14 @@ This guide describes the input JSON format for the LLM inference tool. The forma
   policy while preserving correct target sampling through rejection
   verification.
 - **`logit_bias`** (optional): Sparse map from token ID to bias value. The top-level map is the default for all requests.
+- **`presence_penalty`**, **`frequency_penalty`** (default: 0.0), **`repetition_penalty`** (default: 1.0): Default penalties for all requests. See [Sampling Penalties](#sampling-penalties).
 - **`max_generate_length`** (default: 256): Maximum tokens to generate
 - **`apply_chat_template`** (default: true): Apply chat template formatting
 - **`add_generation_prompt`** (default: true): Add generation prompt token sequence
 - **`enable_thinking`** (default: false): Enable thinking mode (Qwen3+)
 - **`context_cache_lookup_policy`** (default: `"use_cache"`): Use
   `"bypass"` to skip lookup and publication for this invocation when the
-  runtime was started with `--enableContextReuse`.
+  runtime was started with `--enable-context-reuse`.
 - **`context_cache_commit_policy`** (default: `"including_generated_tokens"`):
   Select `"prefill_state_only"` to publish only the input prefix. See
   [KV Cache Reuse](../features/kv-cache-reuse.md).
@@ -78,15 +82,11 @@ This guide describes the input JSON format for the LLM inference tool. The forma
 - **`sampling_seed`** (optional): Overrides the global stable sampling seed for
   this request.
 - **`lora_name`** (optional): LoRA adapter name from `available_lora_weights`
-- **`save_system_prompt_kv_cache`** (optional): Legacy compatibility field for
-  exact system-prompt caching. New deployments should use KV cache reuse.
-  Bounded Gemma4 SWA storage does not preserve the complete contiguous history
-  required by this legacy snapshot API, so the request continues without
-  saving a snapshot.
 - **`disable_spec_decode`** (optional, default: false): Disable EAGLE speculative decoding for this request even if draft engine is loaded
 - **`logit_bias`** (optional): Request-specific sparse logit-bias map. When set, it overrides the top-level `logit_bias` default for this request.
+- **`presence_penalty`**, **`frequency_penalty`**, **`repetition_penalty`** (optional): Each overrides its top-level default for this request.
 - **`num_logprobs`** (optional): Overrides the top-level `num_logprobs` default for this request. Applied batch-uniformly (like `disable_spec_decode`): the batch computes at the maximum value requested by any request in it.
-- **`guided_decoding`** (optional): Constrain the output to a schema, pattern, or grammar. Exactly one mode may be set. Like `logit_bias`, a top-level `guided_decoding` applies to every request unless a request overrides it. See [Guided Decoding](../features/guided-decoding.md).
+- **`guided_decoding`** (optional): Constrain the output to a schema, pattern, or grammar. Exactly one mode may be set. Add `"jump_forward": true` to append grammar-forced tokens without forward passes (default: false). Like `logit_bias`, a top-level `guided_decoding` applies to every request unless a request overrides it. See [Guided Decoding](../features/guided-decoding.md).
 - **`stop`** (optional): String or array of strings that halt generation when produced in the output. The stop string itself is excluded from the returned text. Each request in a batch may declare its own list independently. Defaults to no stop strings.
 
 ### Message Fields
@@ -96,9 +96,9 @@ This guide describes the input JSON format for the LLM inference tool. The forma
 **Content Array Format:**
 - Text: `{"type": "text", "text": "..."}`
 - Image: `{"type": "image", "image": "/path/to/image.jpg"}`. Optional `"do_resize"` (default `true`): set to `false` when the image is already resized to the model's target size — the vision runner then consumes it as-is instead of resizing internally (see [Pre-resized image input](#pre-resized-image-input-do_resize-false)).
-- Audio: `{"type": "audio", "audio": "/path/to/clip.wav"}` (raw `.wav` / `.mp3` / `.flac` decoded in C++ via vendored miniaudio + in-tree mel extractor. Feature-extractor family — `whisper` / `parakeet` — is auto-derived from the engine's `audio/config.json`, mirroring HF / vLLM where FE is pinned by the model. The HTTP server in `experimental.server` accepts the same audio formats via `input_audio` / `audio_url` and routes through the same C++ mel path.)
+- Audio: `{"type": "audio", "audio": "/path/to/clip.wav"}` (raw `.wav` / `.mp3` / `.flac` decoded in C++ via vendored miniaudio + in-tree mel extractor. Feature-extractor family — `whisper` / `parakeet` — is auto-derived from the engine's `audio/config.json`, mirroring HF / vLLM where FE is pinned by the model. The HTTP server in `tensorrt_edgellm.server` accepts the same audio formats via `input_audio` / `audio_url` and routes through the same C++ mel path.)
 - The C++ `llm_inference` CLI does not accept video content. The
-  [OpenAI-compatible server](../examples/experimental-server.md#image-video-and-audio-input)
+  [OpenAI-compatible server](../examples/server.md#image-video-and-audio-input)
   accepts `video`, `video_url`, or an explicit frame list for supported Qwen
   and InternVL model families and Nemotron Omni. Nemotron Omni accepts exactly
   one video and no images per request. The Cosmos3 policy runtime has a
@@ -273,6 +273,45 @@ Token IDs use the full tokenizer vocabulary. With a reduced-vocabulary engine,
 a token omitted from the engine vocabulary cannot be restored by positive
 bias; the runtime ignores that entry and logs a warning.
 
+### Sampling Penalties
+
+Penalties lower the logits of tokens that already appeared, so repeats become less likely:
+
+| Key | Default | Range | Counts tokens in | Change to a counted token's logit |
+|---|---|---|---|---|
+| `presence_penalty` | 0.0 | `[-2.0, 2.0]` | Output | Subtract the penalty once |
+| `frequency_penalty` | 0.0 | `[-2.0, 2.0]` | Output | Subtract the penalty once per occurrence |
+| `repetition_penalty` | 1.0 | Greater than 0 | Prompt and output | Divide a positive logit by the penalty; multiply a negative one |
+
+- Output is what this request has generated so far. Tokens appended by [jump-forward](../features/guided-decoding.md#jump-forward) count.
+- Values must be finite; a value out of range is rejected.
+- Negative presence or frequency penalties, or a repetition penalty below 1.0, make repeats more likely.
+
+Like `logit_bias`, a top-level key is the default for every request, and a request-level key overrides it:
+
+```json
+{
+    "repetition_penalty": 1.1,
+    "requests": [
+        {
+            "messages": [
+                {"role": "user", "content": "List ten fruits."}
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Write a short poem."}
+            ],
+            "presence_penalty": 0.5
+        }
+    ]
+}
+```
+
+- Penalties apply after `logit_bias` and before the guided-decoding mask, temperature, top-k, and top-p. Returned log-probabilities include them.
+- With speculative decoding, penalties apply to the base model's logits, not the draft model's, so the acceptance rate can drop.
+- Block-diffusion engines reject non-default values.
+
 ### Guided Decoding
 
 `guided_decoding` constrains generation token by token so the output is guaranteed to match the guide. Set exactly one of `json_object`, `json_schema`, `regex`, `ebnf`, `structural_tag`, or `choice`.
@@ -307,9 +346,9 @@ bias; the runtime ignores that entry and logs a warning.
 
 `json_schema` and `structural_tag` accept an inline object, `choice` an inline array, and every mode also accepts an escaped JSON string.
 
-**Speculative decoding limitation:** guided requests are rejected while speculative decoding is active. Set `disable_spec_decode: true` to use vanilla decoding for that batch.
+Guided decoding works with speculative decoding; only block-diffusion engines reject it.
 
-See [Guided Decoding](../features/guided-decoding.md) for all six modes, schema support, and build instructions.
+See [Guided Decoding](../features/guided-decoding.md) for all six modes, jump-forward, schema support, and build instructions.
 
 ### Top-N Log-Probabilities
 

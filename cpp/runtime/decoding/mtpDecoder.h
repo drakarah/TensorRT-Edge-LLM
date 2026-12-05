@@ -17,16 +17,17 @@
 
 #pragma once
 
-#include "common/hashUtils.h"
 #include "runtime/decoding/decodingStrategy.h"
+#include "runtime/decoding/jumpForward.h"
 #include "runtime/decoding/lookupDraftPolicy.h"
+#include "runtime/decoding/specCommonStateTracker.h"
 #include "runtime/decoding/suffixDraftCache.h"
 #include "runtime/state/externalWeightManager.h"
 
 #include <chrono>
 #include <filesystem>
 #include <memory>
-#include <unordered_map>
+#include <optional>
 
 namespace trt_edgellm
 {
@@ -40,8 +41,7 @@ class MTPDecoder final : public DecodingStrategy
 {
 public:
     MTPDecoder(DecodingRuntimeContext& runtime, std::filesystem::path const& engineDir,
-        SpecDecodeDraftingConfig const& draftingConfig, std::unique_ptr<EngineExecutor> draftExecutor,
-        ExternalWeightManager draftWeights, cudaStream_t stream);
+        std::unique_ptr<EngineExecutor> draftExecutor, ExternalWeightManager draftWeights, cudaStream_t stream);
 
     DecodingStrategyKind kind() const noexcept override
     {
@@ -60,58 +60,46 @@ public:
 
     DecodingStrategyCapabilities capabilities() const noexcept override
     {
+        // Fork: chain mode samples losslessly (sample-then-compare verify) and enforces the reasoning budget.
         return {/*.ownsBaseVerificationCudaGraphs=*/false, /*.supportsLosslessSampling=*/!mUseTree,
             /*.maxSamplingSupport=*/0, /*.fallbackToVanillaForNonGreedySampling=*/mUseTree,
-            /*.requiresDefaultDecoderCudaGraphs=*/false, /*.supportsPresencePenalty=*/!mUseTree, /*.supportsReasoningBudget=*/!mUseTree};
+            /*.requiresDefaultDecoderCudaGraphs=*/false, /*.supportsReasoningBudget=*/!mUseTree};
     }
 
-    DecodingKvHeadroom requiredKvHeadroom() const override;
+    DecodingKvHeadroomPolicy kvHeadroom() const override;
 
     bool decodeStep(DecodingInferenceContext& context) override;
     bool captureCudaGraphs(cudaStream_t stream) override;
 
-    //! Hybrid+MTP endpoint reuse runs the draft prefill pre-publication (mirrors EagleDecoder). Default MTP keeps its
-    //! decode-round-0 draft prefill: this override is a no-op unless context.hybridMtpEndpointReuse is set.
+    //! Hybrid+spec endpoint reuse runs the draft prefill pre-publication (mirrors EagleDecoder). Default MTP keeps its
+    //! decode-round-0 draft prefill: this override is a no-op unless context.hybridSpecEndpointReuse is set.
     bool initializeForGeneration(DecodingInferenceContext& context) override;
-
-    //! Chain drafting only. The draft layer's KV cache needs the base hidden state of every prompt position, so a
-    //! prompt longer than one engine pass runs the draft prefill after each base pass (draftPrefillPerPass, or the
-    //! per-pass loop of LLMRankRuntime::runHybridMtpPrefill) instead of once at the end. The tree variant keeps the
-    //! single-pass contract.
-    bool supportsChunkedPrefill() const noexcept override
-    {
-        return !mUseTree;
-    }
+    void beginBatch() noexcept override;
+    void appendRow(int32_t executionRow) noexcept override;
+    bool seatRow(DecodingInferenceContext& context, int32_t executionRow) override;
+    bool prefillSeatedChunk(DecodingInferenceContext& context) override;
+    std::vector<int32_t> const& commonMaterializedStateLengths() const noexcept override;
 
     int64_t getRequiredContextMemorySize() const noexcept override;
     void setContextMemory(Tensor& memory) override;
-
-    bool hasSystemPromptKVCache(SystemPromptCacheKey const& key) const override;
-    void restoreSystemPromptKVCache(
-        SystemPromptCacheKey const& key, int32_t residentSlot, cudaStream_t stream) override;
-    bool runSystemPromptPrefill(DecodingInferenceContext& context) override;
-    void saveSystemPromptKVCache(SystemPromptCacheKey const& key, std::string const& prompt,
-        std::vector<tokenizer::Rank> const& tokenizedPrompt, int32_t promptIdsLength, cudaStream_t stream) override;
 
     void resetForNewSequences(Tensor& reuseLengths, cudaStream_t stream) override;
     void onBatchEvict(std::vector<int32_t> const& batchMapping, int32_t oldActiveBatch, int32_t newActiveBatch,
         Tensor& deviceBatchMapping, cudaStream_t stream) override;
 
 private:
-    bool runDraftModelPrefill(DecodingInferenceContext& context);
+    //! @param heldBackTokens Prompt positions at each row's end left for the next accept pass (seatRow holds one).
+    bool runDraftModelPrefill(DecodingInferenceContext& context, int32_t heldBackTokens = 0);
     bool constructDraftProposal(DecodingInferenceContext& context);
     bool buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream_t stream);
+    //! Grafts the forced chains of the slots that may jump into the drafted verify input, and captures the round's
+    //! verify input for the grammar mask.
+    void finishVerifyInput(DecodingInferenceContext& context);
     bool runBaseModelVerification(DecodingInferenceContext& context);
-    bool runDraftModelAcceptToken(DecodingInferenceContext& context);
-
-    //! n-gram lookup window (EDGELLM_MTP_LOOKUP=<longest proposal>). Chain mode, batch 1, no guided decoding.
-    //! When the lookup finds a continuation of the context in earlier output (and the prompt, with
-    //! EDGELLM_MTP_LOOKUP_PROMPT) and the policy expects more tokens per millisecond than the drafter's own window,
-    //! the round verifies [last token, lookup tokens...] instead of the draft layer's chain and skips the draft
-    //! proposal. Verification is unchanged, so the output is. Returns true when this round's window was replaced.
+    //! Fork: n-gram lookup windows (EDGELLM_MTP_LOOKUP): index generated tokens, propose a window from the cache.
     bool prepareLookupWindow(DecodingInferenceContext& context);
     void indexLookupTokens(DecodingInferenceContext& context);
-    void observeLookupRound(DecodingInferenceContext& context);
+    bool runDraftModelAcceptToken(DecodingInferenceContext& context);
 
     DecodingRuntimeContext& mRuntime;
     HybridCacheManager& mDraftCacheManager;
@@ -135,25 +123,32 @@ private:
     Tensor mAcceptedTokenIds;
     Tensor mAcceptedTokenIndices;
     Tensor mAcceptLength;
-    Tensor mSampledIds;        //!< sampled base token per verify row (sampling requests)
-    uint64_t mSamplingOffset{0};
+    Tensor mSampledIds;           //!< Fork: sampled base token per verify row (chain sampling)
+    uint64_t mSamplingOffset{0};  //!< Fork: Philox offset of the chain-sampling verify
     Tensor mHostAcceptLengths;
+    Tensor mHostSeatStaging; //!< [B, 2] INT32 pinned; seatRow() only
     Tensor mHostAcceptedTokenIds;
+    //! Target hidden states of each row's last accepted span, [maxBatch * maxAcceptDepth, baseOutputHiddenDim]; a
+    //! seated prefill overwrites the pipeline's baseHiddenStates between decode steps.
+    Tensor mAcceptedHiddenStates;
+    //! Every row's draft has consumed its prompt, so its next draft input is its last accepted span.
+    bool mDraftPrimed{false};
 
-    //! Tree drafting (draftingTopK > 1): the chain drafter keeps one full logits row
+    //! Tree drafting (draftTopK > 1): the chain drafter keeps one full logits row
     //! per proposal depth and the greedy tree builder grows a prefix-closed,
     //! score-prioritized verify tree from them.
     bool mUseTree{false};
-    Tensor mStackedDraftLogits; //!< [maxBatch, draftingStep+1, draftVocab] per-depth chain logits
-    Tensor mTreeTokenIds;       //!< [maxBatch, verifySize] flattened tree token ids
-    Tensor mTreeNodeScores;     //!< [maxBatch, verifySize] prefix log-prob scores
+    Tensor mStackedDraftLogits; //!< [maxBatch, draftSteps+1, draftVocab] per-depth chain logits
+    Tensor mTreeTokenIds;       //!< [maxBatch, verifyTokenCount] flattened tree token ids
+    Tensor mTreeNodeScores;     //!< [maxBatch, verifyTokenCount] prefix log-prob scores
     Tensor mValidCounts;        //!< [maxBatch] valid node counts
-    Tensor mVerifyTreeMask;     //!< [maxBatch, verifySize, verifySize] unpacked accept mask
+    Tensor mHostValidCounts;    //!< [maxBatch] valid node counts (CPU)
     Tensor mTreeBuildWorkspace; //!< ddtreeBuild temporary workspace
 
-    hash_utils::HashMap<SystemPromptCacheKey, SystemPromptKVCache> mSystemPromptKVCacheDraft;
+    SpecCommonStateTracker mCommonStateTracker;
+    JumpGraftSession mJump; //!< The grafter of a deployment that can jump, and whether this round grafted.
 
-    // Lookup window state (see prepareLookupWindow). mLookupMaxLength == 0: off.
+    // Fork: lookup window state (see prepareLookupWindow). mLookupMaxLength == 0: off.
     int32_t mLookupMaxLength{0};     //!< Longest lookup proposal; the widest window is mLookupMaxLength + 1 rows.
     int32_t mLookupMinLength{2};     //!< Shortest proposal worth offering to the policy.
     int32_t mLookupPromptTokens{0};  //!< Index up to this many prompt tokens too (0 = outputs only).

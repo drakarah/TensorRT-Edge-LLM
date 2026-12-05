@@ -1,0 +1,88 @@
+--- llmBuilder.cpp
++++ llmBuilder.cpp
+@@ -337,7 +337,11 @@ bool LLMBuilder::build()
+     bool const attentionOnlyReusableSpec = mNumLinearAttnLayers == 0
+         && (mode == "eagle3" || mode == "gemma4_mtp" || mode == "dflash" || mode == "dflash2" || mode == "jetspec"
+             || mode == "dspark");
+-    bool const supportsCrossRequestRetention = mNbKVCacheInputs > 0 && (mode == "none" || attentionOnlyReusableSpec);
++    // Hybrid (linear-attention) MTP retains attention KV pages next to recurrent checkpoints in the context cache.
++    // The MTP draft engine itself has no linear layers; the runtime only lets it retain pages under a hybrid base.
++    bool const hybridMtpReusableSpec = mode == "mtp" && (mNumLinearAttnLayers > 0 || engineRole(mModelConfig) == "draft");
++    bool const supportsCrossRequestRetention
++        = mNbKVCacheInputs > 0 && (mode == "none" || attentionOnlyReusableSpec || hybridMtpReusableSpec);
+     if (hasExtraRetainedPages && !supportsCrossRequestRetention)
+     {
+         LOG_ERROR(
+@@ -572,9 +576,15 @@ bool LLMBuilder::parseConfig()
+     // MTP draft consumes one target hidden state. Other draft modes may
+     // concatenate multiple target layers; prefer the exported contract when it
+     // is present and keep the legacy EAGLE3 hidden_size*3 fallback below.
++    mDraftHiddenStatesDim = mHiddenSize;
+     if (isSpecDecodeDraft(mModelConfig, "mtp"))
+     {
+-        mTargetModelOutputHiddenDim = mHiddenSize;
++        // Qwen4 MTP carries the base model's full hyper-connection residual (hc * hidden_size) in both hidden-state
++        // inputs; the exported config states that width as draft_hidden_states_width.
++        mTargetModelOutputHiddenDim = mModelConfig.contains("draft_hidden_states_width")
++            ? mModelConfig["draft_hidden_states_width"].get<int32_t>()
++            : mHiddenSize;
++        mDraftHiddenStatesDim = mTargetModelOutputHiddenDim;
+     }
+     else if ((isSpecDecodeDraft(mModelConfig, "eagle3") || isSpecDecodeDraft(mModelConfig, "dflash")
+                  || isSpecDecodeDraft(mModelConfig, "dflash2") || isSpecDecodeDraft(mModelConfig, "jetspec")
+@@ -738,12 +748,6 @@ bool LLMBuilder::parseConfig()
+             LOG_ERROR("Reduced SWA KV pools do not support FP8 KV cache.");
+             return false;
+         }
+-        if (specType != "none" || configRevealsSpecDecode(mModelConfig) || mBuilderConfig.specBase
+-            || mBuilderConfig.specDraft)
+-        {
+-            LOG_ERROR("Reduced SWA KV pools do not support speculative decoding.");
+-            return false;
+-        }
+         try
+         {
+             bool const autoSized = mBuilderConfig.numSwaPages == 0;
+@@ -1256,7 +1260,7 @@ bool LLMBuilder::setupSpecDecodeProfiles(nvinfer1::IOptimizationProfile& context
+ 
+     if (mBuilderConfig.specDraft)
+     {
+-        setTokenProfile(binding_names::kDraftModelHiddenStates, mHiddenSize);
++        setTokenProfile(binding_names::kDraftModelHiddenStates, mDraftHiddenStatesDim);
+         setTokenProfile(binding_names::kBaseModelHiddenStates, mTargetModelOutputHiddenDim);
+     }
+ 
+@@ -1450,13 +1463,12 @@ bool LLMBuilder::setupGemma4MTPDraftProfiles(nvinfer1::IOptimizationProfile& con
+             int64_t const layerNumKVHeads = (!mPerLayerNumKVHeads.empty()) ? mPerLayerNumKVHeads[i] : mNumKVHeads;
+             int32_t const layerCapacity
+                 = mPerLayerKVCacheCapacity.empty() ? 0 : mPerLayerKVCacheCapacity[static_cast<size_t>(i)];
+-            bool const reduced
+-                = rt::isReducedKvCacheCapacity(layerCapacity, static_cast<int32_t>(mBuilderConfig.maxKVCacheCapacity));
+-            int64_t const numPages = reduced ? mBuilderConfig.numSwaPages : mBuilderConfig.resolvedKVPoolPages();
+-            nvinfer1::Dims const kvCacheShape
+-                = createDims({2, numPages, rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize});
+-            ok &= setOptimizationProfile(
+-                &profile, binding_names::formatKVCacheName(i, true).c_str(), kvCacheShape, kvCacheShape, kvCacheShape);
++            // Same MIN/OPT/MAX page profile as the target's KV binding (bounded layers span bounded to full storage).
++            std::array<int64_t, 3> const pageProfile = mBuilderConfig.resolveKVPoolPageProfile(layerCapacity);
++            ok &= setOptimizationProfile(&profile, binding_names::formatKVCacheName(i, true).c_str(),
++                createDims({2, pageProfile[0], rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize}),
++                createDims({2, pageProfile[1], rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize}),
++                createDims({2, pageProfile[2], rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize}));
+         }
+ 
+         return ok;
+@@ -1573,8 +1585,11 @@ bool LLMBuilder::setupPleProfiles(nvinfer1::IOptimizationProfile& contextProfile
+         auto const* input = network.getInput(idx);
+         char const* const inputName = input->getName();
+         std::string_view const inputNameView = inputName;
+-        if (inputNameView.rfind(prefix, 0) != 0 || inputNameView.size() <= prefix.size()
+-            || inputNameView[prefix.size()] != '_')
++        // Gemma4 ple_token_embeds_<layer>, or the Qwen4 hashed n-gram rows (one token-major input, same profile shape).
++        bool const isQwen4Ngram = inputNameView == "ngram_embeds";
++        if (!isQwen4Ngram
++            && (inputNameView.rfind(prefix, 0) != 0 || inputNameView.size() <= prefix.size()
++                || inputNameView[prefix.size()] != '_'))
+         {
+             continue;
+         }

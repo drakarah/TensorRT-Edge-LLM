@@ -2,7 +2,7 @@
     "batch_size": 1,
     "temperature": 1.0,
     "top_p": 1.0,
-    "top_k": 50,
+    "top_k": 1,
     "max_generate_length": 128,
     "available_lora_weights": {
         "diagrams2sql": "$LORA_WEIGHTS_DIR/processed_adapter_model.safetensors"
@@ -43,7 +43,7 @@
                 }
             ],
             "lora_name": "diagrams2sql",
-            "reference": "```json\n{\n  \"relationship\": {\n    \"type\": \"Enrolled in\",\n    \"subject\": \"Student\",\n    \"object\": \"Course\"\n  }\n}\n```"
+            "reference": "{\"domain\": \"education\", \"source\": \"student\", \"target\": \"course\", \"relationship\": \"enrolled_in\"}"
         }
     ]
 }

@@ -9,30 +9,26 @@
 # license agreement from NVIDIA CORPORATION or its affiliates is strictly
 # prohibited.
 
-set(CMAKE_CXX_FLAGS
-    "${CMAKE_CXX_FLAGS} -Wfatal-errors -Wall -Wextra -Wno-unknown-pragmas -Wno-deprecated -fPIC"
-)
-
-# Define additional CUDA flags for kernel compilation.
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr -t 0 -fPIC")
-set(CUDA_PTXAS_FLAGS "-warn-lmem-usage -warn-double-usage -warn-spills")
-set(CMAKE_CUDA_FLAGS_RELEASE
-    "${CMAKE_CUDA_FLAGS_RELEASE} -res-usage -Xptxas='${CUDA_PTXAS_FLAGS}'")
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
+  set(CMAKE_CUDA_FLAGS_RELEASE "${CMAKE_CUDA_FLAGS_RELEASE}")
+  set(CMAKE_CUDA_FLAGS_DEBUG "${CMAKE_CUDA_FLAGS_DEBUG} -G")
+else()
+  set(CMAKE_CXX_FLAGS
+      "${CMAKE_CXX_FLAGS} -Wfatal-errors -Wall -Wextra -Wno-unknown-pragmas -Wno-deprecated"
+  )
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr -t 0")
+  set(CUDA_PTXAS_FLAGS "-warn-lmem-usage -warn-double-usage -warn-spills")
+  set(CMAKE_CUDA_FLAGS_RELEASE
+      "${CMAKE_CUDA_FLAGS_RELEASE} -res-usage -Xptxas='${CUDA_PTXAS_FLAGS}'")
+  set(CMAKE_CUDA_FLAGS_DEBUG "${CMAKE_CUDA_FLAGS_DEBUG} -g")
+endif()
 
 # Device line tables expose build paths that host prefix maps cannot rewrite.
 if(NOT DEFINED EDGELLM_WHEEL_PAYLOAD_DIR)
   set(CMAKE_CUDA_FLAGS_RELEASE "${CMAKE_CUDA_FLAGS_RELEASE} -lineinfo")
 endif()
-
-set(CMAKE_CUDA_FLAGS_DEBUG "-g")
-
-# Hide internal C++ symbols; only EDGELLM_PLUGIN_EXPORT entry points stay
-# visible. Prevents duplicate-symbol collisions when our libraries are loaded
-# together.
-function(edgellm_set_hidden_visibility target)
-  set_target_properties(${target} PROPERTIES CXX_VISIBILITY_PRESET hidden
-                                             VISIBILITY_INLINES_HIDDEN ON)
-endfunction()
 
 # ------------------------------------------------------------------------------
 # FMHA Cubin Conditional Compilation Exclude SM architectures that are not in
@@ -162,6 +158,7 @@ file(GLOB_RECURSE KERNELS_CU_SRCS "kernels/*.cu")
 # target in CuteDsl.cmake and must not be swept into every kernel archive by the
 # recursive source glob above.
 list(FILTER KERNELS_CPP_SRCS EXCLUDE REGEX "/cuteDSLArtifact/")
+
 # Exclude MoE Marlin ops/instantiations - compiled only via include from
 # moeMarlin.cu.
 list(
@@ -209,6 +206,12 @@ file(GLOB_RECURSE MULTIMODAL_CPP_SRCS "multimodal/*.cpp")
 file(GLOB_RECURSE ACTION_CPP_SRCS "action/*.cpp")
 file(GLOB_RECURSE RUNTIME_CPP_SRCS "runtime/*.cpp")
 file(GLOB_RECURSE SCHEDULER_CPP_SRCS "scheduler/*.cpp")
+# The TRT-RTX runtime cache uses APIs that only exist in the TRT-RTX runtime;
+# compile it there only.
+if(NOT IS_TRT_RTX)
+  list(FILTER RUNTIME_CPP_SRCS EXCLUDE REGEX
+       "runtime/exec/rtxRuntimeCache\\.cpp$")
+endif()
 file(GLOB_RECURSE PROFILER_CPP_SRCS "profiling/*.cpp")
 
 # Enable relocatable device code for MoE Marlin kernels
@@ -251,6 +254,7 @@ file(GLOB_RECURSE TOKENIZER_CPP_SRCS "tokenizer/*.cpp")
 file(GLOB_RECURSE CHAT_TEMPLATE_CPP_SRCS "chatTemplate/*.cpp")
 
 add_library(edgellmChatTemplate STATIC ${CHAT_TEMPLATE_CPP_SRCS})
+set_target_properties(edgellmChatTemplate PROPERTIES EXPORT_NAME ChatTemplate)
 target_include_directories(
   edgellmChatTemplate PRIVATE ${COMMON_INCLUDE_DIRS}
                               ${CMAKE_SOURCE_DIR}/3rdParty/inja/include)
@@ -258,6 +262,12 @@ set_target_properties(edgellmChatTemplate PROPERTIES POSITION_INDEPENDENT_CODE
                                                      ON)
 edgellm_set_hidden_visibility(edgellmChatTemplate)
 
+# Built-in backends link their libraries into edgellmCore with $<LINK_ONLY>,
+# which must keep those libraries' include directories out of edgellmCore's own
+# compilation (CMake 3.24 behavior).
+if(POLICY CMP0131)
+  cmake_policy(SET CMP0131 NEW)
+endif()
 add_library(
   edgellmCore STATIC
   ${COMMON_CPP_SRCS}
@@ -272,53 +282,130 @@ add_library(
   ${SCHEDULER_CPP_SRCS}
   ${PROFILER_CPP_SRCS}
   ${TOKENIZER_CPP_SRCS})
-target_include_directories(edgellmCore PRIVATE ${COMMON_INCLUDE_DIRS})
+set_target_properties(edgellmCore PROPERTIES EXPORT_NAME Core)
+target_include_directories(
+  edgellmCore
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/cpp>
+         $<BUILD_INTERFACE:${EDGELLM_PUBLIC_BUILD_INCLUDE_DIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/tensorrt_edgellm>
+  PRIVATE ${COMMON_INCLUDE_DIRS} ${XGRAMMAR_INCLUDE_DIRS})
+if(ENABLE_EXPERIMENTAL_WEIGHTLESS)
+  target_compile_definitions(edgellmCore PUBLIC ENABLE_EXPERIMENTAL_WEIGHTLESS)
+endif()
+if(WIN32)
+  # Public headers include <windows.h>; keep its min/max macros out of
+  # consumers' std::numeric_limits calls.
+  target_compile_definitions(edgellmCore INTERFACE NOMINMAX)
+endif()
 if(ENABLE_CUTEDSL_MODULE_TEST_HOOK)
   target_compile_definitions(edgellmCore
                              PRIVATE ENABLE_CUTEDSL_MODULE_TEST_HOOK)
 endif()
-target_link_libraries(edgellmCore PRIVATE ${CMAKE_DL_LIBS} ${CUDA_DRIVER_LINK_LIB}
-                                          edgellmChatTemplate)
+target_link_libraries(edgellmCore PRIVATE ${CMAKE_DL_LIBS} edgellmChatTemplate)
+target_link_libraries(edgellmCore PUBLIC commonLibraryExt)
+
+# The EngineExecutor interface, which a backend implements, must compile without
+# TensorRT. This target recompiles it with an include path that has no TensorRT
+# directory, behind a directory of stubs that turn any TensorRT header into an
+# #error, so the check also holds when TensorRT is installed in a system include
+# directory.
+set(TRT_HEADER_STUB_DIR ${CMAKE_CURRENT_BINARY_DIR}/trtHeaderStubs)
+file(
+  GLOB _trt_headers
+  RELATIVE ${TensorRT_INCLUDE_DIR}
+  "${TensorRT_INCLUDE_DIR}/*.h")
+foreach(_header IN LISTS _trt_headers)
+  file(
+    WRITE ${TRT_HEADER_STUB_DIR}/${_header}
+    "#error \"${_header} reached from the TensorRT-free backend interface\"\n")
+endforeach()
+set(_backend_include_dirs ${CUDA_INCLUDE_DIR})
+list(REMOVE_ITEM _backend_include_dirs ${TensorRT_INCLUDE_DIR})
+# NVTX_INCLUDE_DIR is empty unless ENABLE_NVTX_PROFILING, which makes
+# profiling/nvtx_wrapper.h include nvtx3.hpp.
+set(EDGELLM_BACKEND_SYSTEM_INCLUDE_DIRS
+    ${_backend_include_dirs} ${CMAKE_SOURCE_DIR}/3rdParty/nlohmannJson/include
+    ${NVTX_INCLUDE_DIR})
+add_library(
+  edgellmBackendInterfaceCheck OBJECT
+  runtime/config/llmEngineConfig.cpp runtime/exec/engineExecutor.cpp
+  runtime/exec/tensorRegistry.cpp runtime/state/externalWeightManager.cpp)
+set_target_properties(
+  edgellmBackendInterfaceCheck
+  PROPERTIES INCLUDE_DIRECTORIES
+             "${TRT_HEADER_STUB_DIR};${CMAKE_SOURCE_DIR}/cpp")
+target_include_directories(edgellmBackendInterfaceCheck SYSTEM
+                           PRIVATE ${EDGELLM_BACKEND_SYSTEM_INCLUDE_DIRS})
+add_subdirectory(backends)
 # Guided decoding: XGrammar is referenced only from
 # runtime/decoding/guidedDecoder.cpp; PUBLIC so downstream executables that link
 # edgellmCore statically also pull in the archive.
-target_link_libraries(edgellmCore PUBLIC xgrammarCore)
+target_link_libraries(edgellmCore PRIVATE xgrammarCore)
 # Apply FMHA SM exclusion definitions
 target_compile_definitions(edgellmCore PRIVATE ${FMHA_EXCLUDE_DEFINITIONS})
 edgellm_apply_qnx_warning_suppressions(edgellmCore)
 # Enable separable compilation for MoE Marlin kernel templates
 set_target_properties(edgellmCore PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 edgellm_set_hidden_visibility(edgellmCore)
+add_library(TensorRTEdgeLLM::Core ALIAS edgellmCore)
 
 # Generate builder C++ static library
 file(GLOB_RECURSE BUILDER_CPP_SRCS "builder/*.cpp")
+list(FILTER BUILDER_CPP_SRCS EXCLUDE REGEX "/builder/safety/")
+if(ENABLE_SAFETY_RUNTIME)
+  file(GLOB BUILDER_SAFETY_CPP_SRCS "builder/safety/*.cpp")
+  list(APPEND BUILDER_CPP_SRCS ${BUILDER_SAFETY_CPP_SRCS})
+endif()
 add_library(edgellmBuilder STATIC ${BUILDER_CPP_SRCS} ${COMMON_CPP_SRCS})
-target_include_directories(edgellmBuilder PRIVATE ${ONNX_PARSER_INCLUDE_DIR}
-                                                  ${COMMON_INCLUDE_DIRS})
-target_link_libraries(edgellmBuilder PRIVATE ${NV_ONNX_PARSER_LIB}
+set_target_properties(edgellmBuilder PROPERTIES EXPORT_NAME Builder)
+target_include_directories(
+  edgellmBuilder
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/cpp>
+         $<BUILD_INTERFACE:${EDGELLM_PUBLIC_BUILD_INCLUDE_DIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/tensorrt_edgellm>
+  PRIVATE ${ONNX_PARSER_INCLUDE_DIR} ${COMMON_INCLUDE_DIRS})
+target_link_libraries(edgellmBuilder PUBLIC commonLibraryExt)
+target_link_libraries(edgellmBuilder PRIVATE TensorRT::OnnxParser
                                              ${CMAKE_DL_LIBS})
+if(ENABLE_SAFETY_RUNTIME)
+  # Safety engine construction remains a host/development capability backed by
+  # the combined Automotive package. Keep it out of the safety-only D7QS flow,
+  # which returns before Standard targets are configured.
+  target_compile_definitions(edgellmBuilder PRIVATE ENABLE_SAFETY_RUNTIME=1)
+  target_link_libraries(
+    edgellmBuilder PRIVATE TensorRT::TensorRTSafe ${CUDA_DRIVER_LINK_LIB}
+                           ${CUDART_LIB})
+endif()
 edgellm_apply_qnx_warning_suppressions(edgellmBuilder)
 edgellm_set_hidden_visibility(edgellmBuilder)
+add_library(TensorRTEdgeLLM::Builder ALIAS edgellmBuilder)
 
 # Generate the TensorRT plugin shared libraries
 file(GLOB_RECURSE PLUGIN_CPP_SRCS "plugins/*.cpp")
 add_library(NvInfer_edgellm_plugin SHARED ${PLUGIN_CPP_SRCS})
-set_target_properties(NvInfer_edgellm_plugin PROPERTIES VERSION 1.0 SOVERSION 1)
-set_target_properties(NvInfer_edgellm_plugin PROPERTIES LIBRARY_OUTPUT_DIRECTORY
-                                                        ${CMAKE_BINARY_DIR})
+set_target_properties(
+  NvInfer_edgellm_plugin
+  PROPERTIES VERSION 1.0
+             SOVERSION 1
+             CUDA_RUNTIME_LIBRARY Shared
+             EXPORT_NAME Plugin)
 target_include_directories(NvInfer_edgellm_plugin
                            PRIVATE ${COMMON_INCLUDE_DIRS})
 # edgellmPluginJit precedes edgellmKernels: the Thor W4A16 MoE runner in the JIT
 # archive calls the shared grouped-routing / tile-layout kernels.
 target_link_libraries(
-  NvInfer_edgellm_plugin
-  PRIVATE commonLibraryExt edgellmPluginJit edgellmKernels
-          ${CUDA_DRIVER_LINK_LIB} ${CUDART_LIB} ${CUBLAS_LIB})
+  NvInfer_edgellm_plugin PRIVATE commonLibraryExt edgellmPluginJit
+                                 edgellmKernels ${CMAKE_DL_LIBS}
+                                 CUDA::cublas) # Qwen4 hyper-connection mixer plugin (prefill GEMMs)
 add_cross_build_link_options(NvInfer_edgellm_plugin)
 edgellm_apply_qnx_warning_suppressions(NvInfer_edgellm_plugin)
 edgellm_set_hidden_visibility(NvInfer_edgellm_plugin)
 # Also drop symbols pulled in from static archives (edgellmKernels, CuTe DSL).
-target_link_options(NvInfer_edgellm_plugin PRIVATE "-Wl,--exclude-libs,ALL")
+if(NOT MSVC)
+  target_link_options(NvInfer_edgellm_plugin PRIVATE "-Wl,--exclude-libs,ALL")
+endif()
 
 # cmake-format: off
 # CuTe DSL unified kernels: link locally generated static library. Artifacts are
@@ -329,6 +416,7 @@ target_link_options(NvInfer_edgellm_plugin PRIVATE "-Wl,--exclude-libs,ALL")
 #   gdn              -- gated delta net (Mamba2-style hybrid SSM)
 #   f16_moe          -- target-specific FP16 grouped MoE for Ampere,
 #                       Blackwell DC, and Blackwell GeForce
+#   lora             -- Blackwell FP16 grouped LoRA A/B projections
 #   nvfp4_moe        -- SM110 (Thor) split FC1/FC2 NVFP4 MoE; consumed by the
 #                       SM110-only ``Nvfp4MoePlugin``
 #   nvfp4_fused_moe  -- SM12x (consumer Blackwell / Spark GB10) fused NVFP4
@@ -342,3 +430,7 @@ target_link_options(NvInfer_edgellm_plugin PRIVATE "-Wl,--exclude-libs,ALL")
 include(${CMAKE_SOURCE_DIR}/cmake/CuteDsl.cmake)
 cute_dsl_setup(LINK_TARGETS edgellmKernels edgellmCore edgellmPluginJit
                NvInfer_edgellm_plugin)
+
+if(ENABLE_SAFETY_RUNTIME)
+  add_subdirectory(safety_inference)
+endif()

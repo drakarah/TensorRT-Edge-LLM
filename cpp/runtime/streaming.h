@@ -17,12 +17,15 @@
 
 #pragma once
 
+#include "profiling/requestProfiler.h"
 #include "runtime/llmRuntimeUtils.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,6 +46,7 @@ namespace rt
 // runtime/state/decodingInferenceContext.h; the request struct lives in
 // llmRuntimeUtils.h and holds the streamChannels vector.
 struct DecodingInferenceContext;
+struct LogprobsSlot;
 struct LLMGenerationRequest;
 
 /*!
@@ -53,7 +57,8 @@ enum class FinishReason : uint8_t
 {
     //! The slot is still generating — carried by every non-terminal chunk.
     kNotFinished = 0,
-    //! Model sampled the tokenizer's end-of-sequence token. Normal completion.
+    //! Normal completion: an end-of-sequence token was sampled, or the output ended without one at a point
+    //! where only one could follow (a completed JSON guide) or at an action slot's trajectory start.
     kEndId = 1,
     //! Hit `request.maxGenerateLength` (or the KV-clamped cap). Output may be mid-sentence.
     kLength = 2,
@@ -73,6 +78,8 @@ enum class FinishReason : uint8_t
  */
 char const* finishReasonName(FinishReason r) noexcept;
 
+using StreamMetrics = metrics::LLMRequestMetrics;
+
 /*!
  * @brief Single delta chunk on a streaming channel.
  *
@@ -82,44 +89,63 @@ char const* finishReasonName(FinishReason r) noexcept;
  */
 struct StreamChunk
 {
-    std::vector<int32_t> tokenIds;                   //!< Delta tokens since last chunk (may be >1 under spec-decode).
-    std::string text;                                //!< Delta text; always well-formed UTF-8.
-    int32_t promptTokenCount{-1};                    //!< Exact input-token count, or -1 when unavailable.
-    bool finished{false};                            //!< True for the final chunk on this channel.
+    std::vector<int32_t> tokenIds; //!< Delta tokens since last chunk (may be >1 under spec-decode).
+    std::string text;              //!< Delta text; always well-formed UTF-8.
+    int32_t promptTokenCount{-1};  //!< Exact input-token count, or -1 when unavailable.
+    StreamMetrics metrics;         //!< Producer-side cumulative snapshot, independent of emission interval.
+    bool finished{false};          //!< True for the final chunk on this channel.
     FinishReason reason{FinishReason::kNotFinished}; //!< Terminal reason (only meaningful when `finished==true`).
     //! Per-token top-K logprobs: logprobs[i] = [LogprobEntry, ...] for tokenIds[i].
     //! Empty when numLogprobs == 0.
     std::vector<std::vector<LogprobEntry>> logprobs;
+    //! Prompt tokens served from reused state rather than prefilled, or -1 before the prefill has run.
+    int32_t reusedPromptTokenCount{-1};
 };
 
 class StreamChannel; // For the friend-function signatures below.
+
+namespace scheduler
+{
+class RequestEngine;
+}
 
 // Free-function streaming helpers. Declared as friends of StreamChannel below
 // so they can reach the private producer API (push, finish, setOriginalBatchIdx)
 // while consumers remain restricted to consume/tryPop/waitPop/cancel.
 void attachStreamChannel(std::shared_ptr<StreamChannel> const& channel, int32_t originalIdx);
+//! Undo attachStreamChannel for a channel nothing was pushed to, so a later admission can attach it again.
+void detachStreamChannel(std::shared_ptr<StreamChannel> const& channel) noexcept;
 bool validateStreamingSubmission(LLMGenerationRequest const& request);
 void applyCancellationToFinishStates(DecodingInferenceContext& context);
 
 //! Stage 1 of the per-iter pipeline: decode new tokens into per-slot UTF-8 bytes
 //! and run stop-string matching. Sets `s.pendingEmitText` (bytes safe to emit
-//! this iter) and `s.stopMatchedThisIter` (signal for updateFinishStates to apply
+//! this iter) and `s.stopMatchedThisIter` (signal for applyStopMatches to apply
 //! the kStopWords override). Does not push chunks and does not modify
 //! finishedStates / terminalReason — termination decisions live in
-//! updateFinishStates.
+//! updateFinishStates and applyStopMatches.
 void decodePerSlot(DecodingInferenceContext& context, tokenizer::Tokenizer const& tokenizer);
 
-//! Stage 2 of the per-iter pipeline (after updateFinishStates): push chunks
+//! Stage 2 of the per-iter pipeline (after applyStopMatches): push chunks
 //! to channels using the pre-computed `pendingEmitText` and finalized
 //! `terminalReason`. Non-streaming slots are skipped here — their output is
 //! assembled at handleRequest finalization. `tokenizer` is used to resolve the
 //! raw token piece for per-token logprobs (LogprobEntry::piece).
 void emitChunks(DecodingInferenceContext& context, tokenizer::Tokenizer const& tokenizer);
 
-//! Fires `context.onTokenGenerated` for every token appended since the previous
-//! callback emission. Speculative decoders and DiffusionGemma can accept more
-//! than one token in a single decode iteration.
-void emitTokenCallbacks(DecodingInferenceContext& context);
+//! The one-row forms of the three stages above (@p row is an execution row of the context, not a
+//! resident slot); the batch forms are loops over them. A token
+//! produced outside a batch-wide step -- the lookahead token of a sequence's seated prefill --
+//! takes exactly the same path through these, so there is one pipeline for every produced
+//! token rather than a per-step one and a per-admission one that drift apart.
+void applyCancellationToFinishState(DecodingInferenceContext& context, int32_t row);
+void decodeSlot(DecodingInferenceContext& context, int32_t row, tokenizer::Tokenizer const& tokenizer);
+void emitChunk(DecodingInferenceContext& context, int32_t row, tokenizer::Tokenizer const& tokenizer);
+
+//! The top-K entries of one generated token, with their pieces. A row written for a grammar-forced token holds
+//! only that token (logprob 0) followed by filler entries with a negative id, which are left out.
+std::vector<LogprobEntry> logprobEntriesForStep(
+    LogprobsSlot const& slot, int32_t step, int32_t topK, tokenizer::Tokenizer const& tokenizer);
 
 /*! @brief Result of applyStopStringMatch. */
 struct StopMatchOutcome
@@ -158,7 +184,13 @@ class StreamChannel
 {
 public:
     //! Factory — only way to construct. Enforces shared_ptr ownership.
-    static std::shared_ptr<StreamChannel> create();
+    static std::shared_ptr<StreamChannel> create(bool collectMetrics = false);
+
+    //! Collect per-request wall timings without enabling aggregate GPU profiling.
+    bool getCollectMetrics() const noexcept
+    {
+        return mCollectMetrics;
+    }
 
     StreamChannel(StreamChannel const&) = delete;
     StreamChannel& operator=(StreamChannel const&) = delete;
@@ -213,13 +245,22 @@ public:
     bool getSkipSpecialTokens() const noexcept;
 
 private:
-    StreamChannel() = default;
+    explicit StreamChannel(bool collectMetrics)
+        : mCollectMetrics(collectMetrics)
+    {
+    }
+
+    bool const mCollectMetrics;
     friend class StreamChannelFinalizer;
+    //! The request engine finishes the channel of a request that never reached the runtime
+    //! (rejected, cancelled while queued, failed before its first step) so its consumer is not
+    //! left parked; nothing else outside the runtime may finish a channel.
+    friend class scheduler::RequestEngine;
     friend void attachStreamChannel(std::shared_ptr<StreamChannel> const&, int32_t);
+    friend void detachStreamChannel(std::shared_ptr<StreamChannel> const&) noexcept;
     friend bool validateStreamingSubmission(LLMGenerationRequest const&);
-    friend void applyCancellationToFinishStates(DecodingInferenceContext&);
-    friend void decodePerSlot(DecodingInferenceContext&, tokenizer::Tokenizer const&);
-    friend void emitChunks(DecodingInferenceContext&, tokenizer::Tokenizer const&);
+    friend void applyCancellationToFinishState(DecodingInferenceContext&, int32_t);
+    friend void emitChunk(DecodingInferenceContext&, int32_t, tokenizer::Tokenizer const&);
 
     // ── Producer API (runtime-only) ──────────────────────────────────────────
     void push(StreamChunk chunk);
@@ -270,33 +311,73 @@ void StreamChannel::consume(Handler&& handler, std::chrono::milliseconds poll)
 //! One PCM chunk emitted by a streaming audio (TTS / Omni) pipeline.
 struct AudioChunk
 {
-    std::string pcm16;    //!< Little-endian int16 mono PCM samples.
-    bool isFinal{false};  //!< True on the last chunk of the request.
-    int32_t numFrames{0}; //!< Codec frames vocoded into this chunk.
+    std::string pcm16;      //!< Little-endian int16 PCM samples, interleaved across channels.
+    bool isFinal{false};    //!< True on the last chunk of the request.
+    int32_t numFrames{0};   //!< Codec frames vocoded into this chunk.
+    int32_t sampleRate{0};  //!< Samples per second of each channel.
+    int32_t numChannels{1}; //!< Interleaved channels in pcm16.
 };
 
-//! Thread-safe MPSC queue carrying PCM chunks from the vocode callback to a
+//! One group of decoded frames emitted by a video generation pipeline.
+struct VideoChunk
+{
+    std::string rgb8;    //!< Packed [numFrames, height, width, 3] 8-bit RGB.
+    bool isFinal{false}; //!< True on the last chunk of the request.
+    int32_t numFrames{0};
+    int32_t height{0};
+    int32_t width{0};
+    int32_t fps{0};
+};
+
+//! The buffer of a chunk that MediaStreamChannel hands out through takeBuffer() and takes back through recycle()
+//! and rearm().
+inline std::string& chunkPayload(AudioChunk& chunk) noexcept
+{
+    return chunk.pcm16;
+}
+
+inline std::string& chunkPayload(VideoChunk& chunk) noexcept
+{
+    return chunk.rgb8;
+}
+
+//! Thread-safe MPSC queue carrying media chunks from a pipeline stage to a
 //! single consumer. push()/finish() are public (unlike StreamChannel's
 //! friend-guarded producer API) because producers are pipeline callbacks
 //! composed outside the runtime.
-class AudioStreamChannel
+//!
+//! A channel built with a depth queues that many chunks and keeps that many recycled payload buffers without
+//! allocating, so a producer that fills takeBuffer() and a consumer that recycle()s every chunk it pops stream
+//! off the heap once the buffers have grown to the largest chunk. The queue grows rather than hold up a producer
+//! that runs ahead of its consumer.
+template <typename Chunk>
+class MediaStreamChannel
 {
 public:
+    MediaStreamChannel() = default;
+
+    explicit MediaStreamChannel(size_t depth)
+        : mRing(depth)
+    {
+        mSpare.reserve(depth);
+    }
+
     //! Blocking pop; nullopt on timeout or terminal wake — combine with
     //! isFinished()/isCancelled(). A zero timeout is a non-blocking pop.
-    std::optional<AudioChunk> waitPop(std::chrono::milliseconds timeout)
+    std::optional<Chunk> waitPop(std::chrono::milliseconds timeout)
     {
         std::unique_lock<std::mutex> lock(mMutex);
         mCv.wait_for(lock, timeout, [this] {
-            return !mPending.empty() || mFinished.load(std::memory_order_acquire)
+            return mCount > 0 || mFinished.load(std::memory_order_acquire)
                 || mCancelled.load(std::memory_order_acquire);
         });
-        if (mPending.empty())
+        if (mCount == 0)
         {
             return std::nullopt;
         }
-        AudioChunk chunk = std::move(mPending.front());
-        mPending.pop_front();
+        Chunk chunk = std::move(mRing[mHead]);
+        mHead = (mHead + 1) % mRing.size();
+        --mCount;
         return chunk;
     }
 
@@ -310,35 +391,172 @@ public:
         return mCancelled.load(std::memory_order_acquire);
     }
 
-    //! Wakes a blocked waitPop; producers observe it via isCancelled().
+    //! Wakes a blocked waitPop and runs the onCancel hook; producers observe it via isCancelled().
     void cancel() noexcept
     {
         mCancelled.store(true, std::memory_order_release);
-        mCv.notify_all();
-    }
-
-    void push(AudioChunk chunk)
-    {
         {
             std::lock_guard<std::mutex> lock(mMutex);
-            mPending.push_back(std::move(chunk));
+            if (mOnCancel)
+            {
+                mOnCancel();
+            }
         }
         mCv.notify_all();
     }
 
-    //! Idempotent end-of-stream marker.
-    void finish() noexcept
+    //! Runs on cancel() under the channel lock, or at once if the channel is already cancelled, and may run
+    //! more than once. Clearing it waits out a call in progress. It must not throw or call into the channel.
+    void onCancel(std::function<void()> hook)
     {
-        mFinished.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mMutex);
+        mOnCancel = std::move(hook);
+        if (mOnCancel && mCancelled.load(std::memory_order_acquire))
+        {
+            mOnCancel();
+        }
+    }
+
+    void push(Chunk chunk)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (mCount == mRing.size())
+            {
+                growRing();
+            }
+            mRing[(mHead + mCount) % mRing.size()] = std::move(chunk);
+            ++mCount;
+        }
         mCv.notify_all();
     }
 
+    //! A buffer of @p bytes for a chunk's payload: one the consumer recycled when there is one, so its contents
+    //! are stale.
+    std::string takeBuffer(size_t bytes)
+    {
+        std::string buffer;
+        size_t largest = bytes;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mLargestBuffer = std::max(mLargestBuffer, bytes);
+            largest = mLargestBuffer;
+            if (!mSpare.empty())
+            {
+                buffer = std::move(mSpare.back());
+                mSpare.pop_back();
+            }
+        }
+        if (buffer.capacity() < bytes)
+        {
+            // Replaced rather than grown, so nothing stale is copied and the size is exact; the largest chunk so
+            // far sets it, so this buffer does not have to be replaced again for a later chunk.
+            std::string replacement;
+            replacement.reserve(largest);
+            buffer.swap(replacement);
+        }
+        buffer.resize(bytes);
+        return buffer;
+    }
+
+    //! Hands a popped chunk's buffer back for takeBuffer(). It is freed instead when the channel already keeps
+    //! as many as its depth, or when it is smaller than the largest chunk so far, as an empty chunk's is:
+    //! takeBuffer() would only replace it.
+    void recycle(std::string buffer)
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        keep(buffer);
+    }
+
+    //! Readies a finished or cancelled channel for another stream: whatever is still queued is dropped, its
+    //! buffers recycled, and the onCancel hook cleared. Only between streams, while nothing produces into the
+    //! channel or consumes from it.
+    void rearm()
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        while (mCount > 0)
+        {
+            keep(chunkPayload(mRing[mHead]));
+            mHead = (mHead + 1) % mRing.size();
+            --mCount;
+        }
+        mHead = 0;
+        mOnCancel = nullptr;
+        mReason.store(FinishReason::kNotFinished, std::memory_order_release);
+        mFinished.store(false, std::memory_order_release);
+        mCancelled.store(false, std::memory_order_release);
+    }
+
+    //! Idempotent end-of-stream marker: the first reason stands.
+    void finish(FinishReason reason = FinishReason::kEndId) noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (mFinished.load(std::memory_order_relaxed))
+            {
+                return;
+            }
+            mReason.store(reason, std::memory_order_release);
+            mFinished.store(true, std::memory_order_release);
+        }
+        mCv.notify_all();
+    }
+
+    //! kNotFinished until finish().
+    FinishReason finishReason() const noexcept
+    {
+        return mReason.load(std::memory_order_acquire);
+    }
+
 private:
+    //! recycle() with the lock held. A string no larger than a default-constructed one has no heap storage.
+    void keep(std::string& buffer)
+    {
+        if (mSpare.size() < mSpare.capacity() && buffer.capacity() >= mLargestBuffer
+            && buffer.capacity() > std::string().capacity())
+        {
+            mSpare.push_back(std::move(buffer));
+        }
+    }
+
+    //! Doubles the ring, keeping the queued chunks in order. Called with the lock held.
+    void growRing()
+    {
+        std::vector<Chunk> grown(std::max<size_t>(2 * mRing.size(), 4));
+        for (size_t index = 0; index < mCount; ++index)
+        {
+            grown[index] = std::move(mRing[(mHead + index) % mRing.size()]);
+        }
+        mRing = std::move(grown);
+        mHead = 0;
+    }
+
     mutable std::mutex mMutex;
     std::condition_variable mCv;
-    std::deque<AudioChunk> mPending;
+    //! Queued chunks, the oldest at mHead. A ring, so a steady stream reuses its slots.
+    std::vector<Chunk> mRing;
+    size_t mHead{0};
+    size_t mCount{0};
+    //! Buffers the consumer recycled; its capacity, fixed at construction, bounds how many are kept.
+    std::vector<std::string> mSpare;
+    size_t mLargestBuffer{0};
     std::atomic<bool> mFinished{false};
+    std::atomic<FinishReason> mReason{FinishReason::kNotFinished};
     std::atomic<bool> mCancelled{false};
+    std::function<void()> mOnCancel;
+};
+
+// Classes rather than aliases, so that headers can forward-declare them.
+class AudioStreamChannel final : public MediaStreamChannel<AudioChunk>
+{
+public:
+    using MediaStreamChannel<AudioChunk>::MediaStreamChannel;
+};
+
+class VideoStreamChannel final : public MediaStreamChannel<VideoChunk>
+{
+public:
+    using MediaStreamChannel<VideoChunk>::MediaStreamChannel;
 };
 
 /*!
@@ -351,8 +569,14 @@ struct SlotStreamState
     //! Channel (null ⇒ streaming disabled for this slot).
     std::shared_ptr<StreamChannel> channel;
 
+    //! The request's own cancellation bit, when its owner supplied one (the request engine does).
+    //! Polled at the top of every step beside the channel's cancel flag; either stops the slot.
+    std::shared_ptr<std::atomic<bool> const> cancelToken;
+
     //! Non-streaming detokenization policy. Streaming slots read this from their channel.
     bool skipSpecialTokens{true};
+
+    metrics::LLMRequestProfiler<> profiler;
 
     //! Count of tokens whose piece bytes have been fed through emitDelta.
     size_t sentTokenCount{0};
@@ -382,7 +606,7 @@ struct SlotStreamState
     std::string pendingEmitText;
 
     //! True iff stop-string match fired in decodePerSlot this iteration. Read by
-    //! updateFinishStates to apply the kStopWords override; reset at top of each
+    //! applyStopMatches to apply the kStopWords override; reset at top of each
     //! decodePerSlot pass.
     bool stopMatchedThisIter{false};
 };

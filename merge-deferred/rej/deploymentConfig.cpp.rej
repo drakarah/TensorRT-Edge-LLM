@@ -1,0 +1,74 @@
+--- deploymentConfig.cpp
++++ deploymentConfig.cpp
+@@ -122,8 +122,11 @@ void validateKVPoolMode(DeploymentConfig const& deployment)
+     bool const attentionOnlyManagedSpec = deployment.base.numLinearAttnLayers == 0
+         && (mode == SpecDecodeMode::kGemma4MTP || mode == SpecDecodeMode::kDFlash || mode == SpecDecodeMode::kJetSpec
+             || mode == SpecDecodeMode::kDSpark);
++    // Hybrid MTP: the context cache pairs retained attention KV pages with recurrent checkpoints.
++    bool const hybridMtp
++        = (mode == SpecDecodeMode::kMTP || mode == SpecDecodeMode::kDFlash) && deployment.base.numLinearAttnLayers > 0;
+     bool const baseSupportsCrossRequestRetention = !deployment.base.kvLayerConfigs.empty()
+-        && (mode == SpecDecodeMode::kNONE || nonHybridEagle || attentionOnlyManagedSpec);
++        && (mode == SpecDecodeMode::kNONE || nonHybridEagle || attentionOnlyManagedSpec || hybridMtp);
+     if (!baseSupportsCrossRequestRetention)
+     {
+         requireMinimumActiveKVPool(deployment.base, "base engine");
+@@ -132,7 +135,7 @@ void validateKVPoolMode(DeploymentConfig const& deployment)
+     if (deployment.draft.has_value())
+     {
+         bool const draftSupportsCrossRequestRetention
+-            = !deployment.draft->kvLayerConfigs.empty() && (nonHybridEagle || attentionOnlyManagedSpec);
++            = !deployment.draft->kvLayerConfigs.empty() && (nonHybridEagle || attentionOnlyManagedSpec || hybridMtp);
+         if (!draftSupportsCrossRequestRetention)
+         {
+             requireMinimumActiveKVPool(*deployment.draft, "draft engine");
+@@ -291,7 +294,14 @@ void DeploymentConfig::selectSwaKVCacheMode(bool contextReuseEnabled) noexcept
+     selectMode(base);
+     if (draft.has_value())
+     {
+-        selectMode(*draft);
++        if (draft->boundedSwaDonorRead)
++        {
++            draft->setSwaKVCacheMode(base.usesBoundedSwaKVCache() ? SwaKVCacheMode::kBounded : SwaKVCacheMode::kFull);
++        }
++        else
++        {
++            selectMode(*draft);
++        }
+     }
+ }
+ 
+@@ -450,6 +460,8 @@ DeploymentConfig createDeploymentConfig(std::filesystem::path const& baseConfigP
+         // derive from base.hiddenSize directly — that's correct only for EAGLE-3.
+         specConfig.baseOutputHiddenDim = cfg.draft->baseModelHiddenSize;
+         specConfig.draftHiddenSize = cfg.draft->hiddenSize;
++        specConfig.draftHiddenStateWidth
++            = cfg.draft->draftHiddenStatesWidth > 0 ? cfg.draft->draftHiddenStatesWidth : cfg.draft->hiddenSize;
+         specConfig.maxVerifySize = cfg.base.maxVerifyTreeSize;
+         specConfig.maxDraftProposalSize = cfg.draft->maxDraftTreeSize;
+         specConfig.draftingTopK = draftingConfig->draftingTopK;
+@@ -476,8 +488,12 @@ DeploymentConfig createDeploymentConfig(std::filesystem::path const& baseConfigP
+             {
+                 ELLM_CHECK(
+                     cfg.draft->reducedVocabSize == 0, "DFlash V2 does not support reduced-vocabulary draft engines.");
+-                ELLM_CHECK(specConfig.draftingTopK == 1,
+-                    "DFlash2 selector_top_k is checkpoint-owned and does not use DDTree; draftingTopK must be 1.");
++                // draftingTopK > 1 selects the experimental DDTree mode of DFlash2: a best-first tree over the drafter's
++                // top-k candidates and unary logits (the learned selector chain is not used); needs an engine whose
++                // verify profile is larger than the block.
++                ELLM_CHECK(specConfig.draftingTopK >= 1 && specConfig.draftingTopK <= kernel::kDDTreeMaxCandidateTopK
++                        && specConfig.draftingTopK <= cfg.base.specSelectorTopK,
++                    "DFlash2 draftingTopK must be 1 (selector chain) or in [2, min(8, selector_top_k)] (DDTree).");
+                 ELLM_CHECK(
+                     cfg.base.dflashVersion == DFlashVersion::kV2 && cfg.draft->dflashVersion == DFlashVersion::kV2,
+                     "DFlash V2 base and draft must both use dflash_config.version=2.");
+@@ -499,7 +515,8 @@ DeploymentConfig createDeploymentConfig(std::filesystem::path const& baseConfigP
+                 ELLM_CHECK(cfg.base.specSelectorTopK == cfg.draft->specSelectorTopK
+                         && cfg.base.specSelectorRank == cfg.draft->specSelectorRank
+                         && cfg.base.specConvKernelSize == cfg.draft->specConvKernelSize
+-                        && cfg.base.specConvGroupSize == cfg.draft->specConvGroupSize,
++                        && cfg.base.specConvGroupSize == cfg.draft->specConvGroupSize
++                        && cfg.base.specUbtree == cfg.draft->specUbtree,
+                     "DFlash2 base/draft selector and dynamic-convolution contracts must match.");
+             }
+ 

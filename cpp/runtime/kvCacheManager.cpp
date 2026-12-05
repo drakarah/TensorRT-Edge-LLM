@@ -27,8 +27,6 @@
 #include <limits>
 #include <string>
 
-using namespace nvinfer1;
-
 namespace trt_edgellm
 {
 namespace rt
@@ -75,10 +73,10 @@ KVCacheManager::KVCacheManager(Config const& config, cudaStream_t stream)
     : mConfig(config)
 {
     (void) stream;
-    check::check(mConfig.kvCacheType == nvinfer1::DataType::kHALF || mConfig.kvCacheType == nvinfer1::DataType::kFP8
-            || mConfig.kvCacheType == nvinfer1::DataType::kINT8,
+    check::check(mConfig.kvCacheType == trt_edgellm::DataType::kHALF || mConfig.kvCacheType == trt_edgellm::DataType::kFP8
+            || mConfig.kvCacheType == trt_edgellm::DataType::kINT8,
         "Unsupported KV cache dtype.");
-    check::check(!mConfig.packedV || mConfig.kvCacheType == nvinfer1::DataType::kINT8,
+    check::check(!mConfig.packedV || mConfig.kvCacheType == trt_edgellm::DataType::kINT8,
         "KVCacheManager: packed V rows need an INT8 KV cache.");
     check::check(mConfig.numAttentionLayers >= 0, "numAttentionLayers must be non-negative.");
     check::check(mConfig.maxBatchSize > 0, "maxBatchSize must be positive.");
@@ -136,11 +134,13 @@ KVCacheManager::KVCacheManager(Config const& config, cudaStream_t stream)
     }
     if (boundedCapability.has_value())
     {
-        int64_t const minimumSwaPages = computeMinimumSwaPoolPages(mConfig.maxBatchSize, *boundedCapability);
+        int64_t const minimumSwaPages = computeMinimumSwaPoolPages(
+            mConfig.maxBatchSize, *boundedCapability, mConfig.maxAppendTokens, mConfig.publicationLag);
         check::check(minimumSwaPages <= std::numeric_limits<int32_t>::max() && mConfig.numSwaPages >= minimumSwaPages,
             "KVCacheManager: numSwaPages must cover every active slot's private SWA pages.");
-        int64_t const privatePages
-            = computeSwaPrivatePagesPerSlot(*boundedCapability, kTOKENS_PER_PAGE, kSWA_REPLACEMENT_PAGES);
+        int64_t const privatePages = computeSwaPrivatePagesPerSlot(*boundedCapability, kTOKENS_PER_PAGE,
+            (static_cast<int64_t>(mConfig.maxAppendTokens) + kTOKENS_PER_PAGE - 1) / kTOKENS_PER_PAGE,
+            mConfig.publicationLag);
         check::check(privatePages <= std::numeric_limits<int32_t>::max() / kTOKENS_PER_PAGE,
             "KVCacheManager: per-slot SWA capacity exceeds int32 range.");
         boundedCapPadded = static_cast<int32_t>(privatePages * kTOKENS_PER_PAGE);
@@ -170,8 +170,8 @@ KVCacheManager::KVCacheManager(Config const& config, cudaStream_t stream)
     }
 
     size_t const elemSize = rt::utils::getTypeSize(mConfig.kvCacheType);
-    char const* kvCacheTypeStr = (mConfig.kvCacheType == nvinfer1::DataType::kHALF) ? "kHALF"
-        : (mConfig.kvCacheType == nvinfer1::DataType::kINT8)                         ? "kINT8"
+    char const* kvCacheTypeStr = (mConfig.kvCacheType == trt_edgellm::DataType::kHALF) ? "kHALF"
+        : (mConfig.kvCacheType == trt_edgellm::DataType::kINT8)                         ? "kINT8"
                                                                                       : "kFP8";
 
     // Determine uniformity: check if all layers share the same numKVHeads and headDim.
@@ -295,7 +295,7 @@ KVCacheManager::KVCacheManager(Config const& config, cudaStream_t stream)
         if (mConfig.packedV)
         {
             mPackedStorage.emplace_back(rt::Tensor({static_cast<int64_t>(layerBytes)}, DeviceType::kGPU,
-                nvinfer1::DataType::kINT8, "KVCacheManager::packed_layer_" + std::to_string(i)));
+                trt_edgellm::DataType::kINT8, "KVCacheManager::packed_layer_" + std::to_string(i)));
             mLayerCaches.emplace_back(rt::Tensor(mPackedStorage.back().rawPointer(),
                 {2, layerNumPages, kTOKENS_PER_PAGE, lc.numKVHeads, lc.headDim}, DeviceType::kGPU,
                 mConfig.kvCacheType, "KVCacheManager::layer_" + std::to_string(i)));
@@ -593,6 +593,14 @@ rt::Tensor& KVCacheManager::getCombinedKVCache(int32_t attnLayerIdx) noexcept
 rt::Tensor const& KVCacheManager::getCombinedKVCache(int32_t attnLayerIdx) const noexcept
 {
     return mLayerCaches[storageLayer(attnLayerIdx)];
+}
+
+void KVCacheManager::clear(cudaStream_t stream)
+{
+    for (rt::Tensor& cache : mLayerCaches)
+    {
+        CUDA_CHECK(cudaMemsetAsync(cache.rawPointer(), 0, cache.getMemoryCapacity(), stream));
+    }
 }
 
 std::pair<rt::Tensor, rt::Tensor> KVCacheManager::getSeparateKVCache(int32_t attnLayerIdx) const noexcept

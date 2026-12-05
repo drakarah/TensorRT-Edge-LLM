@@ -1,0 +1,10 @@
+--- hybridCacheManager.h
++++ hybridCacheManager.h
+@@ -286,6 +292,7 @@ private:
+     int32_t mActiveBatchSize{};               //!< Number of active sequences
+     bool mKVCacheAllEmpty{true};              //!< True until the first commitSequenceLength call
+     std::vector<HeadDimGroup> mHeadDimGroups; //!< Pre-computed per-headDim groups for batched kernels
++    std::vector<HeadDimGroup> mSwaHeadDimGroups; //!< Same for the bounded SWA layers (sparse page table)
+ };
+ 
+ } // namespace rt

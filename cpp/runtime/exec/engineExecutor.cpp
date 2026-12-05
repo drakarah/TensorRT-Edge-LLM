@@ -17,14 +17,19 @@
 
 #include "runtime/exec/engineExecutor.h"
 
+#include "backends/builtinBackends.h"
 #include "common/bindingNames.h"
 #include "common/checkMacros.h"
 #include "common/hashUtils.h"
 #include "common/logger.h"
-#include "common/trtUtils.h"
 #include "runtime/exec/registryBuilder.h"
+#include <cstdint>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace trt_edgellm
 {
@@ -33,16 +38,29 @@ namespace rt
 bool validateRaggedInferenceDims(
     InferenceDims const& dims, int32_t profileIndex, bool allowSelectBeyondPhysicalTokens) noexcept
 {
-    if (dims.batch <= 0 || dims.seqLen <= 0 || dims.seqLen % dims.batch != 0 || dims.queryOffsetLen != dims.batch + 1
-        || dims.selectLen <= 0 || (!allowSelectBeyondPhysicalTokens && dims.selectLen > dims.seqLen)
-        || dims.attnMaskSeqLen != dims.seqLen || !isExecutionPhaseExtent(dims.executionPhaseLen)
+    bool const compact = dims.executionPhaseLen == static_cast<int64_t>(ExecutionPhase::kMixedPrefillDecode);
+    if (dims.batch <= 0 || dims.seqLen <= 0 || (!compact && dims.seqLen % dims.batch != 0)
+        || dims.queryOffsetLen != dims.batch + 1 || dims.selectLen <= 0
+        || (!allowSelectBeyondPhysicalTokens && dims.selectLen > dims.seqLen) || dims.attnMaskSeqLen != dims.seqLen
+        || !isExecutionPhaseExtent(dims.executionPhaseLen)
+        || !isSpecVerifyLayoutExtentValid(static_cast<ExecutionPhase>(dims.executionPhaseLen), dims.specVerifyLayoutLen)
         || dims.contextSequenceCount < 0 || dims.contextSequenceCount > dims.batch)
     {
         return false;
     }
+    if (compact)
+    {
+        // Every sequence owns at least one row and decode sequences own exactly one, so T >= N is T_p >= Np.
+        if (dims.seqLen < dims.batch || dims.selectLen > dims.batch
+            || profileIndex != compactStepProfileIndex(dims.contextSequenceCount))
+        {
+            return false;
+        }
+        return dims.contextSequenceCount > 0 || dims.seqLen == dims.batch;
+    }
     auto const phase = static_cast<ExecutionPhase>(dims.executionPhaseLen);
     bool const contextPhase = phase == ExecutionPhase::kContextPrefill || phase == ExecutionPhase::kContextChunk;
-    if (phase == ExecutionPhase::kMixedPrefillDecode || dims.contextSequenceCount != (contextPhase ? dims.batch : 0))
+    if (dims.contextSequenceCount != (contextPhase ? dims.batch : 0))
     {
         return false;
     }
@@ -51,245 +69,30 @@ bool validateRaggedInferenceDims(
     return profileIndex != kDecodeProfile || !vanillaDecode || dims.seqLen == dims.batch;
 }
 
-namespace
+bool validateStepDims(TensorRegistry const& registry, int32_t profileIndex, InferenceDims const& dims)
 {
-bool engineHasIOTensor(nvinfer1::ICudaEngine const& engine, char const* tensorName)
-{
-    if (tensorName == nullptr)
-    {
-        return false;
-    }
-
-    int32_t const numIO = engine.getNbIOTensors();
-    for (int32_t i = 0; i < numIO; ++i)
-    {
-        char const* const name = engine.getIOTensorName(i);
-        if (name != nullptr && std::string_view{name} == tensorName)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool engineHasInputTensor(nvinfer1::ICudaEngine const& engine, char const* tensorName)
-{
-    if (tensorName == nullptr)
-    {
-        return false;
-    }
-
-    int32_t const numIO = engine.getNbIOTensors();
-    for (int32_t i = 0; i < numIO; ++i)
-    {
-        char const* const name = engine.getIOTensorName(i);
-        if (name != nullptr && std::string_view{name} == tensorName)
-        {
-            return engine.getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT;
-        }
-    }
-    return false;
-}
-} // namespace
-
-//! TRT-backed EngineExecutor: owns an IRuntime, ICudaEngine, and IExecutionContext plus the CUDA-graph cache.
-//! Private to this translation unit -- callers obtain it only through EngineExecutor's factories.
-class TrtEngineExecutor final : public EngineExecutor
-{
-public:
-    /*!
-     * @brief Construct from a serialized TRT engine file.
-     *
-     * Reads the engine, creates an IRuntime, deserializes the engine, and creates an IExecutionContext with
-     * USER_MANAGED allocation.
-     *
-     * @throws std::runtime_error On I/O or deserialization failure
-     */
-    TrtEngineExecutor(std::filesystem::path const& enginePath, TensorRegistry registry);
-
-    //! @brief Destructor -- destroys all captured CUDA graphs.
-    ~TrtEngineExecutor() noexcept override;
-
-    bool prepare(int32_t profileIndex, InferenceDims const& dims, TensorMap const& map, cudaStream_t stream) override;
-    bool execute(cudaStream_t stream) override;
-    bool captureGraph(cudaStream_t stream) override;
-    void dropGraphs() noexcept override;
-    int64_t getRequiredContextMemorySize() const override;
-    bool setContextMemory(Tensor& sharedMem) override;
-    int32_t getNumIOTensors() const override;
-    char const* getIOTensorName(int32_t index) const override;
-    bool hasIOTensor(char const* name) const override;
-    nvinfer1::DataType getBindingDataType(char const* name) const override;
-    nvinfer1::Dims getProfileShape(
-        char const* name, int32_t profileIndex, nvinfer1::OptProfileSelector selector) const override;
-    void setProfiler(nvinfer1::IProfiler* profiler) noexcept override;
-    nvinfer1::ICudaEngine const& getEngine() const noexcept override;
-
-private:
-    AuxStreamSet mAuxStreams{};
-    std::unique_ptr<nvinfer1::IRuntime> mRuntime;
-    std::unique_ptr<nvinfer1::ICudaEngine> mEngine;
-    std::unique_ptr<nvinfer1::IExecutionContext> mContext;
-    TensorRegistry mRegistry;
-    int32_t mCurrentProfileIndex{-1};
-
-    //! A captured CUDA graph together with its binding snapshot for verification.
-    struct CapturedGraph
-    {
-        cudaGraph_t graph{nullptr};
-        cudaGraphExec_t exec{nullptr};
-        BindingSnapshot snapshot;
-    };
-
-    //! Graph cache keyed by a hash of all binding addresses + shapes.
-    std::unordered_map<size_t, CapturedGraph> mGraphs;
-
-    //! Build a full snapshot of the current binding state.
-    BindingSnapshot snapshotBindings() const;
-
-    //! What this executor last set on the context for one I/O tensor (TRT keeps bindings across
-    //! steps and profile switches), so unchanged bindings need no TRT call.
-    struct BoundTensor
-    {
-        uintptr_t address{0};
-        nvinfer1::Dims shape{};
-        bool valid{false};
-    };
-    std::vector<BoundTensor> mBound;
-    std::unordered_map<std::string, int32_t> mIOIndex;
-
-    //! Set address and (inputs) shape of one binding, calling TRT only for what changed.
-    bool bindTensor(char const* name, void* address, nvinfer1::Dims const* inputShape);
-};
-
-TrtEngineExecutor::TrtEngineExecutor(std::filesystem::path const& enginePath, TensorRegistry registry)
-    : mRegistry(std::move(registry))
-{
-    LOG_INFO("loading engine file: %s", enginePath.string().c_str());
-
-    mRuntime = std::unique_ptr<nvinfer1::IRuntime>(nvinfer1::createInferRuntime(gLogger));
-    ELLM_CHECK(mRuntime != nullptr, "failed to create TRT IRuntime");
-
-    mEngine = deserializeCudaEngineFromFile(*mRuntime, enginePath);
-
-    // Use USER_MANAGED allocation so context memory can be shared across runners.
-    mContext = std::unique_ptr<nvinfer1::IExecutionContext>(
-        mEngine->createExecutionContext(nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
-    ELLM_CHECK(mContext != nullptr, "failed to create execution context");
-
-    setNonBlockingAuxStreams(mContext.get(), mEngine.get(), mAuxStreams);
-
-    int32_t const numIO = mEngine->getNbIOTensors();
-    mBound.resize(static_cast<size_t>(numIO));
-    for (int32_t i = 0; i < numIO; ++i)
-    {
-        mIOIndex.emplace(mEngine->getIOTensorName(i), i);
-    }
-
-    auto registerOptionalTreeMetadata = [&](char const* name) {
-        if (engineHasInputTensor(*mEngine, name) && !mRegistry.contains(name))
-        {
-            mRegistry.addTensor(
-                {name, TensorIO::kInput, nvinfer1::DataType::kINT32, {sym(&InferenceDims::attnMaskSeqLen)}});
-        }
-    };
-    registerOptionalTreeMetadata(binding_names::kTreeParentIds);
-    registerOptionalTreeMetadata(binding_names::kTreeDepths);
-    if (engineHasInputTensor(*mEngine, binding_names::kValidTreeCounts)
-        && !mRegistry.contains(binding_names::kValidTreeCounts))
-    {
-        mRegistry.addTensor({binding_names::kValidTreeCounts, TensorIO::kInput, nvinfer1::DataType::kINT32,
-            {sym(&InferenceDims::batch)}});
-    }
-
-    if (engineHasInputTensor(*mEngine, binding_names::kSkipSoftmaxScale)
-        && !mRegistry.contains(binding_names::kSkipSoftmaxScale))
-    {
-        mRegistry.addTensor({binding_names::kSkipSoftmaxScale, TensorIO::kInput, nvinfer1::DataType::kINT8,
-            {sym(&InferenceDims::skipSoftmaxScaleLen)}});
-    }
-
-    LOG_INFO("engine loaded successfully (%d I/O tensors)", mEngine->getNbIOTensors());
-}
-
-std::unique_ptr<EngineExecutor> EngineExecutor::createForLLM(std::filesystem::path const& enginePath,
-    LLMEngineConfig const& cfg, std::optional<int32_t> specDecodeBaseOutputHiddenDim)
-{
-    auto registry = buildRegistryForLLM(cfg, specDecodeBaseOutputHiddenDim);
-    return std::unique_ptr<EngineExecutor>(new TrtEngineExecutor(enginePath, std::move(registry)));
-}
-
-std::unique_ptr<EngineExecutor> EngineExecutor::createForDraft(
-    std::filesystem::path const& enginePath, DeploymentConfig const& bundle)
-{
-    switch (bundle.specDecodeMode())
-    {
-    case SpecDecodeMode::kMTP:
-    case SpecDecodeMode::kEAGLE:
-    {
-        auto registry = buildRegistryForSpecDecodeDraft(bundle);
-        return std::unique_ptr<EngineExecutor>(new TrtEngineExecutor(enginePath, std::move(registry)));
-    }
-    case SpecDecodeMode::kDFlash:
-    case SpecDecodeMode::kJetSpec:
-    {
-        auto registry = buildRegistryForDFlashDraft(bundle);
-        return std::unique_ptr<EngineExecutor>(new TrtEngineExecutor(enginePath, std::move(registry)));
-    }
-    case SpecDecodeMode::kGemma4MTP:
-    {
-        auto registry = buildRegistryForGemma4MTPDraft(bundle);
-        return std::unique_ptr<EngineExecutor>(new TrtEngineExecutor(enginePath, std::move(registry)));
-    }
-    case SpecDecodeMode::kDSpark:
-    {
-        auto registry = buildRegistryForDSparkDraft(bundle);
-        return std::unique_ptr<EngineExecutor>(new TrtEngineExecutor(enginePath, std::move(registry)));
-    }
-    case SpecDecodeMode::kNONE:
-    default: ELLM_CHECK(false, "createForDraft requires a speculative decoding deployment with a draft engine.");
-    }
-    return nullptr;
-}
-
-TrtEngineExecutor::~TrtEngineExecutor() noexcept
-{
-    dropGraphs();
-}
-
-void TrtEngineExecutor::dropGraphs() noexcept
-{
-    for (auto& [hash, cg] : mGraphs)
-    {
-        if (cg.exec)
-        {
-            cudaGraphExecDestroy(cg.exec);
-        }
-        if (cg.graph)
-        {
-            cudaGraphDestroy(cg.graph);
-        }
-    }
-    mGraphs.clear();
-}
-
-bool TrtEngineExecutor::prepare(
-    int32_t profileIndex, InferenceDims const& dims, TensorMap const& map, cudaStream_t stream)
-{
-    if (mRegistry.contains(binding_names::kExecutionPhaseMarker) && !isExecutionPhaseExtent(dims.executionPhaseLen))
+    if (registry.contains(binding_names::kExecutionPhaseMarker) && !isExecutionPhaseExtent(dims.executionPhaseLen))
     {
         LOG_ERROR("EngineExecutor::prepare: invalid execution phase extent %lld",
             static_cast<long long>(dims.executionPhaseLen));
         return false;
     }
-    bool const hasIndependentDeltaPortal = mRegistry.contains(binding_names::kDFlashTargetHiddenConcat);
-    if (mRegistry.contains(binding_names::kPositions)
+    if (registry.contains(binding_names::kSpecVerifyLayout)
+        && !isSpecVerifyLayoutExtentValid(
+            static_cast<ExecutionPhase>(dims.executionPhaseLen), dims.specVerifyLayoutLen))
+    {
+        LOG_ERROR("EngineExecutor::prepare: invalid spec verify layout extent %lld for execution phase %lld",
+            static_cast<long long>(dims.specVerifyLayoutLen), static_cast<long long>(dims.executionPhaseLen));
+        return false;
+    }
+    bool const hasIndependentDeltaPortal = registry.contains(binding_names::kDFlashTargetHiddenConcat);
+    if (registry.contains(binding_names::kPositions)
         && !validateRaggedInferenceDims(dims, profileIndex, hasIndependentDeltaPortal))
     {
         LOG_ERROR("EngineExecutor::prepare: inconsistent ragged step dimensions for profile %d", profileIndex);
         return false;
     }
-    if (auto bad = firstInvalidMember(dims, mRegistry.referencedMembers()); bad != nullptr)
+    if (auto bad = firstInvalidMember(dims, registry.referencedMembers()); bad != nullptr)
     {
         auto const name = dimName(bad);
         LOG_ERROR(
@@ -299,227 +102,95 @@ bool TrtEngineExecutor::prepare(
         return false;
     }
 
-    if (mCurrentProfileIndex != profileIndex)
-    {
-        if (!mContext->setOptimizationProfileAsync(profileIndex, stream))
-        {
-            LOG_ERROR("failed to set optimization profile %d", profileIndex);
-            return false;
-        }
-        // Rebind everything after a profile switch rather than rely on TRT's binding persistence.
-        for (auto& bound : mBound)
-        {
-            bound.valid = false;
-        }
-    }
-    mCurrentProfileIndex = profileIndex;
-
-    auto const bind = [this](char const* name, void* address, nvinfer1::Dims const* inputShape) {
-        return bindTensor(name, address, inputShape);
-    };
-    if (!mRegistry.bindAll(bind, map, dims))
-    {
-        LOG_ERROR("bindAll failed for profile %d", profileIndex);
-        return false;
-    }
-
-    // Bind any TensorMap entries not covered by the registry. We rebind
-    // address+shape on every call (not just when getTensorAddress is null)
-    // because TRT does NOT clear bindings on setOptimizationProfileAsync —
-    // shapes and addresses persist across profile switches and across
-    // execute() calls. Unregistered tensors that change shape per step
-    // (notably kvcache_start_index, which uses [0] for initial prefill and
-    // [batch] for chunked prefill / decode) would otherwise stick at
-    // whatever shape was set by the previous step.
-    //
-    // LoRA weights are model-dependent and populated into the TensorMap by
-    // LoRAManager::refreshTensorMap() before prepare() is called.
-    int32_t const numIO = mEngine->getNbIOTensors();
-    for (int32_t i = 0; i < numIO; ++i)
-    {
-        char const* name = mEngine->getIOTensorName(i);
-        if (mRegistry.contains(name))
-        {
-            // Already bound by bindAll above; leave alone.
-            continue;
-        }
-        Tensor* tensor = map.get(name);
-        if (tensor == nullptr)
-        {
-            LOG_ERROR(
-                "engine binding '%s' is neither registry-bound nor present in the TensorMap; "
-                "every engine I/O tensor must be handled by the registry, by LoRAManager, or by an explicit "
-                "TensorMap entry. Most likely the runtime is missing a binding for a model variant.",
-                name);
-            return false;
-        }
-        bool const isInput = mEngine->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT;
-        nvinfer1::Dims const shape = isInput ? tensor->getTRTDims() : nvinfer1::Dims{};
-        if (!bindTensor(name, tensor->rawPointer(), isInput ? &shape : nullptr))
-        {
-            return false;
-        }
-    }
-
     return true;
 }
 
-bool TrtEngineExecutor::bindTensor(char const* name, void* address, nvinfer1::Dims const* inputShape)
+namespace
 {
-    auto const it = mIOIndex.find(name);
-    BoundTensor* bound = it != mIOIndex.end() ? &mBound[static_cast<size_t>(it->second)] : nullptr;
-    uintptr_t const addr = reinterpret_cast<uintptr_t>(address);
-    if (bound == nullptr || !bound->valid || bound->address != addr)
+//! The backend an engine directory selects: its backend.json names it, and a directory without one is TensorRT.
+std::string selectedBackend(std::filesystem::path const& engineDir)
+{
+    std::filesystem::path const manifest = engineDir / "backend.json";
+    if (!std::filesystem::exists(manifest))
     {
-        if (!mContext->setTensorAddress(name, address))
-        {
-            LOG_ERROR("setTensorAddress failed for binding '%s'", name);
-            if (bound != nullptr)
-            {
-                bound->valid = false;
-            }
-            return false;
-        }
+        return backends::kTensorrtBackendName;
     }
-    if (inputShape != nullptr && (bound == nullptr || !bound->valid || !dimsEqual(bound->shape, *inputShape)))
+    std::ifstream file(manifest);
+    nlohmann::json const json = nlohmann::json::parse(file, nullptr, /*allow_exceptions=*/false);
+    ELLM_CHECK(json.is_object() && json.contains("backend") && json["backend"].is_string(),
+        manifest.string() + " must be a JSON object with a string \"backend\"");
+    return json["backend"].get<std::string>();
+}
+
+std::unique_ptr<EngineExecutor> makeExecutor(std::filesystem::path const& enginePath, TensorRegistry registry,
+    std::shared_ptr<RtxRuntimeCache> runtimeCache, EngineRefitOptions refit)
+{
+    std::filesystem::path const engineDir = enginePath.parent_path();
+    std::string const backendName = selectedBackend(engineDir);
+    std::optional<backends::Backend> const backend = backends::findBackend(backendName);
+    ELLM_CHECK(backend.has_value(),
+        engineDir.string() + "/backend.json selects backend '" + backendName + "', which this build does not have");
+    // Refit binds checkpoint weights into a TensorRT engine; another backend loads its own weights.
+    ELLM_CHECK(refit.weights == nullptr || backend->takesRefitWeights,
+        "backend '" + backendName + "' cannot take refit weights, which only a TensorRT engine accepts");
+    std::unique_ptr<EngineExecutor> executor = backend->factory(engineDir, std::move(registry),
+        backends::BackendOptions{enginePath, std::move(runtimeCache), std::move(refit)});
+    ELLM_CHECK(executor != nullptr, "backend '" + backendName + "' returned no executor for " + engineDir.string());
+    return executor;
+}
+} // namespace
+
+void EngineExecutor::certify(LLMEngineConfig const& config, char const* label) const
+{
+    validateAgainstEngine(config, *this, label);
+}
+
+std::unique_ptr<EngineExecutor> EngineExecutor::createWithRegistry(
+    std::filesystem::path const& enginePath, TensorRegistry registry, EngineRefitOptions refit)
+{
+    return makeExecutor(enginePath, std::move(registry), nullptr, std::move(refit));
+}
+
+std::unique_ptr<EngineExecutor> EngineExecutor::createForLLM(std::filesystem::path const& enginePath,
+    LLMEngineConfig const& cfg, std::optional<int32_t> specDecodeBaseOutputHiddenDim,
+    std::shared_ptr<RtxRuntimeCache> runtimeCache, EngineRefitOptions refit)
+{
+    auto registry = buildRegistryForLLM(cfg, specDecodeBaseOutputHiddenDim);
+    return makeExecutor(enginePath, std::move(registry), std::move(runtimeCache), std::move(refit));
+}
+
+std::unique_ptr<EngineExecutor> EngineExecutor::createForDraft(std::filesystem::path const& enginePath,
+    DeploymentConfig const& bundle, std::shared_ptr<RtxRuntimeCache> runtimeCache, EngineRefitOptions refit)
+{
+    switch (bundle.specDecodeMode())
     {
-        if (!mContext->setInputShape(name, *inputShape))
-        {
-            LOG_ERROR("setInputShape failed for binding '%s'", name);
-            if (bound != nullptr)
-            {
-                bound->valid = false;
-            }
-            return false;
-        }
-    }
-    if (bound != nullptr)
+    case SpecDecodeMode::kMTP:
+    case SpecDecodeMode::kEAGLE:
     {
-        bound->address = addr;
-        if (inputShape != nullptr)
-        {
-            bound->shape = *inputShape;
-        }
-        bound->valid = true;
+        auto registry = buildRegistryForSpecDecodeDraft(bundle);
+        return makeExecutor(enginePath, std::move(registry), std::move(runtimeCache), std::move(refit));
     }
-    return true;
-}
-
-bool TrtEngineExecutor::execute(cudaStream_t stream)
-{
-    BindingSnapshot const current = snapshotBindings();
-    size_t const hash
-        = computeExecutionGraphKey(reinterpret_cast<uintptr_t>(mEngine.get()), mCurrentProfileIndex, current);
-    auto it = mGraphs.find(hash);
-    if (it != mGraphs.end())
+    case SpecDecodeMode::kDFlash:
+    case SpecDecodeMode::kJetSpec:
+    case SpecDecodeMode::kDomino:
     {
-        if (current == it->second.snapshot)
-        {
-            cudaError_t const err = cudaGraphLaunch(it->second.exec, stream);
-            if (err == cudaSuccess)
-            {
-                return true;
-            }
-            LOG_WARNING("cudaGraphLaunch failed (%s), falling back to enqueueV3", cudaGetErrorString(err));
-        }
+        auto registry = buildRegistryForDFlashDraft(bundle);
+        return makeExecutor(enginePath, std::move(registry), std::move(runtimeCache), std::move(refit));
     }
-
-    return mContext->enqueueV3(stream);
-}
-
-bool TrtEngineExecutor::captureGraph(cudaStream_t stream)
-{
-    // Warmup: run one enqueue to ensure all internal TRT state is initialized.
-    if (!mContext->enqueueV3(stream))
+    case SpecDecodeMode::kGemma4MTP:
     {
-        LOG_ERROR("warmup enqueueV3 failed");
-        return false;
+        auto registry = buildRegistryForGemma4MTPDraft(bundle);
+        return makeExecutor(enginePath, std::move(registry), std::move(runtimeCache), std::move(refit));
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    auto result = captureTRTCudaGraph(mContext.get(), stream);
-    if (!result.has_value())
+    case SpecDecodeMode::kDSpark:
     {
-        LOG_WARNING("CUDA graph capture failed");
-        return false;
+        auto registry = buildRegistryForDSparkDraft(bundle);
+        return makeExecutor(enginePath, std::move(registry), std::move(runtimeCache), std::move(refit));
     }
-
-    BindingSnapshot const snap = snapshotBindings();
-    size_t const hash
-        = computeExecutionGraphKey(reinterpret_cast<uintptr_t>(mEngine.get()), mCurrentProfileIndex, snap);
-
-    // If there was a previous graph for this hash, destroy it first.
-    auto it = mGraphs.find(hash);
-    if (it != mGraphs.end())
-    {
-        if (it->second.exec)
-        {
-            cudaGraphExecDestroy(it->second.exec);
-        }
-        if (it->second.graph)
-        {
-            cudaGraphDestroy(it->second.graph);
-        }
+    case SpecDecodeMode::kNONE:
+    default: ELLM_CHECK(false, "createForDraft requires a speculative decoding deployment with a draft engine.");
     }
-
-    CapturedGraph cg{};
-    cg.graph = result->first;
-    cg.exec = result->second;
-    cg.snapshot = snap;
-    mGraphs[hash] = cg;
-
-    LOG_INFO("captured graph (hash=0x%zx)", hash);
-    return true;
-}
-
-int64_t TrtEngineExecutor::getRequiredContextMemorySize() const
-{
-    // Use getDeviceMemorySizeV2() to get the max across ALL profiles.
-    // SpecDecode base engines have multiple profiles (prefill + verification) with
-    // different memory requirements. Using per-profile size can underallocate.
-    return mEngine->getDeviceMemorySizeV2();
-}
-
-bool TrtEngineExecutor::setContextMemory(Tensor& sharedMem)
-{
-    mContext->setDeviceMemoryV2(sharedMem.rawPointer(), sharedMem.getMemoryCapacity());
-    return true;
-}
-
-int32_t TrtEngineExecutor::getNumIOTensors() const
-{
-    return mEngine->getNbIOTensors();
-}
-
-char const* TrtEngineExecutor::getIOTensorName(int32_t index) const
-{
-    return mEngine->getIOTensorName(index);
-}
-
-bool TrtEngineExecutor::hasIOTensor(char const* name) const
-{
-    return engineHasIOTensor(*mEngine, name);
-}
-
-nvinfer1::DataType TrtEngineExecutor::getBindingDataType(char const* name) const
-{
-    return mEngine->getTensorDataType(name);
-}
-
-nvinfer1::Dims TrtEngineExecutor::getProfileShape(
-    char const* name, int32_t profileIndex, nvinfer1::OptProfileSelector selector) const
-{
-    return mEngine->getProfileShape(name, profileIndex, selector);
-}
-
-void TrtEngineExecutor::setProfiler(nvinfer1::IProfiler* profiler) noexcept
-{
-    mContext->setProfiler(profiler);
-}
-
-nvinfer1::ICudaEngine const& TrtEngineExecutor::getEngine() const noexcept
-{
-    return *mEngine;
+    return nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -528,27 +199,8 @@ nvinfer1::ICudaEngine const& TrtEngineExecutor::getEngine() const noexcept
 
 bool EngineExecutor::BindingSnapshot::operator==(BindingSnapshot const& rhs) const noexcept
 {
-    if (bindings.size() != rhs.bindings.size())
-    {
-        return false;
-    }
-    for (size_t i = 0; i < bindings.size(); ++i)
-    {
-        if (bindings[i].first != rhs.bindings[i].first)
-        {
-            return false;
-        }
-        if (!dimsEqual(bindings[i].second, rhs.bindings[i].second))
-        {
-            return false;
-        }
-    }
-    return true;
+    return bindings == rhs.bindings;
 }
-
-// ---------------------------------------------------------------------------
-// Private helpers
-// ---------------------------------------------------------------------------
 
 size_t computeExecutionGraphKey(
     uintptr_t engineIdentity, int32_t profileIndex, EngineExecutor::BindingSnapshot const& snapshot)
@@ -559,31 +211,13 @@ size_t computeExecutionGraphKey(
     for (auto const& [address, shape] : snapshot.bindings)
     {
         hash_utils::hashCombine(seed, address);
-        hash_utils::hashCombine(seed, shape.nbDims);
-        for (int32_t d = 0; d < shape.nbDims; ++d)
+        hash_utils::hashCombine(seed, shape.getNumDims());
+        for (int32_t d = 0; d < shape.getNumDims(); ++d)
         {
-            hash_utils::hashCombine(seed, shape.d[d]);
+            hash_utils::hashCombine(seed, shape[d]);
         }
     }
     return seed;
-}
-
-EngineExecutor::BindingSnapshot TrtEngineExecutor::snapshotBindings() const
-{
-    // From what prepare() bound, without querying TRT: input shapes and every address. Output
-    // shapes follow from the input shapes and the profile (both part of the graph key).
-    BindingSnapshot snap;
-    snap.bindings.reserve(mBound.size());
-    for (auto const& bound : mBound)
-    {
-        nvinfer1::Dims shape = bound.shape;
-        if (!bound.valid)
-        {
-            shape.nbDims = -1;
-        }
-        snap.bindings.emplace_back(bound.valid ? bound.address : 0, shape);
-    }
-    return snap;
 }
 
 } // namespace rt

@@ -24,6 +24,7 @@
 #include "testUtils.h"
 
 #include <cmath>
+#include <cstring>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -198,6 +199,9 @@ protected:
 
 // ===== invokeTalkerMLP =====
 
+// Given random inputs, weights and per-column biases
+// When invokeTalkerMLP projects 1, 2, 4 or 600 rows (600 rows takes the 2-CTA tile on GPUs with 32 or fewer SMs)
+// Then fewer than 1% of the outputs differ from the CPU reference FC2(SiLU(FC1(x) + b1)) + b2
 TEST_F(TalkerMLPTest, MLPAccuracy)
 {
     // (numTokens, inputDim, hiddenDim, outputDim)
@@ -205,6 +209,7 @@ TEST_F(TalkerMLPTest, MLPAccuracy)
         {1, 64, 64, 32},
         {2, 64, 64, 32},
         {4, 2048, 2048, 1024},
+        {600, 256, 512, 256},
     };
 
     for (auto const& [numTokens, inputDim, hiddenDim, outputDim] : testCases)
@@ -239,13 +244,13 @@ TEST_F(TalkerMLPTest, MLPAccuracy)
         rt::Coords outputShape{numTokens, outputDim};
         rt::Coords workspaceShape{numTokens, hiddenDim};
 
-        rt::Tensor gpuInput(inputShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-        rt::Tensor gpuFc1W(fc1WShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-        rt::Tensor gpuFc1B(fc1BShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-        rt::Tensor gpuFc2W(fc2WShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-        rt::Tensor gpuFc2B(fc2BShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-        rt::Tensor gpuOutput(outputShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-        rt::Tensor gpuWorkspace(workspaceShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+        rt::Tensor gpuInput(inputShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+        rt::Tensor gpuFc1W(fc1WShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+        rt::Tensor gpuFc1B(fc1BShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+        rt::Tensor gpuFc2W(fc2WShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+        rt::Tensor gpuFc2B(fc2BShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+        rt::Tensor gpuOutput(outputShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+        rt::Tensor gpuWorkspace(workspaceShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
 
         copyHostToDevice(gpuInput, hostInput);
         copyHostToDevice(gpuFc1W, hostFc1W);
@@ -290,10 +295,10 @@ TEST_F(TalkerKernelTest, GatherScatterRoundTrip)
     rt::Coords gatherShape{numIndices, hiddenDim};
     rt::Coords scatterShape{srcTokens, hiddenDim};
 
-    rt::Tensor gpuSource(srcShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-    rt::Tensor gpuIndices(idxShape, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
-    rt::Tensor gpuGatherOut(gatherShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-    rt::Tensor gpuScatterOut(scatterShape, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+    rt::Tensor gpuSource(srcShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+    rt::Tensor gpuIndices(idxShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+    rt::Tensor gpuGatherOut(gatherShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+    rt::Tensor gpuScatterOut(scatterShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
 
     copyHostToDevice(gpuSource, hostSource);
     copyHostToDevice(gpuIndices, hostIndices);
@@ -375,12 +380,12 @@ std::vector<half> runPreambleKernel(
     int64_t const projRows = 3 + in.textLen;
     int64_t const hd = in.hiddenDim;
 
-    rt::Tensor gpuProjected({projRows, hd}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-    rt::Tensor gpuTtsPad({hd}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-    rt::Tensor gpuTtsBos({hd}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-    rt::Tensor gpuTtsEos({hd}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-    rt::Tensor gpuEmbTable({in.vocabSize, hd}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
-    rt::Tensor gpuOutput({totalRows, hd}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+    rt::Tensor gpuProjected({projRows, hd}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+    rt::Tensor gpuTtsPad({hd}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+    rt::Tensor gpuTtsBos({hd}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+    rt::Tensor gpuTtsEos({hd}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+    rt::Tensor gpuEmbTable({in.vocabSize, hd}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+    rt::Tensor gpuOutput({totalRows, hd}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
 
     copyHostToDevice(gpuProjected, in.projected);
     copyHostToDevice(gpuTtsPad, in.ttsPad);
@@ -499,7 +504,7 @@ namespace
 {
 
 //! GPU tensors + a row-descriptor list driving invokePrefillRowAssemble directly
-//! (mirrors the runtime's inline prefill assembly in prepareTalkerInput).
+//! (mirrors the descriptor-driven branch of TalkerRunner::buildTtsPrefill).
 struct BuilderHarness
 {
     rt::Tensor gpuProjected;
@@ -512,11 +517,11 @@ struct BuilderHarness
     std::vector<trt_edgellm::kernel::PrefillRowDesc> rows;
 
     BuilderHarness(PreambleInputs const& in, int64_t projRows)
-        : gpuProjected({projRows, in.hiddenDim}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF)
-        , gpuTtsPad({static_cast<int64_t>(in.hiddenDim)}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF)
-        , gpuTtsBos({static_cast<int64_t>(in.hiddenDim)}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF)
-        , gpuTtsEos({static_cast<int64_t>(in.hiddenDim)}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF)
-        , gpuEmbTable({in.vocabSize, in.hiddenDim}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF)
+        : gpuProjected({projRows, in.hiddenDim}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF)
+        , gpuTtsPad({static_cast<int64_t>(in.hiddenDim)}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF)
+        , gpuTtsBos({static_cast<int64_t>(in.hiddenDim)}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF)
+        , gpuTtsEos({static_cast<int64_t>(in.hiddenDim)}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF)
+        , gpuEmbTable({in.vocabSize, in.hiddenDim}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF)
         , hiddenDim(in.hiddenDim)
     {
         copyHostToDevice(gpuProjected, in.projected);
@@ -596,7 +601,7 @@ struct BuilderHarness
     void build(rt::Tensor& output, cudaStream_t stream)
     {
         int64_t const bytes = numRows() * static_cast<int64_t>(sizeof(trt_edgellm::kernel::PrefillRowDesc));
-        rt::Tensor descs({bytes}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
+        rt::Tensor descs({bytes}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT8);
         CUDA_CHECK(cudaMemcpyAsync(descs.rawPointer(), rows.data(), bytes, cudaMemcpyHostToDevice, stream));
         trt_edgellm::kernel::invokePrefillRowAssemble(
             reinterpret_cast<trt_edgellm::kernel::PrefillRowDesc const*>(descs.rawPointer()),
@@ -638,7 +643,7 @@ TEST_F(TalkerKernelTest, PrefillBuilderMatchesFusedKernel)
             ASSERT_EQ(h.numRows(), totalRows);
 
             rt::Tensor gpuOut(
-                {totalRows, static_cast<int64_t>(hiddenDim)}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+                {totalRows, static_cast<int64_t>(hiddenDim)}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
             h.build(gpuOut, stream);
             auto const built = copyDeviceToHost<half>(gpuOut);
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -675,7 +680,7 @@ TEST_F(TalkerKernelTest, PrefillBuilderInstructSegment)
 
     int64_t const totalRows = instructRows + 8 + textLen + 2;
     ASSERT_EQ(h.numRows(), totalRows);
-    rt::Tensor gpuOut({totalRows, static_cast<int64_t>(hiddenDim)}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+    rt::Tensor gpuOut({totalRows, static_cast<int64_t>(hiddenDim)}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
     h.build(gpuOut, stream);
     auto const built = copyDeviceToHost<half>(gpuOut);
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -722,7 +727,7 @@ TEST_F(TalkerKernelTest, PrefillBuilderNoSpeakerRecipe)
 
     int64_t const totalRows = 7 + textLen + 2;
     ASSERT_EQ(h.numRows(), totalRows);
-    rt::Tensor gpuOut({totalRows, static_cast<int64_t>(hiddenDim)}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+    rt::Tensor gpuOut({totalRows, static_cast<int64_t>(hiddenDim)}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
     h.build(gpuOut, stream);
     auto const built = copyDeviceToHost<half>(gpuOut);
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -755,12 +760,12 @@ static std::vector<float> runTalkerLogitAdjust(std::vector<float> const& hostLog
 {
     int32_t const vocabSize = static_cast<int32_t>(hostLogits.size());
 
-    rt::Tensor gpuLogits({1, static_cast<int64_t>(vocabSize)}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
+    rt::Tensor gpuLogits({1, static_cast<int64_t>(vocabSize)}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
     CUDA_CHECK(
         cudaMemcpy(gpuLogits.rawPointer(), hostLogits.data(), vocabSize * sizeof(float), cudaMemcpyHostToDevice));
 
     int32_t const maxSeen = std::max(static_cast<int32_t>(hostSeenTokens.size()), 1);
-    rt::Tensor gpuSeen({static_cast<int64_t>(maxSeen)}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+    rt::Tensor gpuSeen({static_cast<int64_t>(maxSeen)}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     if (!hostSeenTokens.empty())
     {
         CUDA_CHECK(cudaMemcpy(gpuSeen.rawPointer(), hostSeenTokens.data(), hostSeenTokens.size() * sizeof(int32_t),
@@ -840,4 +845,126 @@ TEST_F(TalkerKernelTest, TalkerLogitAdjust_RepetitionPenalty)
     // Unseen tokens in normal range unchanged
     EXPECT_FLOAT_EQ(result[0], 1.0f) << "Unseen token should be unchanged";
     EXPECT_FLOAT_EQ(result[20], 1.0f) << "Unseen token should be unchanged";
+}
+
+// ===== CodePredictor step prologue =====
+
+// Given a codec table at the plain and at the projected width, a RoPE cache, sentinel-filled outputs, and codes that
+//       include ones below and past the table
+// When the step prologue runs for every cohort width 1..4 at every step of a 15- and a 31-code frame
+// Then each cohort row's embedding and its codec-hidden copy equal its table row (zeros for a code outside the table),
+//      its position and past length equal the step, its attention length one more, its RoPE row the cache row at the
+//      step, the lm_head index is the step's, and no other codec-hidden row and no row past the cohort changes
+TEST_F(TalkerKernelTest, CodePredictorStepPrologueWritesEachRowsStepInputs)
+{
+    constexpr int32_t kMaxBatch = 4;
+    constexpr int32_t kCodebook = 64;
+    constexpr int32_t kRotaryDim = 128;
+    constexpr int32_t kRopePositions = 40;
+    constexpr int32_t kIntSentinel = -5;
+    half const halfSentinel = __float2half(7.0F);
+    float const floatSentinel = -3.0F;
+
+    std::vector<float> ropeHost(static_cast<size_t>(kRopePositions) * kRotaryDim);
+    for (size_t i = 0; i < ropeHost.size(); ++i)
+    {
+        ropeHost[i] = static_cast<float>(i) * 0.25F;
+    }
+    rt::Tensor rope({kRopePositions, kRotaryDim}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+    copyHostToDevice(rope, ropeHost);
+
+    auto sameHalves = [](half const* a, half const* b, int64_t count) {
+        return std::memcmp(a, b, static_cast<size_t>(count) * sizeof(half)) == 0;
+    };
+
+    for (int32_t hiddenDim : {1024, 2048})
+    {
+        std::vector<half> tableHost(static_cast<size_t>(kCodebook) * hiddenDim);
+        uniformFloatInitialization(tableHost, -1.0F, 1.0F);
+        rt::Tensor table({kCodebook, hiddenDim}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+        copyHostToDevice(table, tableHost);
+        std::vector<half> const zeroRow(static_cast<size_t>(hiddenDim), __float2half(0.0F));
+
+        for (int32_t numCodes : {15, 31})
+        {
+            int32_t const codesPerFrame = numCodes + 1;
+            rt::Tensor codes({kMaxBatch}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+            rt::Tensor embeds({kMaxBatch, hiddenDim}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+            rt::Tensor codecHiddens(
+                {kMaxBatch, codesPerFrame, hiddenDim}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+            rt::Tensor metadata({3, kMaxBatch}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+            rt::Tensor ropeRows({kMaxBatch, kRotaryDim}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
+            rt::Tensor lmHeadIdx({1}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+
+            for (int32_t batch = 1; batch <= kMaxBatch; ++batch)
+            {
+                for (int32_t step = 2; step <= numCodes; ++step)
+                {
+                    std::vector<int32_t> codesHost(kMaxBatch);
+                    for (int32_t b = 0; b < kMaxBatch; ++b)
+                    {
+                        int32_t const pick = (step + b) % 5;
+                        codesHost[b] = pick == 0 ? -1 : pick == 1 ? kCodebook : (step * 7 + b * 13) % kCodebook;
+                    }
+                    copyHostToDevice(codes, codesHost);
+                    copyHostToDevice(
+                        embeds, std::vector<half>(static_cast<size_t>(kMaxBatch) * hiddenDim, halfSentinel));
+                    copyHostToDevice(codecHiddens,
+                        std::vector<half>(static_cast<size_t>(kMaxBatch) * codesPerFrame * hiddenDim, halfSentinel));
+                    copyHostToDevice(metadata, std::vector<int32_t>(3 * kMaxBatch, kIntSentinel));
+                    copyHostToDevice(
+                        ropeRows, std::vector<float>(static_cast<size_t>(kMaxBatch) * kRotaryDim, floatSentinel));
+                    copyHostToDevice(lmHeadIdx, std::vector<int32_t>{kIntSentinel});
+
+                    auto* const meta = metadata.dataPointer<int32_t>();
+                    kernel::CodePredictorStepOutputs const outputs{static_cast<half*>(embeds.rawPointer()),
+                        static_cast<half*>(codecHiddens.rawPointer()) + static_cast<int64_t>(step - 1) * hiddenDim,
+                        static_cast<int64_t>(codesPerFrame) * hiddenDim, meta, meta + kMaxBatch, meta + 2 * kMaxBatch,
+                        ropeRows.dataPointer<float>(), lmHeadIdx.dataPointer<int32_t>()};
+                    kernel::invokeCodePredictorStepPrologue(codes.dataPointer<int32_t>(), batch,
+                        static_cast<half const*>(table.rawPointer()), kCodebook, hiddenDim, step, step - 1,
+                        rope.dataPointer<float>(), kRotaryDim, outputs, stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                    auto const embedsHost = copyDeviceToHost<half>(embeds);
+                    auto const hiddensHost = copyDeviceToHost<half>(codecHiddens);
+                    auto const metaHost = copyDeviceToHost<int32_t>(metadata);
+                    auto const ropeRowsHost = copyDeviceToHost<float>(ropeRows);
+                    auto const lmHeadHost = copyDeviceToHost<int32_t>(lmHeadIdx);
+                    std::vector<half> const sentinelRow(static_cast<size_t>(hiddenDim), halfSentinel);
+
+                    int32_t mismatches = 0;
+                    for (int32_t b = 0; b < kMaxBatch; ++b)
+                    {
+                        bool const active = b < batch;
+                        int32_t const code = codesHost[b];
+                        half const* const expectedRow = !active ? sentinelRow.data()
+                            : code >= 0 && code < kCodebook ? tableHost.data() + static_cast<size_t>(code) * hiddenDim
+                                                            : zeroRow.data();
+                        mismatches += !sameHalves(
+                            embedsHost.data() + static_cast<size_t>(b) * hiddenDim, expectedRow, hiddenDim);
+                        for (int32_t slot = 0; slot < codesPerFrame; ++slot)
+                        {
+                            half const* const want = slot == step - 1 ? expectedRow : sentinelRow.data();
+                            mismatches += !sameHalves(
+                                hiddensHost.data() + (static_cast<size_t>(b) * codesPerFrame + slot) * hiddenDim, want,
+                                hiddenDim);
+                        }
+                        mismatches += metaHost[b] != (active ? step : kIntSentinel);
+                        mismatches += metaHost[kMaxBatch + b] != (active ? step : kIntSentinel);
+                        mismatches += metaHost[2 * kMaxBatch + b] != (active ? step + 1 : kIntSentinel);
+                        for (int32_t d = 0; d < kRotaryDim; ++d)
+                        {
+                            float const want
+                                = active ? ropeHost[static_cast<size_t>(step) * kRotaryDim + d] : floatSentinel;
+                            mismatches += ropeRowsHost[static_cast<size_t>(b) * kRotaryDim + d] != want;
+                        }
+                    }
+                    mismatches += lmHeadHost[0] != step - 1;
+                    EXPECT_EQ(mismatches, 0)
+                        << "hidden=" << hiddenDim << " codes=" << numCodes << " batch=" << batch << " step=" << step;
+                }
+            }
+        }
+    }
 }

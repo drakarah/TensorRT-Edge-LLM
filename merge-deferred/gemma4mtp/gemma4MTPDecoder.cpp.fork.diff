@@ -1,0 +1,481 @@
+diff --git a/cpp/runtime/decoding/gemma4MTPDecoder.cpp b/cpp/runtime/decoding/gemma4MTPDecoder.cpp
+index 945e8a7..cf4618e 100644
+--- a/cpp/runtime/decoding/gemma4MTPDecoder.cpp
++++ b/cpp/runtime/decoding/gemma4MTPDecoder.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include "runtime/decoding/gemma4MTPDecoder.h"
+ 
++#include "common/bindingNames.h"
+ #include "common/checkMacros.h"
+ #include "common/cudaUtils.h"
+ #include "common/logger.h"
+@@ -109,8 +110,10 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, SpecDecodeDr
+     check::check(mRuntime.deployment.specConfig.has_value(), "Gemma4 MTP requires a drafting config.");
+     check::check(runtime.deployment.base.specDecodeType == SpecDecodeMode::kGemma4MTP,
+         "Gemma4 MTP decoding requires a base engine exported with spec_decode_type=gemma4_mtp and engine_role=base.");
+-    check::check(runtime.deployment.base.reducedVocabSize == 0,
+-        "Gemma4 MTP currently requires a full-vocabulary base engine for greedy verification.");
++    // A reduced-vocabulary base is supported for tree verification (eagleAccept maps reduced
++    // argmax ids back to full ids through the base vocab map); the linear path's
++    // sequentialAccept has no mapping input, so it still needs a full-vocabulary base
++    // (checked in acceptAndCommit).
+     check::check(runtime.deployment.draft->sharesTargetKV && !runtime.deployment.draft->hasOwnKVCache,
+         "Gemma4 MTP assistant must share target KV and must not own draft KV cache.");
+ 
+@@ -123,8 +126,55 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, SpecDecodeDr
+ 
+     int32_t const maxRuntimeBatchSize = mRuntime.maxRuntimeBatchSize;
+     int32_t const maxDraftStep = draftingConfig.draftingStep;
+-    int32_t const maxAcceptDepth = maxDraftStep + 1;
++    if (mRuntime.deployment.draft->sparseDraftLogits)
++    {
++        mDraftLogitTokenIds = Tensor({maxRuntimeBatchSize, mRuntime.deployment.draft->outputVocabSize},
++            DeviceType::kGPU, nvinfer1::DataType::kINT32, "Gemma4MTP::draftLogitTokenIds");
++        mDraftTensorMap.set(binding_names::kLogitTokenIds, mDraftLogitTokenIds);
++    }
+     mUseTree = draftingConfig.draftingTopK > 1;
++    if (char const* env = std::getenv("EDGELLM_MTP_SUFFIX_DRAFT"); mUseTree && env != nullptr)
++    {
++        // The accepted path (root + chain) must fit the KV-commit kernel's path buffer.
++        mSuffixMaxLength = std::max(
++            0, std::min({std::atoi(env), draftingConfig.verifySize - 1, kernel::kEagleMaxAcceptedPathLength - 1}));
++    }
++    mVerifySizeFull = draftingConfig.verifySize;
++    if (char const* env = std::getenv("EDGELLM_MTP_VERIFY_SMALL"); mSuffixMaxLength > 0 && env != nullptr)
++    {
++        int32_t const small = std::atoi(env);
++        if (small > maxDraftStep && small < mVerifySizeFull)
++        {
++            mVerifySizeSmall = small;
++        }
++    }
++    if (char const* env = std::getenv("EDGELLM_MTP_SUFFIX_PROMPT"); env != nullptr)
++    {
++        mSuffixPromptMaxTokens = std::max(0, std::atoi(env));
++        mSuffixIndexPrompt = mSuffixPromptMaxTokens > 0;
++    }
++    if (char const* env = std::getenv("EDGELLM_MTP_SUFFIX_MIN"); env != nullptr)
++    {
++        mSuffixMinLength = std::max(1, std::atoi(env));
++    }
++    mMaxAcceptDepth
++        = mSuffixMaxLength > 0 ? std::min(draftingConfig.verifySize, kernel::kEagleMaxAcceptedPathLength) : maxDraftStep + 1;
++    int32_t const maxAcceptDepth = mMaxAcceptDepth;
++    if (mSuffixMaxLength > 0)
++    {
++        mSuffixIndexedLengths.assign(maxRuntimeBatchSize, 0);
++        mHostSuffixChainTokenIds = Tensor({maxRuntimeBatchSize, mSuffixMaxLength}, DeviceType::kCPU,
++            nvinfer1::DataType::kINT32, "Gemma4MTP::hostSuffixChainTokenIds");
++        mHostSuffixChainLengths = Tensor(
++            {maxRuntimeBatchSize}, DeviceType::kCPU, nvinfer1::DataType::kINT32, "Gemma4MTP::hostSuffixChainLengths");
++        mSuffixChainTokenIds = Tensor({maxRuntimeBatchSize, mSuffixMaxLength}, DeviceType::kGPU,
++            nvinfer1::DataType::kINT32, "Gemma4MTP::suffixChainTokenIds");
++        mSuffixChainLengths = Tensor(
++            {maxRuntimeBatchSize}, DeviceType::kGPU, nvinfer1::DataType::kINT32, "Gemma4MTP::suffixChainLengths");
++        CUDA_CHECK(cudaMemsetAsync(mSuffixChainLengths.rawPointer(), 0, mSuffixChainLengths.getMemoryCapacity(), stream));
++        LOG_INFO("Gemma4 MTP: suffix-cache chain up to %d tokens (min %d) in a %d-node verify tree.",
++            mSuffixMaxLength, mSuffixMinLength, draftingConfig.verifySize);
++    }
+     int32_t const maxPhysicalTokens = maxRuntimeBatchSize * maxAcceptDepth;
+     mRaggedMetadataScratch.positions.reserve(maxPhysicalTokens);
+     mRaggedMetadataScratch.queryStartOffsets.reserve(maxRuntimeBatchSize + 1);
+@@ -166,6 +216,13 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, SpecDecodeDr
+         int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
+         mStackedDraftLogits = Tensor({maxRuntimeBatchSize, proposalDepthSize, draftVocabSize}, DeviceType::kGPU,
+             nvinfer1::DataType::kFLOAT, "Gemma4MTP::stackedDraftLogits");
++        if (mRuntime.deployment.draft->sparseDraftLogits)
++        {
++            mStackedDraftLogitTokenIds = Tensor({maxRuntimeBatchSize, proposalDepthSize, draftVocabSize},
++                DeviceType::kGPU, nvinfer1::DataType::kINT32, "Gemma4MTP::stackedDraftLogitTokenIds");
++            CUDA_CHECK(cudaMemsetAsync(mStackedDraftLogitTokenIds.rawPointer(), 0,
++                mStackedDraftLogitTokenIds.getMemoryCapacity(), stream));
++        }
+         mTreeTokenIds = Tensor(
+             {maxRuntimeBatchSize, verifySize}, DeviceType::kGPU, nvinfer1::DataType::kINT32, "Gemma4MTP::treeTokenIds");
+         mTreeNodeScores = Tensor({maxRuntimeBatchSize, verifySize}, DeviceType::kGPU, nvinfer1::DataType::kFLOAT,
+@@ -190,7 +247,7 @@ DecodingKvHeadroom Gemma4MTPDecoder::requiredKvHeadroom() const
+     auto const& config = *mRuntime.deployment.specConfig;
+     ELLM_CHECK(
+         config.verifySize > 0 && config.draftingStep > 0, "Gemma4 MTP KV headroom is outside the supported range");
+-    return {config.verifySize, 0};
++    return {mVerifySizeFull, 0};
+ }
+ 
+ bool Gemma4MTPDecoder::decodeStep(DecodingInferenceContext& context)
+@@ -242,7 +299,6 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+         }
+     }};
+ 
+-    int32_t const verifySize = mRuntime.deployment.specConfig->verifySize;
+     int32_t const baseHiddenSize = mRuntime.deployment.specConfig->baseOutputHiddenDim;
+     int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
+ 
+@@ -265,6 +321,8 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+         mRuntime.base.pipelineIO.uploadRaggedMetadata(draftMetadata, stream);
+         prepareRaggedKVPageTable(
+             mRuntime.base.pipelineIO, *mRuntime.base.sharedResources.kvPageTables[0], batchSize, stream);
++        prepareRaggedBoundedSwaKVPageTable(
++            mRuntime.base.pipelineIO, mRuntime.base.sharedResources, 0, batchSize, stream);
+         prepareRaggedRope(mRuntime.base.pipelineIO, mRuntime.base.sharedResources, *mRuntime.deployment.draft,
+             batchSize, batchSize, stream);
+ 
+@@ -278,6 +336,10 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+                 "Tensor reshape failed");
+             check::check(
+                 mRuntime.base.pipelineIO.outputLogits.reshape({batchSize, draftVocabSize}), "Tensor reshape failed");
++            if (!mDraftLogitTokenIds.isEmpty())
++            {
++                check::check(mDraftLogitTokenIds.reshape({batchSize, draftVocabSize}), "Tensor reshape failed");
++            }
+ 
+             auto const draftDims = mRuntime.deployment.draft->decodeDims(batchSize);
+             if (mDraftExecutor->prepare(kDecodeProfile, draftDims, mDraftTensorMap, stream))
+@@ -291,53 +353,63 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
+             }
+         }
+ 
++        std::vector<int32_t> verifySizes{mVerifySizeFull};
++        if (mVerifySizeSmall > 0)
+         {
+-            int32_t const selectTokenSize = batchSize * verifySize;
+-            check::check(mRuntime.preprocess.idsInput.reshape({batchSize, verifySize}), "Tensor reshape failed");
+-            check::check(mRuntime.base.pipelineIO.inputsEmbeds.reshape(
+-                             {batchSize * verifySize, mRuntime.deployment.base.hiddenSize}),
+-                "Tensor reshape failed");
+-            check::check(mRuntime.base.pipelineIO.outputLogits.reshape(
+-                             {selectTokenSize, mRuntime.deployment.base.outputVocabSize}),
+-                "Tensor reshape failed");
+-            check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape({selectTokenSize, baseHiddenSize}),
+-                "Tensor reshape failed");
+-            check::check(mRuntime.base.pipelineIO.packedAttentionMask.reshape(
+-                             {batchSize * verifySize, static_cast<int64_t>(divUp(verifySize, 32))}),
+-                "Tensor reshape failed");
+-            check::check(
+-                mRuntime.base.pipelineIO.selectTokenIndices.reshape({batchSize * verifySize}), "Tensor reshape failed");
+-            check::check(mRuntime.base.pipelineIO.contextLengths.reshape({batchSize}), "Tensor reshape failed");
+-            check::check(mRuntime.base.pipelineIO.specDecodePositionIds.reshape({batchSize * verifySize}),
+-                "Tensor reshape failed");
+-            if (mRuntime.deployment.base.pleEnabled)
+-            {
+-                check::check(mRuntime.preprocess.gemma4Ple,
+-                    "Gemma4 MTP base config has PLE enabled but the Gemma4 PLE preprocessor is missing.");
+-                mRuntime.preprocess.gemma4Ple->reshapeOutputsTokenMajor(batchSize * verifySize);
+-            }
+-
+-            Tensor const& baseKVCacheLengths = mRuntime.base.cacheManager.getKVCacheLengths();
+-            if (mUseTree)
+-            {
+-                buildTreeVerifyInputs(batchSize, stream);
+-            }
+-            else
+-            {
+-                kernel::launchDFlashPrepareBaseVerifyInputs(baseKVCacheLengths.dataPointer<int32_t>(), verifySize,
+-                    mRuntime.base.pipelineIO.packedAttentionMask.dataPointer<int32_t>(),
+-                    mRuntime.base.pipelineIO.specDecodePositionIds.dataPointer<int32_t>(),
+-                    mRuntime.base.pipelineIO.selectTokenIndices.dataPointer<int64_t>(),
+-                    mRuntime.base.pipelineIO.contextLengths.dataPointer<int32_t>(), batchSize, stream);
++            verifySizes.push_back(mVerifySizeSmall);
++        }
++        for (int32_t const verifySize : verifySizes)
++        {
++            mRuntime.deployment.specConfig->verifySize = verifySize;
++        {
++                int32_t const selectTokenSize = batchSize * verifySize;
++                check::check(mRuntime.preprocess.idsInput.reshape({batchSize, verifySize}), "Tensor reshape failed");
++                check::check(mRuntime.base.pipelineIO.inputsEmbeds.reshape(
++                                 {batchSize * verifySize, mRuntime.deployment.base.hiddenSize}),
++                    "Tensor reshape failed");
++                check::check(mRuntime.base.pipelineIO.outputLogits.reshape(
++                                 {selectTokenSize, mRuntime.deployment.base.outputVocabSize}),
++                    "Tensor reshape failed");
++                check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape({selectTokenSize, baseHiddenSize}),
++                    "Tensor reshape failed");
++                check::check(mRuntime.base.pipelineIO.packedAttentionMask.reshape(
++                                 {batchSize * verifySize, static_cast<int64_t>(divUp(verifySize, 32))}),
++                    "Tensor reshape failed");
++                check::check(
++                    mRuntime.base.pipelineIO.selectTokenIndices.reshape({batchSize * verifySize}), "Tensor reshape failed");
++                check::check(mRuntime.base.pipelineIO.contextLengths.reshape({batchSize}), "Tensor reshape failed");
++                check::check(mRuntime.base.pipelineIO.specDecodePositionIds.reshape({batchSize * verifySize}),
++                    "Tensor reshape failed");
++                if (mRuntime.deployment.base.pleEnabled)
++                {
++                    check::check(mRuntime.preprocess.gemma4Ple,
++                        "Gemma4 MTP base config has PLE enabled but the Gemma4 PLE preprocessor is missing.");
++                    mRuntime.preprocess.gemma4Ple->reshapeOutputsTokenMajor(batchSize * verifySize);
++                }
++    
++                Tensor const& baseKVCacheLengths = mRuntime.base.cacheManager.getKVCacheLengths();
++                if (mUseTree)
++                {
++                    buildTreeVerifyInputs(batchSize, stream);
++                }
++                else
++                {
++                    kernel::launchDFlashPrepareBaseVerifyInputs(baseKVCacheLengths.dataPointer<int32_t>(), verifySize,
++                        mRuntime.base.pipelineIO.packedAttentionMask.dataPointer<int32_t>(),
++                        mRuntime.base.pipelineIO.specDecodePositionIds.dataPointer<int32_t>(),
++                        mRuntime.base.pipelineIO.selectTokenIndices.dataPointer<int64_t>(),
++                        mRuntime.base.pipelineIO.contextLengths.dataPointer<int32_t>(), batchSize, stream);
++                }
++    
++                auto const verifyDims = mRuntime.deployment.base.specVerifyDims(batchSize, verifySize);
++                decoder_utils::prepareSpecRaggedBindings(mRuntime, mRuntime.deployment.base, 0,
++                    mRuntime.base.pipelineIO.specDecodePositionIds, baseKVCacheLengths, mUseTree ? &mValidCounts : nullptr,
++                    mRuntime.base.pipelineIO.selectTokenIndices, selectTokenSize, nullptr, batchSize, verifySize,
++                    verifyDims, stream);
++                baseVerificationCaptureStatus &= mRuntime.base.captureGraph(verifyDims, stream);
+             }
+-
+-            auto const verifyDims = mRuntime.deployment.base.specVerifyDims(batchSize, verifySize);
+-            decoder_utils::prepareSpecRaggedBindings(mRuntime, mRuntime.deployment.base, 0,
+-                mRuntime.base.pipelineIO.specDecodePositionIds, baseKVCacheLengths, mUseTree ? &mValidCounts : nullptr,
+-                mRuntime.base.pipelineIO.selectTokenIndices, selectTokenSize, nullptr, batchSize, verifySize,
+-                verifyDims, stream);
+-            baseVerificationCaptureStatus &= mRuntime.base.captureGraph(verifyDims, stream);
+         }
++        mRuntime.deployment.specConfig->verifySize = mVerifySizeFull;
+     }
+ 
+     LOG_INFO("Gemma4MTPDecoder: CUDA graph capture complete (draft=%s, baseVerify=%s)",
+@@ -384,7 +456,12 @@ void Gemma4MTPDecoder::saveSystemPromptKVCache(
+ 
+ void Gemma4MTPDecoder::resetForNewSequences(Tensor&, cudaStream_t)
+ {
+-    // No draft-owned KV cache to reset.
++    // No draft-owned KV cache to reset. The suffix cache keeps earlier outputs; new requests start fresh.
++    if (mSuffixMaxLength > 0)
++    {
++        mSuffixCache.beginSequence();
++        std::fill(mSuffixIndexedLengths.begin(), mSuffixIndexedLengths.end(), 0);
++    }
+ }
+ 
+ void Gemma4MTPDecoder::onBatchEvict(std::vector<int32_t> const& batchMapping, int32_t oldActiveBatch,
+@@ -409,6 +486,7 @@ void Gemma4MTPDecoder::onBatchEvict(std::vector<int32_t> const& batchMapping, in
+     compactExecutionTensor(mAcceptedTokenIndices);
+     compactExecutionTensor(mAcceptLength);
+     compactExecutionTensor(mStackedDraftLogits);
++    compactExecutionTensor(mStackedDraftLogitTokenIds);
+     compactExecutionTensor(mTreeTokenIds);
+     compactExecutionTensor(mTreeNodeScores);
+     compactExecutionTensor(mValidCounts);
+@@ -445,7 +523,7 @@ bool Gemma4MTPDecoder::prepareSeed(DecodingInferenceContext& context)
+     int32_t const activeBatchSize = context.activeBatchSize;
+     int32_t const baseHiddenSize = mRuntime.deployment.specConfig->baseOutputHiddenDim;
+     int32_t const draftingStep = mRuntime.deployment.specConfig->draftingStep;
+-    int32_t const maxAcceptDepth = draftingStep + 1;
++    int32_t const maxAcceptDepth = mMaxAcceptDepth;
+ 
+     check::check(mSeedTokenIds.reshape({activeBatchSize}), "Tensor reshape failed");
+     check::check(mDraftTokenIds.reshape({activeBatchSize, draftingStep}), "Tensor reshape failed");
+@@ -476,6 +554,10 @@ bool Gemma4MTPDecoder::prepareSeed(DecodingInferenceContext& context)
+         cudaMemcpyHostToDevice, context.stream));
+     CUDA_CHECK(cudaMemcpyAsync(mRuntime.preprocess.idsInput.rawPointer(), hostSeedTokens,
+         activeBatchSize * sizeof(int32_t), cudaMemcpyHostToDevice, context.stream));
++    if (mSuffixMaxLength > 0)
++    {
++        proposeSuffixChains(context);
++    }
+ 
+     kernel::embeddingLookup(mRuntime.preprocess.idsInput, mRuntime.preprocess.embedding.table,
+         mRuntime.preprocess.embedding.scalesAsOptional(), mRuntime.base.pipelineIO.inputsEmbeds, context.stream);
+@@ -499,7 +581,9 @@ bool Gemma4MTPDecoder::prepareSeed(DecodingInferenceContext& context)
+         {
+             check::check(context.effectivePrefillLengths[batchIdx] > 0,
+                 "Gemma4 MTP requires positive effective prefill length.");
+-            sourceTokenIdx = context.effectivePrefillLengths[batchIdx] - 1;
++            sourceTokenIdx = (context.prefillLastPassLength > 0 ? context.prefillLastPassLength
++                                                                : context.effectivePrefillLengths[batchIdx])
++                - 1;
+         }
+         else
+         {
+@@ -576,13 +660,20 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
+     mRuntime.base.pipelineIO.uploadRaggedMetadata(metadata, context.stream);
+     prepareRaggedKVPageTable(
+         mRuntime.base.pipelineIO, *mRuntime.base.sharedResources.kvPageTables[0], activeBatchSize, context.stream);
++    prepareRaggedBoundedSwaKVPageTable(
++        mRuntime.base.pipelineIO, mRuntime.base.sharedResources, 0, activeBatchSize, context.stream);
+     prepareRaggedRope(mRuntime.base.pipelineIO, mRuntime.base.sharedResources, *mRuntime.deployment.draft,
+         activeBatchSize, activeBatchSize, context.stream);
+ 
++    bool const sparseLogits = !mDraftLogitTokenIds.isEmpty();
+     for (int32_t step = 0; step < draftingStep; ++step)
+     {
+         check::check(
+             mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
++        if (sparseLogits)
++        {
++            check::check(mDraftLogitTokenIds.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
++        }
+         check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, baseHiddenSize}),
+             "Tensor reshape failed");
+         check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, baseHiddenSize}),
+@@ -607,11 +698,24 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
+                 static_cast<char*>(mStackedDraftLogits.rawPointer()) + static_cast<size_t>(step + 1) * rowBytes,
+                 static_cast<size_t>(proposalDepthSize) * rowBytes, mRuntime.base.pipelineIO.outputLogits.rawPointer(),
+                 rowBytes, rowBytes, activeBatchSize, cudaMemcpyDeviceToDevice, context.stream));
++            if (sparseLogits)
++            {
++                size_t const idRowBytes = static_cast<size_t>(draftVocabSize) * sizeof(int32_t);
++                CUDA_CHECK(cudaMemcpy2DAsync(static_cast<char*>(mStackedDraftLogitTokenIds.rawPointer())
++                        + static_cast<size_t>(step + 1) * idRowBytes,
++                    static_cast<size_t>(proposalDepthSize) * idRowBytes, mDraftLogitTokenIds.rawPointer(), idRowBytes,
++                    idRowBytes, activeBatchSize, cudaMemcpyDeviceToDevice, context.stream));
++            }
+         }
+ 
+         check::check(mRuntime.sampling.indices.reshape({activeBatchSize, 1}), "Tensor reshape failed");
+         selectAllTopK(mRuntime.base.pipelineIO.outputLogits, std::nullopt, mRuntime.sampling.indices, 1,
+             mRuntime.sampling.workspace, context.stream);
++        if (sparseLogits)
++        {
++            kernel::launchGemma4MTPMapLogitColumnsToTokenIds(mRuntime.sampling.indices.dataPointer<int32_t>(),
++                mDraftLogitTokenIds.dataPointer<int32_t>(), activeBatchSize, draftVocabSize, context.stream);
++        }
+ 
+         kernel::launchGemma4MTPStoreDraftToken(mRuntime.sampling.indices.dataPointer<int32_t>(),
+             mDraftTokenIds.dataPointer<int32_t>(), activeBatchSize, draftingStep, step, context.stream);
+@@ -643,6 +747,11 @@ bool Gemma4MTPDecoder::buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream
+ 
+     check::check(
+         mStackedDraftLogits.reshape({activeBatchSize, proposalDepthSize, draftVocabSize}), "Tensor reshape failed");
++    if (!mStackedDraftLogitTokenIds.isEmpty())
++    {
++        check::check(mStackedDraftLogitTokenIds.reshape({activeBatchSize, proposalDepthSize, draftVocabSize}),
++            "Tensor reshape failed");
++    }
+     check::check(mSeedTokenIds.reshape({activeBatchSize}), "Tensor reshape failed");
+     check::check(mTreeTokenIds.reshape({activeBatchSize, verifySize}), "Tensor reshape failed");
+     check::check(mTreeNodeScores.reshape({activeBatchSize, verifySize}), "Tensor reshape failed");
+@@ -663,13 +772,21 @@ bool Gemma4MTPDecoder::buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream
+         mRuntime.base.pipelineIO.selectTokenIndices.reshape({activeBatchSize, verifySize}), "Tensor reshape failed");
+ 
+     Tensor const& baseKVCacheLengths = mRuntime.base.cacheManager.getKVCacheLengths();
+-    kernel::DDTreeBuildParams const buildParams{{mStackedDraftLogits, mSeedTokenIds, baseKVCacheLengths, nullptr},
++    kernel::DDTreeBuildParams buildParams{{mStackedDraftLogits, mSeedTokenIds, baseKVCacheLengths, nullptr},
+         {mTreeTokenIds, mRuntime.base.pipelineIO.specTreeDepths, mRuntime.base.pipelineIO.specTreeParentIds,
+             mTreeNodeScores, mValidCounts, mRuntime.preprocess.idsInput, mRuntime.base.pipelineIO.specDecodePositionIds,
+             mRuntime.base.pipelineIO.packedAttentionMask, mVerifyTreeMask, mRuntime.base.pipelineIO.contextLengths,
+             mRuntime.base.pipelineIO.selectTokenIndices},
+         config.draftingTopK, mTreeBuildWorkspace.rawPointer(),
+         static_cast<size_t>(mTreeBuildWorkspace.getMemoryCapacity()), stream};
++    buildParams.inputs.logitTokenIds = mStackedDraftLogitTokenIds.isEmpty() ? nullptr : &mStackedDraftLogitTokenIds;
++    if (mSuffixMaxLength > 0)
++    {
++        check::check(mSuffixChainTokenIds.reshape({activeBatchSize, mSuffixMaxLength}), "Tensor reshape failed");
++        check::check(mSuffixChainLengths.reshape({activeBatchSize}), "Tensor reshape failed");
++        buildParams.inputs.appendChainTokenIds = &mSuffixChainTokenIds;
++        buildParams.inputs.appendChainLengths = &mSuffixChainLengths;
++    }
+     kernel::ddtreeBuild(buildParams);
+     return true;
+ }
+@@ -791,7 +908,7 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
+     auto const& config = *mRuntime.deployment.specConfig;
+     int32_t const activeBatchSize = context.activeBatchSize;
+     int32_t const verifySize = config.verifySize;
+-    int32_t const maxAcceptDepth = std::min(config.draftingStep + 1, verifySize);
++    int32_t const maxAcceptDepth = std::min(mMaxAcceptDepth, verifySize);
+     int32_t const baseHiddenSize = config.baseOutputHiddenDim;
+     int32_t const vocabSize = mRuntime.deployment.base.outputVocabSize;
+ 
+@@ -809,12 +926,18 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
+     {
+         check::check(mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize * verifySize, vocabSize}),
+             "Tensor reshape failed");
++        OptionalInputTensor vocabMappingTable = (mRuntime.deployment.base.reducedVocabSize > 0)
++            ? std::optional{std::ref(mRuntime.sampling.baseVocabMappingTable)}
++            : std::nullopt;
+         kernel::eagleAccept(mRuntime.base.pipelineIO.outputLogits, mTreeTokenIds, mVerifyTreeMask, mAcceptedTokenIds,
+-            mAcceptedTokenIndices, mAcceptLength, std::nullopt, mRuntime.sampling.workspace.rawPointer(),
++            mAcceptedTokenIndices, mAcceptLength, vocabMappingTable, mRuntime.sampling.workspace.rawPointer(),
+             mRuntime.sampling.workspace.getMemoryCapacity(), context.stream);
+     }
+     else
+     {
++        check::check(mRuntime.deployment.base.reducedVocabSize == 0,
++            "Gemma4 MTP linear drafting requires a full-vocabulary base engine; use tree drafting "
++            "(specDraftTopK > 1) with a reduced-vocabulary base.");
+         check::check(mArgmaxScratch.reshape({activeBatchSize * verifySize}), "Tensor reshape failed");
+         kernel::sequentialAccept(mRuntime.base.pipelineIO.outputLogits, mVerifyTokenIds, mAcceptedTokenIds,
+             mAcceptLength, mArgmaxScratch, activeBatchSize, verifySize, vocabSize, context.stream);
+@@ -844,6 +967,19 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
+                 group.maxKVHeads, activeBatchSize, mRuntime.deployment.base.recurrentPoolRows, maxAcceptDepth,
+                 kvCacheType, context.stream, pageTablePtr, numPages, maxPagesPerSeq);
+         }
++        if (KVPageTable const* const swaPageTable = mRuntime.base.sharedResources.getSwaKVPageTable(0))
++        {
++            // Bounded sliding-window layers live in their own pool and are addressed through the sparse SWA table.
++            int32_t const* swaPageTablePtr = swaPageTable->kernelView().dataPointer<int32_t>();
++            for (auto const& group : cacheManager.getSwaKVHeadDimGroups())
++            {
++                kernel::eagleBaseCommitKVCache(mAcceptedTokenIndices, mAcceptLength, kvCacheLengths,
++                    mRuntime.base.pipelineIO.stateIndices, group.deviceLayerInfos, group.numLayers, group.headDim,
++                    group.maxKVHeads, activeBatchSize, mRuntime.deployment.base.recurrentPoolRows, maxAcceptDepth,
++                    kvCacheType, context.stream, swaPageTablePtr, swaPageTable->numPages(),
++                    swaPageTable->maxPagesPerSeq());
++            }
++        }
+         kernel::eagleBaseAssembleHiddenState(
+             mAcceptedTokenIndices, mAcceptLength, mRuntime.base.pipelineIO.baseHiddenStates, context.stream);
+     }
+@@ -891,6 +1027,56 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
+     return true;
+ }
+ 
++void Gemma4MTPDecoder::proposeSuffixChains(DecodingInferenceContext& context)
++{
++    int32_t const activeBatchSize = context.activeBatchSize;
++    int32_t* hostTokens = mHostSuffixChainTokenIds.dataPointer<int32_t>();
++    int32_t* hostLengths = mHostSuffixChainLengths.dataPointer<int32_t>();
++    for (int32_t batchIdx = 0; batchIdx < activeBatchSize; ++batchIdx)
++    {
++        // Index the generated tokens committed since the last round (outputs only, not the prompt).
++        std::vector<int32_t> const& tokens = context.tokenIds[batchIdx];
++        int32_t const generated = std::min<int32_t>(context.currentGenerateLengths[batchIdx], tokens.size());
++        int32_t& indexed = mSuffixIndexedLengths[batchIdx];
++        indexed = std::min(indexed, generated);
++        if (indexed == 0 && mSuffixIndexPrompt)
++        {
++            // New request: the prompt is a draft source too (code edits copy long spans from it).
++            size_t const promptEnd = tokens.size() - generated;
++            size_t const promptBegin = promptEnd > static_cast<size_t>(mSuffixPromptMaxTokens)
++                ? promptEnd - static_cast<size_t>(mSuffixPromptMaxTokens)
++                : 0;
++            for (size_t pos = promptBegin; pos < promptEnd; ++pos)
++            {
++                mSuffixCache.append(tokens[pos]);
++            }
++        }
++        for (size_t pos = tokens.size() - generated + indexed; pos < tokens.size(); ++pos)
++        {
++            mSuffixCache.append(tokens[pos]);
++        }
++        indexed = generated;
++
++        std::vector<int32_t> const proposal
++            = mSuffixCache.propose(tokens.data(), static_cast<int32_t>(tokens.size()), mSuffixMaxLength);
++        int32_t const length = static_cast<int32_t>(proposal.size()) >= mSuffixMinLength
++            ? static_cast<int32_t>(proposal.size())
++            : 0;
++        std::copy(proposal.begin(), proposal.begin() + length, hostTokens + batchIdx * mSuffixMaxLength);
++        hostLengths[batchIdx] = length;
++    }
++    CUDA_CHECK(cudaMemcpyAsync(mSuffixChainTokenIds.rawPointer(), hostTokens,
++        static_cast<size_t>(activeBatchSize) * mSuffixMaxLength * sizeof(int32_t), cudaMemcpyHostToDevice,
++        context.stream));
++    CUDA_CHECK(cudaMemcpyAsync(mSuffixChainLengths.rawPointer(), hostLengths,
++        static_cast<size_t>(activeBatchSize) * sizeof(int32_t), cudaMemcpyHostToDevice, context.stream));
++    if (mVerifySizeSmall > 0)
++    {
++        int32_t const longestChain = *std::max_element(hostLengths, hostLengths + activeBatchSize);
++        mRuntime.deployment.specConfig->verifySize = longestChain < mVerifySizeSmall ? mVerifySizeSmall : mVerifySizeFull;
++    }
++}
++
+ bool Gemma4MTPDecoder::updateNextSeed(DecodingInferenceContext&)
+ {
+     // Next round seed is read from context.tokenIds.back(); its companion

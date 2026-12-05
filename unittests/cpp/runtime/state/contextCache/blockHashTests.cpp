@@ -17,6 +17,7 @@
 
 #include "runtime/state/contextCache/blockHash.h"
 #include "runtime/state/contextCache/blockIndex.h"
+#include "runtime/state/contextCache/blockTree.h"
 #include "runtime/state/contextCache/cacheRecord.h"
 
 #include <gtest/gtest.h>
@@ -26,7 +27,6 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -80,17 +80,6 @@ TEST(ContextCacheBlockHashTests, EqualInputsProduceEqualHash)
     size_t const folded = std::hash<Hash128>{}(foldInput);
     EXPECT_NE(folded, std::hash<Hash128>{}(changedHi));
     EXPECT_NE(folded, std::hash<Hash128>{}(changedLo));
-}
-
-TEST(ContextCacheBlockHashTests, OpaqueIdentityHashBindsExactBytes)
-{
-    std::string_view const first{"adapter-a"};
-    std::string_view const second{"adapter-b"};
-
-    EXPECT_EQ(hashOpaqueIdentity(first), hashOpaqueIdentity(first));
-    EXPECT_NE(hashOpaqueIdentity(first), hashOpaqueIdentity(second));
-    EXPECT_NE(hashOpaqueIdentity(first), hashOpaqueIdentity(std::string_view{"adapter-a\0", 10}));
-    EXPECT_NE(hashOpaqueIdentity({}), Hash128{});
 }
 
 TEST(ContextCacheBlockHashTests, ParentHashChangesEveryDescendant)
@@ -275,7 +264,7 @@ TEST(ContextCacheBlockHashTests, ExactPrefixDigestIncludesPartialTail)
 
 TEST(ContextCacheBlockIndexTests, FirstCommitterOwnsCanonicalPage)
 {
-    BaseBlockIndex index;
+    BlockTree index;
     BlockHash const hash{0x5000000000000005ULL, 0x6000000000000006ULL};
 
     BaseInsertResult const first = index.insert(hash, 7);
@@ -291,7 +280,7 @@ TEST(ContextCacheBlockIndexTests, FirstCommitterOwnsCanonicalPage)
 
 TEST(ContextCacheBlockIndexTests, LookupStopsAtFirstMissingBlock)
 {
-    BaseBlockIndex index;
+    BlockTree index;
     BlockHash const firstHash{0x3333333333333333ULL, 0x4444444444444444ULL};
     BlockHash const missingHash{0x5555555555555555ULL, 0x6666666666666666ULL};
     BlockHash const laterHash{0x7777777777777777ULL, 0x8888888888888888ULL};
@@ -308,7 +297,7 @@ TEST(ContextCacheBlockIndexTests, LookupStopsAtFirstMissingBlock)
 
 TEST(ContextCacheBlockIndexTests, LookupHasNoReferenceOrRecencySideEffects)
 {
-    BaseBlockIndex index;
+    BlockTree index;
     BlockHash const firstHash{0x5656565656565656ULL, 0x7878787878787878ULL};
     BlockHash const secondHash{0x9090909090909090ULL, 0xABABABABABABABABULL};
     EXPECT_TRUE(index.insert(firstHash, 19).inserted);
@@ -334,7 +323,7 @@ TEST(ContextCacheBlockIndexTests, LookupHasNoReferenceOrRecencySideEffects)
 
 TEST(ContextCacheBlockIndexTests, FirstCommitterWinsAndReverseEraseIsExact)
 {
-    BaseBlockIndex index;
+    BlockTree index;
     BlockHash const firstHash{0x1111222233334444ULL, 0x5555666677778888ULL};
     BlockHash const secondHash{0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0000ULL};
     BlockHash const thirdHash{0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL};

@@ -1,0 +1,21 @@
+--- xqaAttentionDecodingTest.cu
++++ xqaAttentionDecodingTest.cu
+@@ -716,3 +895,18 @@ TEST(XQAAttentionDecodingFP8Test, configurableAttentionScale)
+     TestXQAAttentionDecodingAccuracy(1, 8, 2, 128, 256, true, 0, 0.37F);
+ }
+ #endif
++
++// INT8 converts are native on every XQA SM, so unlike FP8 these run on SM80+ including SM87.
++TEST(XQAAttentionDecodingINT8Test, accuracyKVRatio4HeadDim256)
++{
++    // Gemma 4 sliding-window layers: 8 Q heads, 2 KV heads, head_dim 256.
++    TestXQAAttentionDecodingInt8Accuracy(1, 8, 2, 256, 1024);
++    TestXQAAttentionDecodingInt8Accuracy(2, 8, 2, 256, 512);
++}
++
++TEST(XQAAttentionDecodingINT8Test, accuracyKVRatio4HeadDim512)
++{
++    // Gemma 4 global layers: 8 Q heads, 2 KV heads, head_dim 512.
++    TestXQAAttentionDecodingInt8Accuracy(1, 8, 2, 512, 256);
++    TestXQAAttentionDecodingInt8Accuracy(2, 8, 2, 512, 128);
++}

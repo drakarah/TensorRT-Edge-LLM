@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -33,7 +34,6 @@
 #include <cmath>
 #include <optional>
 
-using namespace nvinfer1;
 using namespace trt_edgellm;
 
 //! Split-KV (multi-block) count for the next TestXQAAttentionDecodingAccuracy call; 1 = single block.
@@ -42,7 +42,8 @@ uint32_t gMultiBlockSplits = 1;
 void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int32_t numKVHeads, int32_t headSize,
     int32_t kvCacheCapacity, bool useFp8Cache = false, int32_t slidingWindowSize = 0,
     std::optional<float> attentionScale = std::nullopt, int32_t fixedContextLen = 0,
-    std::optional<std::vector<float>> const& attentionSinks = std::nullopt)
+    std::optional<std::vector<float>> const& attentionSinks = std::nullopt, bool useMultiBlock = false,
+    bool usePagedKV = false, bool expectMultiBlock = true)
 {
     ASSERT_FALSE(attentionSinks.has_value() && attentionSinks->size() != static_cast<size_t>(numQHeads));
     float const resolvedAttentionScale = attentionScale.value_or(1.0F / std::sqrt(static_cast<float>(headSize)));
@@ -52,6 +53,70 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
     {
         GTEST_SKIP() << "Skipping FP8 KV cache tests: requires SM >= 89, but got SM " << smVersion;
     }
+    auto dispatch = [&](DecoderXQARunner& runner, XQALaunchParams& params) {
+        if (!useMultiBlock)
+        {
+            runner.dispatchXQAKernel(params, nullptr);
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            return;
+        }
+        constexpr size_t kGUARD_BYTES{128};
+        constexpr uint8_t kGUARD_VALUE{0xA5};
+        params.workspaceSize = runner.getWorkspaceSize(params.kvCache.capacity);
+        thrust::device_vector<uint8_t> workspace(params.workspaceSize + 2 * kGUARD_BYTES, kGUARD_VALUE);
+        params.workspace = thrust::raw_pointer_cast(workspace.data()) + kGUARD_BYTES;
+        thrust::device_vector<int32_t> semaphores(DecoderXQARunner::getSemaphoreCount(), 0);
+        params.semaphores = thrust::raw_pointer_cast(semaphores.data());
+        cudaStream_t stream{};
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        runner.dispatchXQAKernel(params, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        cudaGraph_t graph{};
+        cudaGraphExec_t graphExec{};
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        runner.dispatchXQAKernel(params, stream);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        size_t nodeCount{};
+        CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &nodeCount));
+        std::vector<cudaGraphNode_t> nodes(nodeCount);
+        CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &nodeCount));
+        bool splitKernelFound{false};
+        for (auto node : nodes)
+        {
+            cudaGraphNodeType type{};
+            CUDA_CHECK(cudaGraphNodeGetType(node, &type));
+            // Given persistent counters, when decode is captured, then no counter reset enters the graph.
+            EXPECT_NE(type, cudaGraphNodeTypeMemset);
+            if (type == cudaGraphNodeTypeKernel)
+            {
+                CUDA_KERNEL_NODE_PARAMS kernelParams{};
+                CUDA_DRIVER_CHECK(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node), &kernelParams));
+                uint32_t const headSplits = headSize == 512 && (smVersion == 120 || smVersion == 121) ? 2U : 1U;
+                splitKernelFound |= kernelParams.gridDimX > headSplits;
+            }
+        }
+        EXPECT_EQ(splitKernelFound, expectMultiBlock);
+        CUDA_CHECK(instantiateCudaGraph(&graphExec, graph));
+        for (int repeat = 0; repeat < 20; ++repeat)
+        {
+            // Workspace may be reused by other layers between replays; counters must survive independently.
+            CUDA_CHECK(cudaMemsetAsync(params.workspace, kGUARD_VALUE, params.workspaceSize, stream));
+            CUDA_CHECK(cudaGraphLaunch(graphExec, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Given completed split launches, when the counters are read back, then every counter has wrapped to zero.
+        thrust::host_vector<int32_t> hostSemaphores(semaphores);
+        EXPECT_TRUE(
+            std::all_of(hostSemaphores.begin(), hostSemaphores.end(), [](int32_t value) { return value == 0; }));
+        CUDA_CHECK(cudaGraphExecDestroy(graphExec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        CUDA_CHECK(cudaStreamDestroy(stream));
+        thrust::host_vector<uint8_t> hostWorkspace(workspace);
+        EXPECT_TRUE(std::all_of(hostWorkspace.begin(), hostWorkspace.begin() + kGUARD_BYTES,
+            [=](uint8_t value) { return value == kGUARD_VALUE; }));
+        EXPECT_TRUE(std::all_of(hostWorkspace.end() - kGUARD_BYTES, hostWorkspace.end(),
+            [=](uint8_t value) { return value == kGUARD_VALUE; }));
+    };
     // Decoding attention length always set qSequenceLength to 1
     constexpr int qSequenceLength = 1;
 
@@ -63,7 +128,7 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
         ASSERT_LE(fixedContextLen, kvCacheCapacity);
         std::fill(kvCacheLengths.begin(), kvCacheLengths.end(), fixedContextLen);
     }
-    if (slidingWindowSize > 0)
+    if (slidingWindowSize > 0 && fixedContextLen == 0)
     {
         // Cover KV lengths greater than, equal to, and smaller than the sliding window.
         for (int32_t i = 0; i < batchSize; ++i)
@@ -148,17 +213,51 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
         }
         outReference.insert(outReference.end(), ref.begin(), ref.end());
     }
+    constexpr int32_t kTOKENS_PER_PAGE{128};
+    int32_t const pagesPerSequence = kvCacheCapacity / kTOKENS_PER_PAGE;
+    std::vector<int32_t> pageTable(batchSize * 2 * pagesPerSequence, -1);
+    auto packKV = [&](auto const& input) {
+        auto packed = input;
+        for (int32_t b = 0; b < batchSize; ++b)
+        {
+            for (int32_t kv = 0; kv < 2; ++kv)
+            {
+                for (int32_t token = 0; token < kvCacheLengths[b]; ++token)
+                {
+                    int32_t const logicalPage = (b * 2 + kv) * pagesPerSequence + token / kTOKENS_PER_PAGE;
+                    int32_t const physicalPage = static_cast<int32_t>(pageTable.size()) - 1 - logicalPage;
+                    pageTable[logicalPage] = physicalPage;
+                    for (int32_t head = 0; head < numKVHeads; ++head)
+                    {
+                        size_t const source
+                            = ((static_cast<size_t>(b * 2 + kv) * numKVHeads + head) * kvCacheCapacity + token)
+                            * headSize;
+                        size_t const destination
+                            = ((static_cast<size_t>(physicalPage) * kTOKENS_PER_PAGE + token % kTOKENS_PER_PAGE)
+                                      * numKVHeads
+                                  + head)
+                            * headSize;
+                        std::copy_n(input.begin() + source, headSize, packed.begin() + destination);
+                    }
+                }
+            }
+        }
+        return packed;
+    };
+    // Unused page-table entries stay invalid to catch prefetches from inactive splits.
+    auto const kernelKV = usePagedKV ? packKV(kvInput) : kvInput;
+    thrust::device_vector<int32_t> pageTableDevice(pageTable);
     // Prepare device memory for kernel execution.
     thrust::device_vector<half> qInputDevice(qInput);
-    thrust::device_vector<half> kvInputDevice(kvInput);
+    thrust::device_vector<half> kvInputDevice(kernelKV);
     thrust::device_vector<half> outDevice(outReference.size(), 0.0F);
     thrust::device_vector<int32_t> kvCacheLengthDevice(kvCacheLengths);
     thrust::device_vector<float> attentionSinksDevice(attentionSinks.value_or(std::vector<float>{}));
 
     EXPECT_TRUE(
         trt_edgellm::canCompileXQAKernel(numQHeads, numKVHeads, headSize, smVersion, DataType::kHALF, DataType::kHALF));
-    ASSERT_TRUE(trt_edgellm::loadXQAJitKernelForTest(
-        smVersion, DataType::kHALF, DataType::kHALF, headSize, numQHeads, numKVHeads, slidingWindowSize > 0, false));
+    ASSERT_TRUE(trt_edgellm::loadXQAJitKernelForTest(smVersion, DataType::kHALF, DataType::kHALF, headSize, numQHeads,
+        numKVHeads, slidingWindowSize > 0, false, usePagedKV ? kTOKENS_PER_PAGE : 0));
     trt_edgellm::DecoderXQARunner runner(
         DataType::kHALF, DataType::kHALF, batchSize, numQHeads, numKVHeads, headSize, smVersion);
     auto params = runner.initXQAParams();
@@ -166,6 +265,8 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
     params.kvCache.data = thrust::raw_pointer_cast(kvInputDevice.data());
     params.kvCache.sequence_lengths = thrust::raw_pointer_cast(kvCacheLengthDevice.data());
     params.kvCache.capacity = kvCacheCapacity;
+    params.kvCache.tokensPerPage = usePagedKV ? kTOKENS_PER_PAGE : 0U;
+    params.kvCache.pageList = usePagedKV ? thrust::raw_pointer_cast(pageTableDevice.data()) : nullptr;
     params.output = thrust::raw_pointer_cast(outDevice.data());
     params.attentionSinks
         = attentionSinks.has_value() ? thrust::raw_pointer_cast(attentionSinksDevice.data()) : nullptr;
@@ -186,7 +287,7 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
 
     // Use default stream .
     cudaStream_t stream{nullptr};
-    runner.dispatchXQAKernel(params, stream);
+    dispatch(runner, params);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaGetLastError());
 
@@ -224,14 +325,21 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
         float kAmax = 0.0F;
         float vAmax = 0.0F;
         int32_t const kvStrideHalf = numKVHeads * kvCacheCapacity * headSize; // elements per K or V per batch
+        // Positions past kvCacheLengths[b] are zero, so scanning and quantizing only the live prefix of each head
+        // yields the same amax and the same FP8 buffer as scanning the full capacity.
         for (int32_t b = 0; b < batchSize; ++b)
         {
             size_t const batchBase = static_cast<size_t>(b) * 2 * kvStrideHalf;
             size_t const vBase = batchBase + kvStrideHalf;
-            for (int32_t idx = 0; idx < kvStrideHalf; ++idx)
+            size_t const liveElements = static_cast<size_t>(kvCacheLengths[b]) * headSize;
+            for (int32_t hkv = 0; hkv < numKVHeads; ++hkv)
             {
-                kAmax = std::max(kAmax, std::fabs(__half2float(kvInput[batchBase + idx])));
-                vAmax = std::max(vAmax, std::fabs(__half2float(kvInput[vBase + idx])));
+                size_t const headOffset = static_cast<size_t>(hkv) * kvCacheCapacity * headSize;
+                for (size_t idx = 0; idx < liveElements; ++idx)
+                {
+                    kAmax = std::max(kAmax, std::fabs(__half2float(kvInput[batchBase + headOffset + idx])));
+                    vAmax = std::max(vAmax, std::fabs(__half2float(kvInput[vBase + headOffset + idx])));
+                }
             }
         }
 
@@ -249,10 +357,17 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
         {
             size_t const batchBase = static_cast<size_t>(b) * 2 * kvStrideHalf;
             size_t const vBase = batchBase + kvStrideHalf;
-            for (int32_t idx = 0; idx < kvStrideHalf; ++idx)
+            size_t const liveElements = static_cast<size_t>(kvCacheLengths[b]) * headSize;
+            for (int32_t hkv = 0; hkv < numKVHeads; ++hkv)
             {
-                kvInputFp8[batchBase + idx] = __nv_fp8_e4m3(__half2float(kvInput[batchBase + idx]) * kScaleOrigQuant);
-                kvInputFp8[vBase + idx] = __nv_fp8_e4m3(__half2float(kvInput[vBase + idx]) * vScaleOrigQuant);
+                size_t const headOffset = static_cast<size_t>(hkv) * kvCacheCapacity * headSize;
+                for (size_t idx = 0; idx < liveElements; ++idx)
+                {
+                    size_t const k = batchBase + headOffset + idx;
+                    size_t const v = vBase + headOffset + idx;
+                    kvInputFp8[k] = __nv_fp8_e4m3(__half2float(kvInput[k]) * kScaleOrigQuant);
+                    kvInputFp8[v] = __nv_fp8_e4m3(__half2float(kvInput[v]) * vScaleOrigQuant);
+                }
             }
         }
 
@@ -301,12 +416,13 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
             outReferenceFp8.insert(outReferenceFp8.end(), ref.begin(), ref.end());
         }
 
-        thrust::device_vector<__nv_fp8_e4m3> kvInputFp8Device(kvInputFp8);
+        auto const kernelKVFp8 = usePagedKV ? packKV(kvInputFp8) : kvInputFp8;
+        thrust::device_vector<__nv_fp8_e4m3> kvInputFp8Device(kernelKVFp8);
         thrust::device_vector<half> outFp8Device(batchSize * numQHeads * headSize, __float2half(0.0F));
         EXPECT_TRUE(trt_edgellm::canCompileXQAKernel(
             numQHeads, numKVHeads, headSize, smVersion, DataType::kHALF, DataType::kFP8));
-        ASSERT_TRUE(trt_edgellm::loadXQAJitKernelForTest(
-            smVersion, DataType::kHALF, DataType::kFP8, headSize, numQHeads, numKVHeads, slidingWindowSize > 0, false));
+        ASSERT_TRUE(trt_edgellm::loadXQAJitKernelForTest(smVersion, DataType::kHALF, DataType::kFP8, headSize,
+            numQHeads, numKVHeads, slidingWindowSize > 0, false, usePagedKV ? kTOKENS_PER_PAGE : 0));
         trt_edgellm::DecoderXQARunner runnerFp8(
             DataType::kHALF, DataType::kFP8, batchSize, numQHeads, numKVHeads, headSize, smVersion);
         auto paramsFp8 = runnerFp8.initXQAParams();
@@ -314,6 +430,8 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
         paramsFp8.kvCache.data = thrust::raw_pointer_cast(kvInputFp8Device.data());
         paramsFp8.kvCache.sequence_lengths = thrust::raw_pointer_cast(kvCacheLengthDevice.data());
         paramsFp8.kvCache.capacity = kvCacheCapacity;
+        paramsFp8.kvCache.tokensPerPage = usePagedKV ? kTOKENS_PER_PAGE : 0U;
+        paramsFp8.kvCache.pageList = usePagedKV ? thrust::raw_pointer_cast(pageTableDevice.data()) : nullptr;
         paramsFp8.output = thrust::raw_pointer_cast(outFp8Device.data());
         paramsFp8.attentionSinks
             = attentionSinks.has_value() ? thrust::raw_pointer_cast(attentionSinksDevice.data()) : nullptr;
@@ -324,7 +442,7 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
 
         // Reuse the same stream used for FP16 decoding.
         cudaStream_t stream{nullptr};
-        runnerFp8.dispatchXQAKernel(paramsFp8, stream);
+        dispatch(runnerFp8, paramsFp8);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         CUDA_CHECK(cudaGetLastError());
 
@@ -357,7 +475,7 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
         std::cout << "XQA Attention Decoding test. [FP8 KV cache] batch_size: " << batchSize
                   << " num_Q_heads: " << numQHeads << " num_KV_heads: " << numKVHeads << " head_size: " << headSize
                   << " sliding_window: " << slidingWindowSize << " kvcache lengths: " << kvCacheLengths
-                  << " attention_scale: " << resolvedAttentionScale << " pass_rate_1e-3: " << passRate1E_3 << std::endl;
+                  << " attention_scale: " << resolvedAttentionScale << " pass_rate_1e-3: " << matchRate << std::endl;
         EXPECT_GT(matchRate, 0.9);
         EXPECT_FALSE(NanValueDetectedFp8);
     }
@@ -717,17 +835,68 @@ TEST(XQAAttentionDecodingFP8Test, configurableAttentionScale)
 }
 #endif
 
-// INT8 converts are native on every XQA SM, so unlike FP8 these run on SM80+ including SM87.
-TEST(XQAAttentionDecodingINT8Test, accuracyKVRatio4HeadDim256)
+TEST(XQAAttentionDecodingTest, multiBlockGraphReplay)
 {
-    // Gemma 4 sliding-window layers: 8 Q heads, 2 KV heads, head_dim 256.
-    TestXQAAttentionDecodingInt8Accuracy(1, 8, 2, 256, 1024);
-    TestXQAAttentionDecodingInt8Accuracy(2, 8, 2, 256, 512);
+    // Given different head sizes and live lengths in a large cache, when split decode is replayed in a graph,
+    // then FP16/FP8 output matches the reference and workspace guards remain intact.
+    for (int32_t const headSize : {64, 128, 256, 512})
+    {
+        SCOPED_TRACE(headSize);
+        for (int32_t const length : {1, 255, 256, 257, 512, 513, 768, 769, 1024, 1025, 2000, 8000, 16000})
+        {
+            SCOPED_TRACE(length);
+            TestXQAAttentionDecodingAccuracy(
+                1, 16, 2, headSize, 16384, true, 0, std::nullopt, length, std::nullopt, true, true);
+        }
+    }
 }
 
-TEST(XQAAttentionDecodingINT8Test, accuracyKVRatio4HeadDim512)
+TEST(XQAAttentionDecodingTest, multiBlockMixedBatchAndSinks)
 {
-    // Gemma 4 global layers: 8 Q heads, 2 KV heads, head_dim 512.
-    TestXQAAttentionDecodingInt8Accuracy(1, 8, 2, 512, 256);
-    TestXQAAttentionDecodingInt8Accuracy(2, 8, 2, 512, 128);
+    // Given heterogeneous batch lengths and attention sinks, when split partials are merged,
+    // then the sink is counted once and each request retains its own normalization.
+    for (int32_t const headSize : {64, 128, 256, 512})
+    {
+        SCOPED_TRACE(headSize);
+        std::vector<float> sinks(16, 8.F);
+        TestXQAAttentionDecodingAccuracy(3, 16, 2, headSize, 16384, true, 0, std::nullopt, 0, sinks, true, true);
+        TestXQAAttentionDecodingAccuracy(1, 16, 2, headSize, 16384, true, 0, std::nullopt, 100, sinks, true);
+        TestXQAAttentionDecodingAccuracy(1, 16, 2, headSize, 16384, true, 0, std::nullopt, 16000, sinks, true);
+        if (headSize != 64)
+        {
+            sinks.resize(32, 8.F);
+            TestXQAAttentionDecodingAccuracy(1, 32, 2, headSize, 16384, true, 0, std::nullopt, 2000, sinks, true, true);
+        }
+    }
+}
+
+TEST(XQAAttentionDecodingTest, multiBlockSlidingWindowGraphReplay)
+{
+    // Given a long cache and different window widths, when single-token SWA is replayed in a graph,
+    // then only multi-tile windows split and FP16/FP8 results and workspace guards remain valid.
+    int32_t const smVersion = getSMVersion();
+    for (int32_t const headSize : {64, 128, 256, 512})
+    {
+        SCOPED_TRACE(headSize);
+        int32_t const tileSize = headSize == 512 && smVersion != 120 && smVersion != 121 ? 512 : 256;
+        for (int32_t const window : {1, tileSize - 1, tileSize, tileSize + 1, 1024, 4096})
+        {
+            SCOPED_TRACE(window);
+            TestXQAAttentionDecodingAccuracy(1, 16, 2, headSize, 16384, true, window, std::nullopt, 16000, std::nullopt,
+                true, true, window > tileSize);
+        }
+    }
+}
+
+TEST(XQAAttentionDecodingTest, multiBlockSlidingWindowMixedBatchAndSinks)
+{
+    // Given mixed live lengths and attention sinks, when single-token SWA uses KV splits,
+    // then each request retains its window and counts its sink once.
+    std::vector<float> const sinks(16, 8.F);
+    for (int32_t const headSize : {64, 128, 256, 512})
+    {
+        SCOPED_TRACE(headSize);
+        TestXQAAttentionDecodingAccuracy(3, 16, 2, headSize, 16384, true, 1024, std::nullopt, 0, sinks, true, true);
+        TestXQAAttentionDecodingAccuracy(1, 16, 2, headSize, 16384, true, 4096, std::nullopt, 16000, sinks, true, true);
+    }
 }

@@ -1,0 +1,98 @@
+--- sharedResources.cpp
++++ sharedResources.cpp
+@@ -51,6 +53,48 @@ bool needsBaseVerifyIntermediateStates(DeploymentConfig const& bundle)
+ 
+ namespace
+ {
++
++int32_t kvInitialMappedTokens()
++{
++    char const* value = std::getenv("EDGELLM_KV_INITIAL_TOKENS");
++    int64_t const tokens = value != nullptr ? std::atoll(value) : 0;
++    return tokens > 0 && tokens <= std::numeric_limits<int32_t>::max() ? static_cast<int32_t>(tokens) : 0;
++}
++
++//! The draft's own KV pool maps on demand like the base's when EDGELLM_DRAFT_KV_GROWABLE=1 and the base is growable
++//! (EDGELLM_KV_INITIAL_TOKENS): a block drafter keeps 20 KiB of KV per token, which would otherwise be mapped for the whole
++//! engine capacity at start.
++//! A DFlash draft built with --draft-kv-ring-pages declares a KV pool smaller than its capacity needs: its KV then lives in
++//! a static ring (logical page j in pool page j % ringPages) because the draft attends only to its sliding window. The
++//! ring must cover the 2,048-token window (16 pages), one prefill pass written at once and a margin.
++int32_t draftKvRingPages(DeploymentConfig const& bundle)
++{
++    if (!bundle.draft.has_value() || bundle.specDecodeMode() != SpecDecodeMode::kDFlash
++        || bundle.draft->kvPoolPages <= 0)
++    {
++        return 0;
++    }
++    int64_t const fullPages = computeMinimumKvPoolPages(bundle.draft->maxSupportedBatchSize, bundle.draft->maxKVCacheCapacity);
++    if (bundle.draft->kvPoolPages >= fullPages)
++    {
++        return 0;
++    }
++    check::check(bundle.draft->maxSupportedBatchSize == 1 && bundle.base.maxSupportedBatchSize == 1,
++        "A draft KV ring needs a single-slot engine.");
++    int64_t const minimum = 16 + (bundle.base.maxSupportedInputLength + kTOKENS_PER_PAGE - 1) / kTOKENS_PER_PAGE + 2;
++    check::check(bundle.draft->kvPoolPages >= minimum,
++        "The draft KV ring (" + std::to_string(bundle.draft->kvPoolPages)
++            + " pages) must cover the 2,048-token draft window plus one prefill pass and a margin (at least "
++            + std::to_string(minimum) + " pages for this engine).");
++    return bundle.draft->kvPoolPages;
++}
++
++int32_t draftKvInitialMappedTokens()
++{
++    char const* value = std::getenv("EDGELLM_DRAFT_KV_GROWABLE");
++    return value != nullptr && std::atoi(value) != 0 ? kvInitialMappedTokens() : 0;
++}
++
+ bool isDFlashDDTreeShape(DeploymentConfig const& bundle)
+ {
+     return bundle.specConfig.has_value() && isCachedBlockDraftMode(bundle.base.specDecodeType)
+@@ -245,10 +296,11 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
+         bundle.draft.has_value(), "SharedResources::createForSpecDecode requires DeploymentConfig.draft to be set");
+     check::check(bundle.specConfig.has_value(),
+         "SharedResources::createForSpecDecode requires DeploymentConfig.specConfig to be set");
+-    check::check(!hasReducedKVLayer(bundle.base),
+-        "SharedResources::createForSpecDecode does not support SWA-capable KV configuration on the base engine.");
+-    check::check(!bundle.draft.has_value() || !hasReducedKVLayer(*bundle.draft),
+-        "SharedResources::createForSpecDecode does not support SWA-capable KV configuration on the draft engine.");
++    check::check(!hasReducedKVLayer(bundle.base) || bundle.specDecodeMode() == SpecDecodeMode::kGemma4MTP,
++        "SharedResources::createForSpecDecode supports an SWA-capable base engine only with Gemma4 MTP.");
++    check::check(!bundle.draft.has_value() || !hasReducedKVLayer(*bundle.draft)
++            || bundle.specDecodeMode() == SpecDecodeMode::kGemma4MTP,
++        "SharedResources::createForSpecDecode supports an SWA-capable draft engine only with Gemma4 MTP.");
+ 
+     auto resources = std::make_unique<SharedResources>();
+ 
+@@ -272,6 +328,9 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
+             /*.numPages=*/bundle.base.kvPoolPages,
+             /*.numSwaPages=*/bundle.base.numSwaPages,
+             /*.useBoundedSwaKVCache=*/bundle.base.usesBoundedSwaKVCache(),
++            /*.kvSharingDonors=*/bundle.base.kvSharingDonors,
++            /*.initialMappedTokens=*/kvInitialMappedTokens(),
++            /*.packedV=*/bundle.base.kvCacheVPacked,
+         };
+         rt::MambaCacheManager::Config mambaCfg{
+             /*.numRecurrentLayers=*/bundle.base.numLinearAttnLayers,
+@@ -286,6 +345,7 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
+             /*.convStateType=*/bundle.base.convStateDtype,
+             /*.recurrentStateNumGroups=*/bundle.base.recurrentStateNumGroups,
+             /*.specVerifyUsesReplay=*/bundle.base.recurrentSpecVerifyUsesReplay,
++            /*.recurrentScratchRows=*/bundle.base.gdnTreeScratchRows,
+         };
+         rt::HybridCacheManager::Config hybridCfg{
+             /*.layerTypes=*/bundle.base.layerTypes,
+@@ -382,6 +446,12 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
+         allocateZeroBuffer(*resources, zeroBufferBytes);
+     }
+ 
++    if (bundle.base.supportsBoundedSwaKVCache())
++    {
++        resources->swaKVCacheMode
++            = Tensor({1}, DeviceType::kGPU, nvinfer1::DataType::kINT8, "SharedResources::swaKVCacheMode");
++    }
++
+     return resources;
+ }
+ 

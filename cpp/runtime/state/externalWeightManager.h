@@ -19,13 +19,13 @@
 
 #include "common/tensor.h"
 #include "runtime/exec/tensorMap.h"
+#include "runtime/weight/refitWeights.h"
 
 #include <cuda_runtime.h>
 #include <filesystem>
+#include <functional>
 #include <optional>
-#include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace trt_edgellm
@@ -34,14 +34,13 @@ namespace rt
 {
 
 class EngineExecutor;
+class ModelView;
 
 //! Owns immutable, final-layout model weights prepared during initialization.
 //!
-//! The checkpoint path allocates one persistent arena, then writes every final
-//! engine input or plugin resource directly from bounded CUDA-mapped checkpoint
-//! ranges. Each range
-//! is released after its transform; once load() returns, later methods only
-//! validate or publish stable arena addresses.
+//! Checkpoint transforms write directly from bounded CUDA-mapped source ranges.
+//! Inputs, embeddings and plugin resources use a persistent arena; refit recipes
+//! are materialized in bounded batches during engine initialization.
 class ExternalWeightManager
 {
 public:
@@ -60,35 +59,31 @@ public:
     //! this engine. targetCheckpointDir supplies target-owned fallback weights
     //! for a separately packaged draft.
     //!
-    //! The stream is synchronized before this method returns, leaving only
-    //! engine-input tensors and plugin resources in their final layouts.
+    //! The stream is synchronized before returning. Persistent tensors have final layouts;
+    //! refit recipes remain owned here until takeRefitWeights().
+    //! checkCancelled is copied and runs synchronously between completed load/refit weight operations.
     void load(std::filesystem::path const& engineDir, std::filesystem::path const& configPath, cudaStream_t stream,
         std::filesystem::path const& componentCheckpointDir = {}, std::filesystem::path const& targetCheckpointDir = {},
         std::optional<int32_t> tpRank = std::nullopt, std::optional<int32_t> tpSize = std::nullopt,
-        ExternalWeightManager const* sharedWeightsFrom = nullptr);
-
-    //! A loaded engine input whose binding contract (everything but its checkpoint source) equals `contract`, or
-    //! nullptr. A draft engine built on the target's own weights (checkpoint_source "target") can use it in place of
-    //! a second copy.
-    Tensor const* findSharedWeight(std::string const& engineName, std::string const& contract) const;
+        std::function<void()> const& checkCancelled = {});
 
     void validateAgainstEngine(EngineExecutor const& executor, std::string_view engineLabel);
 
     void registerTensorMapEntries(TensorMap& map);
 
-    //! Validate against a raw engine and point its inputs at the loaded weights.
+    //! Validate against a model and hand each weight to @p bind.
     //!
-    //! Encoder runners drive TensorRT directly instead of through EngineExecutor
+    //! Encoder runners drive their engine directly instead of through EngineExecutor
     //! and TensorMap, so they bind here. Weight addresses are immutable for the
-    //! life of the context, so one call at load time is enough.
-    void bindToContext(
-        nvinfer1::ICudaEngine const& engine, nvinfer1::IExecutionContext& context, std::string_view engineLabel);
+    //! life of the binding, so one call at load time is enough.
+    void bindToModel(ModelView const& model, std::function<void(Tensor&)> const& bind, std::string_view engineLabel);
 
     //! Transfer the checkpoint-backed embedding prepared during load(), if any.
     std::optional<Tensor> takeEmbedding();
 
-    //! Transfer the checkpoint-backed Gemma4 PLE table, if any.
-    std::optional<Tensor> takePleEmbedding();
+    //! Transfer deferred checkpoint refit ownership once after load; null for ordinary engines.
+    //! The returned owner must survive refit completion. Throws before load or on repeated transfer.
+    std::unique_ptr<RefitWeightSet> takeRefitWeights();
 
     size_t size() const noexcept
     {
@@ -102,23 +97,29 @@ private:
         int32_t resourceId;
     };
 
+    struct LoadStatistics;
+
+    void loadCheckpointWeights(nlohmann::json const& config, nlohmann::json const& bindings,
+        std::filesystem::path const& configPath, std::filesystem::path const& componentCheckpointDir,
+        std::filesystem::path const& targetCheckpointDir, cudaStream_t stream,
+        std::function<void()> const& checkCancelled, LoadStatistics& stats);
     void releasePluginResources() noexcept;
+    void registerPluginResources(nlohmann::json const& bindings, std::vector<Tensor> const& preparedWeights);
+    void publishPersistentWeights(nlohmann::json const& bindings, std::vector<Tensor>& preparedWeights);
 
     // One allocation owns every checkpoint-backed engine input and plugin
     // resource. Individual tensors below are stable, non-owning views into this
     // storage.
-    Tensor mWeightStorage{};
+    std::shared_ptr<Tensor> mWeightStorage{};
+    std::unique_ptr<RefitWeightSet> mRefitWeights{};
     std::vector<Tensor> mWeights{};
-    //! engine_name -> binding contract of every materialized checkpoint binding (see findSharedWeight).
-    std::unordered_map<std::string, std::string> mBindingContracts{};
-    std::vector<Tensor> mHostWeights{}; // pinned-host owners of sidecar tensors the engine reads over PCIe
     std::vector<Tensor> mPluginResourceTensors{};
     std::vector<PluginResourceRegistration> mPluginResourceRegistrations{};
     std::optional<Tensor> mEmbedding{};
-    std::optional<Tensor> mPleEmbedding{};
     bool mLoaded{false};
     bool mValidated{false};
     bool mRegistered{false};
+    bool mRefitTaken{false};
 };
 
 } // namespace rt

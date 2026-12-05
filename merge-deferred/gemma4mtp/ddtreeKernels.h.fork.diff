@@ -1,0 +1,22 @@
+diff --git a/cpp/kernels/speculative/ddtreeKernels.h b/cpp/kernels/speculative/ddtreeKernels.h
+index 97bda91..c06dee9 100644
+--- a/cpp/kernels/speculative/ddtreeKernels.h
++++ b/cpp/kernels/speculative/ddtreeKernels.h
+@@ -55,6 +55,17 @@ struct DDTreeBuildInputs
+     //! Survival floor in [0, 1): growth stops past depths whose confidence product
+     //! falls below it. 0 (default) disables. Only meaningful with depthConfidence.
+     float confidenceSurvivalThreshold{0.0F};
++
++    //! Optional INT32 token id of every draftLogits column, same layout as draftLogits. For drafts that emit
++    //! only their candidates' logits (Gemma 4 assistant sparse logits); exclusive with draftVocabMappingTable.
++    rt::Tensor const* logitTokenIds{nullptr};
++
++    //! Optional chain appended to every tree from the root: [batch, maxChainLength] INT32 token ids and
++    //! [batch] INT32 lengths (0 = none). The drafter's expansion stops length nodes early, the chain is
++    //! merged (nodes with the same token under the same parent are reused, the rest appended), then the
++    //! drafter fills the slots the merge did not need. Chain nodes are never expanded by the drafter.
++    rt::Tensor const* appendChainTokenIds{nullptr};
++    rt::Tensor const* appendChainLengths{nullptr};
+ };
+ 
+ //! Tensor outputs produced by ddtreeBuild().

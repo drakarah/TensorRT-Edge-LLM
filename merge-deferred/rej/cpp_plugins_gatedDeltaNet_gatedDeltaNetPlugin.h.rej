@@ -1,0 +1,12 @@
+--- gatedDeltaNetPlugin.h
++++ gatedDeltaNetPlugin.h
+@@ -76,7 +76,8 @@ public:
+     //! \param kDim         Head dimension K (must be 128 for CuTe DSL kernel)
+     //! \param vDim         Head dimension V (must be 128 for CuTe DSL kernel)
+     GatedDeltaNetPlugin(std::string const& name, int32_t kDim = 128, int32_t vDim = 128,
+-        bool useSpecVerifyState = false, bool useDDTree = false, bool useDiffusionState = false);
++        bool useSpecVerifyState = false, bool useDDTree = false, bool useDiffusionState = false,
++        int32_t treeScratchRows = 0);
+     GatedDeltaNetPlugin(std::string const& name, nvinfer1::PluginFieldCollection const* fc);
+ 
+     GatedDeltaNetPlugin() = delete;

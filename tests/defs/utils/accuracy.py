@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import sys
 
 from pytest_helpers import run_command
 
@@ -45,9 +46,9 @@ def check_accuracy_with_dataset(output_json_file,
 
     # Datasets that use ROUGE score (with "reference" field)
     ROUGE_DATASETS = [
-        "gsm8k", "gsm8k_10", "mmstar", "llm_basic", "llm_lora",
-        "llm_context_reuse", "llm_sliding_window", "vlm_basic", "vlm_lora",
-        "cosmos3_reasoner"
+        "gsm8k", "gsm8k_10", "mmstar", "llm_basic", "llm_basic_sampled",
+        "llm_lora", "llm_context_reuse", "llm_sliding_window", "vlm_basic",
+        "vlm_video_basic", "vlm_lora", "cosmos3_reasoner"
     ]
 
     # Datasets that use correctness/accuracy (with "answer" field)
@@ -76,10 +77,12 @@ def check_accuracy_with_dataset(output_json_file,
         "gsm8k_10": (0.25, 0.20),
         "mmstar": (0.25, 0.20),
         "llm_basic": (0.25, 0.20),
+        "llm_basic_sampled": (0.25, 0.20),
         "llm_lora": (0.25, 0.20),
         "llm_context_reuse": (0.25, 0.20),
         "llm_sliding_window": (0.25, 0.20),
         "vlm_basic": (0.25, 0.20),
+        "vlm_video_basic": (0.25, 0.20),
         "vlm_lora": (0.25, 0.20),
         "cosmos3_reasoner": (0.40, 0.25),
     }
@@ -105,7 +108,10 @@ def check_accuracy_with_dataset(output_json_file,
     }
 
     # minADE threshold (meters). PyTorch reference: 0.82113 m on 644 clips.
-    MINADE_THRESHOLD = 0.90
+    MINADE_THRESHOLDS = {
+        "alpamayo_action_644": 0.90,
+        "alpamayo_action_chat": 0.90,
+    }
 
     # Load the output JSON to get prediction count
     with open(output_json_file, 'r', encoding='utf-8') as f:
@@ -123,10 +129,12 @@ def check_accuracy_with_dataset(output_json_file,
         # Use ROUGE score script for these datasets
         # Assume we're in the project root directory
         rouge_script = 'examples/accuracy/scripts/calculate_rouge_score.py'
+        # sys.executable, not 'python3': on Windows a venv's child 'python3' resolves in the
+        # base interpreter's directory first, outside the venv that holds the scoring deps.
 
         try:
             cmd = [
-                'python3', rouge_script, '--predictions_file',
+                sys.executable, rouge_script, '--predictions_file',
                 output_json_file, '--references_file', reference_json_file
             ]
 
@@ -208,7 +216,7 @@ def check_accuracy_with_dataset(output_json_file,
 
         try:
             cmd = [
-                'python3', correctness_script, '--predictions_file',
+                sys.executable, correctness_script, '--predictions_file',
                 output_json_file, '--answers_file', reference_json_file
             ]
             cmd_result = run_command(cmd,
@@ -260,8 +268,8 @@ def check_accuracy_with_dataset(output_json_file,
         wer_script = 'examples/accuracy/scripts/calculate_wer_score.py'
         try:
             cmd = [
-                'python3', wer_script, '--predictions_file', output_json_file,
-                '--dataset_file', reference_json_file
+                sys.executable, wer_script, '--predictions_file',
+                output_json_file, '--dataset_file', reference_json_file
             ]
             cmd_result = run_command(cmd,
                                      remote_config=None,
@@ -301,7 +309,7 @@ def check_accuracy_with_dataset(output_json_file,
         gt_json = os.path.join(input_dir, 'gt.json')
         try:
             cmd = [
-                'python3',
+                sys.executable,
                 minade_script,
                 '--input',
                 reference_json_file,
@@ -328,7 +336,7 @@ def check_accuracy_with_dataset(output_json_file,
                     minade_6s = float(line.split("=", 1)[1])
                 elif line.startswith("MINADE_3S="):
                     minade_3s = float(line.split("=", 1)[1])
-            if minade_6s is None or math.isnan(minade_6s):
+            if minade_6s is None or not math.isfinite(minade_6s):
                 raise RuntimeError(
                     "minADE script produced no usable MINADE_6S value "
                     "(all clips skipped or output missing)")
@@ -337,10 +345,11 @@ def check_accuracy_with_dataset(output_json_file,
             result['minade_6s'] = minade_6s
             result['minade_3s'] = minade_3s
 
-            if minade_6s > MINADE_THRESHOLD:
+            threshold = MINADE_THRESHOLDS.get(test_case_name)
+            if threshold is not None and minade_6s > threshold:
                 result['threshold_failure'] = "\n".join([
                     f"minADE@6.4s above threshold for {test_case_name}",
-                    f"minADE@6.4s: {minade_6s:.5f} m (max allowed: {MINADE_THRESHOLD} m)",
+                    f"minADE@6.4s: {minade_6s:.5f} m (max allowed: {threshold} m)",
                     f"minADE@3s:   {minade_3s:.5f} m"
                     if minade_3s is not None else "minADE@3s: n/a",
                     f"PyTorch reference: 0.82113 m",

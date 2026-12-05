@@ -45,14 +45,13 @@ size_t checkedAdd(size_t lhs, size_t rhs, char const* description)
     return lhs + rhs;
 }
 
-void validateTensorLayout(Tensor const& tensor, Coords const& expectedShape, nvinfer1::DataType expectedType,
-    size_t expectedOuterBytes, std::string const& description, DeviceType expectedDevice = DeviceType::kGPU)
+void validateGpuTensorLayout(Tensor const& tensor, Coords const& expectedShape, trt_edgellm::DataType expectedType,
+    size_t expectedOuterBytes, std::string const& description)
 {
     ELLM_CHECK(tensor.getShape() == expectedShape,
         description + " shape " + tensor.getShape().formatString() + " does not match expected shape "
             + expectedShape.formatString());
-    ELLM_CHECK(tensor.getDeviceType() == expectedDevice,
-        description + (expectedDevice == DeviceType::kGPU ? " must reside on the GPU" : " must reside in pinned host memory"));
+    ELLM_CHECK(tensor.getDeviceType() == DeviceType::kGPU, description + " must reside on the GPU");
     ELLM_CHECK(tensor.getDataType() == expectedType, description + " dtype does not match its cache configuration");
     ELLM_CHECK(tensor.rawPointer() != nullptr, description + " has no backing allocation");
     ELLM_CHECK(tensor.getStride(0) >= 0, description + " has an invalid outer stride");
@@ -66,21 +65,6 @@ void validateTensorLayout(Tensor const& tensor, Coords const& expectedShape, nvi
         description + " backing allocation is smaller than its declared layout");
 }
 
-size_t recurrentStateBytes(MambaCacheManager::Config const& config)
-{
-    size_t elements = checkedMultiply(static_cast<size_t>(config.recurrentStateNumHeads),
-        static_cast<size_t>(config.recurrentStateHeadDim), "recurrent heads");
-    elements = checkedMultiply(elements, static_cast<size_t>(config.recurrentStateSize), "recurrent state");
-    return checkedMultiply(elements, utils::getTypeSize(config.recurrentStateType), "recurrent dtype");
-}
-
-size_t convStateBytes(MambaCacheManager::Config const& config)
-{
-    size_t const elements = checkedMultiply(
-        static_cast<size_t>(config.convDim), static_cast<size_t>(config.convKernel), "convolution state");
-    return checkedMultiply(elements, utils::getTypeSize(config.convStateType), "convolution dtype");
-}
-
 std::byte* byteOffset(void* pointer, size_t offset)
 {
     return static_cast<std::byte*>(pointer) + offset;
@@ -90,37 +74,32 @@ std::byte* byteOffset(void* pointer, size_t offset)
 
 HybridSnapshotStorage::HybridSnapshotStorage(HybridCacheManager& cacheManager, int32_t recurrentSlotCount,
     int32_t partialKvSlotCount, HybridCacheManager* draftCacheManager, int32_t boundaryHiddenDim,
-    nvinfer1::DataType boundaryHiddenType, SnapshotMemory memory, bool draftKvRing)
+    trt_edgellm::DataType boundaryHiddenType)
     : mCacheManager(cacheManager)
     , mDraftCacheManager(draftCacheManager)
     , mRecurrentSlotCount(recurrentSlotCount)
     , mPartialKvSlotCount(partialKvSlotCount)
     , mBoundaryHiddenDim(boundaryHiddenDim)
-    , mMemory(memory)
 {
-    DeviceType const slabDevice = memory == SnapshotMemory::kPinnedHost ? DeviceType::kCPU : DeviceType::kGPU;
     ELLM_CHECK(recurrentSlotCount >= 0 && partialKvSlotCount >= 0, "Hybrid snapshot slot counts must be non-negative");
     ELLM_CHECK(boundaryHiddenDim >= 0, "Hybrid snapshot boundary hidden dim must be non-negative");
-    MambaCacheManager& mamba = cacheManager.getMambaCacheManager();
     KVCacheManager& kv = cacheManager.getKVCacheManager();
-    MambaCacheManager::Config const& mambaConfig = mamba.getConfig();
+    HybridCacheManager::Config const& config = cacheManager.getConfig();
     KVCacheManager::Config const& kvConfig = kv.getConfig();
-    ELLM_CHECK(mamba.numLayers() > 0, "Hybrid snapshot storage requires at least one recurrent layer");
+    auto const stateSpecs = HybridCacheManager::fixedStateSpecs(config);
+    ELLM_CHECK(!stateSpecs.empty(), "Hybrid snapshot storage requires fixed-size state");
     ELLM_CHECK(kv.numLayers() > 0 || partialKvSlotCount == 0,
-        "Pure-recurrent snapshot storage cannot allocate partial KV slots");
-
-    size_t const recurrentBytes = recurrentStateBytes(mambaConfig);
-    size_t const convBytes = convStateBytes(mambaConfig);
-    for (int32_t layer = 0; layer < mamba.numLayers(); ++layer)
+        "Snapshot storage without attention cannot allocate partial KV slots");
+    for (StateSpec const& spec : stateSpecs)
     {
-        std::string const layerSuffix = std::to_string(layer);
-        validateTensorLayout(mamba.getRecurrentState(layer),
-            {mambaConfig.maxBatchSize, mambaConfig.recurrentStateNumHeads, mambaConfig.recurrentStateHeadDim,
-                mambaConfig.recurrentStateSize},
-            mambaConfig.recurrentStateType, recurrentBytes, "Live recurrent state layer " + layerSuffix);
-        validateTensorLayout(mamba.getConvState(layer),
-            {mambaConfig.maxBatchSize, mambaConfig.convDim, mambaConfig.convKernel}, mambaConfig.convStateType,
-            convBytes, "Live convolution state layer " + layerSuffix);
+        std::vector<int64_t> dims{config.maxBatchSize};
+        for (int32_t dim = 0; dim < spec.shape.getNumDims(); ++dim)
+        {
+            dims.push_back(spec.shape[dim]);
+        }
+        validateGpuTensorLayout(cacheManager.liveState(spec), Coords{dims}, spec.dataType,
+            FixedSizeStateManager::bytesPerSlot({spec}),
+            "Live " + std::string(stateKindName(spec.kind)) + " state layer " + std::to_string(spec.absLayerIdx));
     }
 
     for (int32_t layer = 0; layer < kv.numLayers(); ++layer)
@@ -136,7 +115,7 @@ HybridSnapshotStorage::HybridSnapshotStorage(HybridCacheManager& cacheManager, i
             = checkedMultiply(pageBytes, static_cast<size_t>(kv.numPages()), "live KV pool half");
         Tensor const& pool = kv.getCombinedKVCache(layer);
         std::string const description = "Live KV pool layer " + std::to_string(layer);
-        validateTensorLayout(pool, {2, kv.numPages(), kTOKENS_PER_PAGE, layerConfig.numKVHeads, layerConfig.headDim},
+        validateGpuTensorLayout(pool, {2, kv.numPages(), kTOKENS_PER_PAGE, layerConfig.numKVHeads, layerConfig.headDim},
             kvConfig.kvCacheType, poolHalfBytes, description);
         ELLM_CHECK(pool.getStride(1) >= 0
                 && checkedMultiply(static_cast<size_t>(pool.getStride(1)), utils::getTypeSize(pool.getDataType()),
@@ -148,28 +127,12 @@ HybridSnapshotStorage::HybridSnapshotStorage(HybridCacheManager& cacheManager, i
             description + " V pool pointer does not follow the contiguous K pool");
     }
 
-    if (recurrentSlotCount > 0)
-    {
-        mRecurrentSnapshots.reserve(static_cast<size_t>(mamba.numLayers()));
-        mConvSnapshots.reserve(static_cast<size_t>(mamba.numLayers()));
-        for (int32_t layer = 0; layer < mamba.numLayers(); ++layer)
-        {
-            mRecurrentSnapshots.emplace_back(
-                Tensor({recurrentSlotCount, mambaConfig.recurrentStateNumHeads, mambaConfig.recurrentStateHeadDim,
-                           mambaConfig.recurrentStateSize},
-                    slabDevice, mambaConfig.recurrentStateType,
-                    "HybridSnapshotStorage::recurrent_" + std::to_string(layer)));
-            mConvSnapshots.emplace_back(Tensor({recurrentSlotCount, mambaConfig.convDim, mambaConfig.convKernel},
-                slabDevice, mambaConfig.convStateType, "HybridSnapshotStorage::conv_" + std::to_string(layer)));
-            validateTensorLayout(mRecurrentSnapshots.back(),
-                {recurrentSlotCount, mambaConfig.recurrentStateNumHeads, mambaConfig.recurrentStateHeadDim,
-                    mambaConfig.recurrentStateSize},
-                mambaConfig.recurrentStateType, recurrentBytes, "Recurrent snapshot layer " + std::to_string(layer), slabDevice);
-            validateTensorLayout(mConvSnapshots.back(),
-                {recurrentSlotCount, mambaConfig.convDim, mambaConfig.convKernel}, mambaConfig.convStateType, convBytes,
-                "Convolution snapshot layer " + std::to_string(layer), slabDevice);
-        }
-    }
+    // One pool, every per-slot state in the canonical order the live store and binding emission
+    // share, so `slot * bytesPerSlot` addressing stays identical across the checkpoint boundary. The
+    // spec list is retained even at zero slots so the live-only zero path can still walk it; only
+    // the capture/restore paths, gated on a positive snapshot slot, read the allocated slabs.
+    mSnapshotStates = FixedSizeStateManager(HybridCacheManager::fixedStateSpecs(cacheManager.getConfig()),
+        recurrentSlotCount, "HybridSnapshotStorage::snapshot", nullptr);
 
     if (partialKvSlotCount > 0)
     {
@@ -184,19 +147,19 @@ HybridSnapshotStorage::HybridSnapshotStorage(HybridCacheManager& cacheManager, i
                 utils::getTypeSize(kvConfig.kvCacheType), "partial KV snapshot dtype");
             mPartialKvSnapshots.emplace_back(Tensor(
                 {partialKvSlotCount, 2, kTOKENS_PER_PAGE, layerConfig.numKVHeads, layerConfig.headDim},
-                slabDevice, kvConfig.kvCacheType, "HybridSnapshotStorage::partialKv_" + std::to_string(layer)));
-            validateTensorLayout(mPartialKvSnapshots.back(),
+                DeviceType::kGPU, kvConfig.kvCacheType, "HybridSnapshotStorage::partialKv_" + std::to_string(layer)));
+            validateGpuTensorLayout(mPartialKvSnapshots.back(),
                 {partialKvSlotCount, 2, kTOKENS_PER_PAGE, layerConfig.numKVHeads, layerConfig.headDim},
                 kvConfig.kvCacheType, checkedMultiply(2U, pageBytes, "partial KV snapshot slot"),
-                "Partial KV snapshot layer " + std::to_string(layer), slabDevice);
+                "Partial KV snapshot layer " + std::to_string(layer));
         }
 
-        if (mDraftCacheManager != nullptr && !draftKvRing)
+        if (mDraftCacheManager != nullptr)
         {
             KVCacheManager& draftKv = mDraftCacheManager->getKVCacheManager();
             KVCacheManager::Config const& draftKvConfig = draftKv.getConfig();
             ELLM_CHECK(
-                draftKv.numLayers() > 0, "Hybrid MTP snapshot storage requires at least one draft attention layer");
+                draftKv.numLayers() > 0, "Hybrid spec snapshot storage requires at least one draft attention layer");
             mDraftPartialKvSnapshots.reserve(static_cast<size_t>(draftKv.numLayers()));
             for (int32_t layer = 0; layer < draftKv.numLayers(); ++layer)
             {
@@ -209,31 +172,13 @@ HybridSnapshotStorage::HybridSnapshotStorage(HybridCacheManager& cacheManager, i
                         utils::getTypeSize(draftKvConfig.kvCacheType), "draft partial KV snapshot dtype");
                 mDraftPartialKvSnapshots.emplace_back(
                     Tensor({partialKvSlotCount, 2, kTOKENS_PER_PAGE, layerConfig.numKVHeads, layerConfig.headDim},
-                        slabDevice, draftKvConfig.kvCacheType,
+                        DeviceType::kGPU, draftKvConfig.kvCacheType,
                         "HybridSnapshotStorage::draftPartialKv_" + std::to_string(layer)));
-                validateTensorLayout(mDraftPartialKvSnapshots.back(),
+                validateGpuTensorLayout(mDraftPartialKvSnapshots.back(),
                     {partialKvSlotCount, 2, kTOKENS_PER_PAGE, layerConfig.numKVHeads, layerConfig.headDim},
                     draftKvConfig.kvCacheType, checkedMultiply(2U, pageBytes, "draft partial KV snapshot slot"),
-                    "Draft partial KV snapshot layer " + std::to_string(layer), slabDevice);
+                    "Draft partial KV snapshot layer " + std::to_string(layer));
             }
-        }
-    }
-
-    if (draftKvRing && recurrentSlotCount > 0)
-    {
-        ELLM_CHECK(mDraftCacheManager != nullptr, "A draft KV ring snapshot needs the draft cache manager");
-        KVCacheManager& draftKv = mDraftCacheManager->getKVCacheManager();
-        KVCacheManager::Config const& draftKvConfig = draftKv.getConfig();
-        ELLM_CHECK(draftKv.numLayers() > 0 && !draftKv.isGrowable(),
-            "A draft KV ring snapshot needs a fixed draft KV pool with at least one layer");
-        mDraftRingSnapshots.reserve(static_cast<size_t>(draftKv.numLayers()));
-        for (int32_t layer = 0; layer < draftKv.numLayers(); ++layer)
-        {
-            KVLayerConfig const& layerConfig = draftKv.getLayerConfig(layer);
-            int64_t const poolElements = int64_t{2} * draftKv.numPages() * kTOKENS_PER_PAGE * layerConfig.numKVHeads
-                * layerConfig.headDim;
-            mDraftRingSnapshots.emplace_back(Tensor({recurrentSlotCount, poolElements}, slabDevice,
-                draftKvConfig.kvCacheType, "HybridSnapshotStorage::draftRing_" + std::to_string(layer)));
         }
     }
 
@@ -241,32 +186,16 @@ HybridSnapshotStorage::HybridSnapshotStorage(HybridCacheManager& cacheManager, i
     {
         size_t const rowBytes = checkedMultiply(
             static_cast<size_t>(mBoundaryHiddenDim), utils::getTypeSize(boundaryHiddenType), "boundary hidden row");
-        mBoundaryHiddenSnapshot = Tensor({recurrentSlotCount, mBoundaryHiddenDim}, slabDevice, boundaryHiddenType,
+        mBoundaryHiddenSnapshot = Tensor({recurrentSlotCount, mBoundaryHiddenDim}, DeviceType::kGPU, boundaryHiddenType,
             "HybridSnapshotStorage::boundaryHidden");
-        validateTensorLayout(mBoundaryHiddenSnapshot, {recurrentSlotCount, mBoundaryHiddenDim}, boundaryHiddenType,
-            rowBytes, "Boundary hidden snapshot", slabDevice);
-    }
-
-    if (memory == SnapshotMemory::kPinnedHost)
-    {
-        int64_t hostBytes = mBoundaryHiddenSnapshot.getMemoryCapacity();
-        for (auto const* slabs : {&mRecurrentSnapshots, &mConvSnapshots, &mPartialKvSnapshots, &mDraftPartialKvSnapshots,
-                 &mDraftRingSnapshots})
-        {
-            for (Tensor const& slab : *slabs)
-            {
-                hostBytes += slab.getMemoryCapacity();
-            }
-        }
-        mHostReservation = HostMemoryReservation(HostMemoryCategory::kSnapshots, hostBytes);
+        validateGpuTensorLayout(mBoundaryHiddenSnapshot, {recurrentSlotCount, mBoundaryHiddenDim}, boundaryHiddenType,
+            rowBytes, "Boundary hidden snapshot");
     }
 }
 
-size_t HybridSnapshotStorage::recurrentBytesPerSlot(MambaCacheManager::Config const& config)
+size_t HybridSnapshotStorage::recurrentBytesPerSlot(HybridCacheManager::Config const& config)
 {
-    ELLM_CHECK(config.numRecurrentLayers >= 0, "Hybrid snapshot recurrent layer count must be non-negative");
-    size_t const layerBytes = checkedAdd(recurrentStateBytes(config), convStateBytes(config), "recurrent layer");
-    return checkedMultiply(layerBytes, static_cast<size_t>(config.numRecurrentLayers), "recurrent layers");
+    return FixedSizeStateManager::bytesPerSlot(HybridCacheManager::fixedStateSpecs(config));
 }
 
 size_t HybridSnapshotStorage::partialKvBytesPerSlot(KVCacheManager::Config const& config)
@@ -286,24 +215,7 @@ size_t HybridSnapshotStorage::partialKvBytesPerSlot(KVCacheManager::Config const
     return bytes;
 }
 
-size_t HybridSnapshotStorage::draftRingBytesPerSlot(KVCacheManager const& draftKv)
-{
-    size_t bytes{};
-    for (int32_t layer = 0; layer < draftKv.numLayers(); ++layer)
-    {
-        KVLayerConfig const& layerConfig = draftKv.getLayerConfig(layer);
-        size_t elements = checkedMultiply(static_cast<size_t>(layerConfig.numKVHeads),
-            static_cast<size_t>(layerConfig.headDim), "draft ring heads");
-        elements = checkedMultiply(elements, static_cast<size_t>(2 * kTOKENS_PER_PAGE), "draft ring page");
-        elements = checkedMultiply(elements, static_cast<size_t>(draftKv.numPages()), "draft ring pool");
-        bytes = checkedAdd(bytes,
-            checkedMultiply(elements, utils::getTypeSize(draftKv.getConfig().kvCacheType), "draft ring dtype"),
-            "draft ring layers");
-    }
-    return bytes;
-}
-
-size_t HybridSnapshotStorage::boundaryHiddenBytesPerSlot(int32_t boundaryHiddenDim, nvinfer1::DataType type)
+size_t HybridSnapshotStorage::boundaryHiddenBytesPerSlot(int32_t boundaryHiddenDim, trt_edgellm::DataType type)
 {
     ELLM_CHECK(boundaryHiddenDim >= 0, "Hybrid snapshot boundary hidden dimension must be non-negative");
     return checkedMultiply(
@@ -313,78 +225,44 @@ size_t HybridSnapshotStorage::boundaryHiddenBytesPerSlot(int32_t boundaryHiddenD
 void HybridSnapshotStorage::zeroRecurrent(int32_t batchSlot, cudaStream_t stream)
 {
     validateBatchSlot(batchSlot);
-    MambaCacheManager& mamba = mCacheManager.getMambaCacheManager();
-    MambaCacheManager::Config const& config = mamba.getConfig();
-    size_t const recurrentBytes = recurrentStateBytes(config);
-    size_t const convBytes = convStateBytes(config);
-    for (int32_t layer = 0; layer < mamba.numLayers(); ++layer)
+    // Zero the live batch slot in place. The snapshot pool is only a spec oracle here: it names the
+    // states and their per-slot byte sizes, while the writes land on the live slabs the resolver
+    // routes to, so a zero costs nothing when no checkpoint slots were allocated.
+    for (int32_t i = 0; i < mSnapshotStates.numStates(); ++i)
     {
+        StateSpec const& spec = mSnapshotStates.spec(i);
+        size_t const bytes = mSnapshotStates.stateBytesPerSlot(i);
         CUDA_CHECK(cudaMemsetAsync(
-            byteOffset(mamba.getRecurrentState(layer).rawPointer(), static_cast<size_t>(batchSlot) * recurrentBytes), 0,
-            recurrentBytes, stream));
-        CUDA_CHECK(cudaMemsetAsync(
-            byteOffset(mamba.getConvState(layer).rawPointer(), static_cast<size_t>(batchSlot) * convBytes), 0,
-            convBytes, stream));
+            byteOffset(mCacheManager.liveState(spec).rawPointer(), static_cast<size_t>(batchSlot) * bytes), 0, bytes,
+            stream));
     }
 }
 
 void HybridSnapshotStorage::captureRecurrent(int32_t snapshotSlot, int32_t batchSlot, cudaStream_t stream)
 {
     validateRecurrentSlots(snapshotSlot, batchSlot);
-    MambaCacheManager& mamba = mCacheManager.getMambaCacheManager();
-    MambaCacheManager::Config const& config = mamba.getConfig();
-    size_t const recurrentBytes = recurrentStateBytes(config);
-    size_t const convBytes = convStateBytes(config);
-    for (int32_t layer = 0; layer < mamba.numLayers(); ++layer)
+    for (int32_t i = 0; i < mSnapshotStates.numStates(); ++i)
     {
-        CUDA_CHECK(cudaMemcpyAsync(byteOffset(mRecurrentSnapshots[static_cast<size_t>(layer)].rawPointer(),
-                                       static_cast<size_t>(snapshotSlot) * recurrentBytes),
-            byteOffset(mamba.getRecurrentState(layer).rawPointer(), static_cast<size_t>(batchSlot) * recurrentBytes),
-            recurrentBytes, captureKind(), stream));
-        CUDA_CHECK(cudaMemcpyAsync(byteOffset(mConvSnapshots[static_cast<size_t>(layer)].rawPointer(),
-                                       static_cast<size_t>(snapshotSlot) * convBytes),
-            byteOffset(mamba.getConvState(layer).rawPointer(), static_cast<size_t>(batchSlot) * convBytes), convBytes,
-            captureKind(), stream));
-    }
-    for (size_t layer = 0; layer < mDraftRingSnapshots.size(); ++layer)
-    {
-        Tensor const& pool = mDraftCacheManager->getKVCacheManager().getCombinedKVCache(static_cast<int32_t>(layer));
-        size_t const poolBytes = static_cast<size_t>(mDraftRingSnapshots[layer].getStride(0))
-            * utils::getTypeSize(mDraftRingSnapshots[layer].getDataType());
+        StateSpec const& spec = mSnapshotStates.spec(i);
+        size_t const bytes = mSnapshotStates.stateBytesPerSlot(i);
         CUDA_CHECK(cudaMemcpyAsync(
-            byteOffset(mDraftRingSnapshots[layer].rawPointer(), static_cast<size_t>(snapshotSlot) * poolBytes),
-            pool.rawPointer(), poolBytes, captureKind(), stream));
+            byteOffset(mSnapshotStates.state(i).rawPointer(), static_cast<size_t>(snapshotSlot) * bytes),
+            byteOffset(mCacheManager.liveState(spec).rawPointer(), static_cast<size_t>(batchSlot) * bytes), bytes,
+            cudaMemcpyDeviceToDevice, stream));
     }
 }
 
 void HybridSnapshotStorage::restoreRecurrent(int32_t snapshotSlot, int32_t batchSlot, cudaStream_t stream)
 {
     validateRecurrentSlots(snapshotSlot, batchSlot);
-    MambaCacheManager& mamba = mCacheManager.getMambaCacheManager();
-    MambaCacheManager::Config const& config = mamba.getConfig();
-    size_t const recurrentBytes = recurrentStateBytes(config);
-    size_t const convBytes = convStateBytes(config);
-    for (int32_t layer = 0; layer < mamba.numLayers(); ++layer)
+    for (int32_t i = 0; i < mSnapshotStates.numStates(); ++i)
     {
+        StateSpec const& spec = mSnapshotStates.spec(i);
+        size_t const bytes = mSnapshotStates.stateBytesPerSlot(i);
         CUDA_CHECK(cudaMemcpyAsync(
-            byteOffset(mamba.getRecurrentState(layer).rawPointer(), static_cast<size_t>(batchSlot) * recurrentBytes),
-            byteOffset(mRecurrentSnapshots[static_cast<size_t>(layer)].rawPointer(),
-                static_cast<size_t>(snapshotSlot) * recurrentBytes),
-            recurrentBytes, restoreKind(), stream));
-        CUDA_CHECK(cudaMemcpyAsync(
-            byteOffset(mamba.getConvState(layer).rawPointer(), static_cast<size_t>(batchSlot) * convBytes),
-            byteOffset(
-                mConvSnapshots[static_cast<size_t>(layer)].rawPointer(), static_cast<size_t>(snapshotSlot) * convBytes),
-            convBytes, restoreKind(), stream));
-    }
-    for (size_t layer = 0; layer < mDraftRingSnapshots.size(); ++layer)
-    {
-        Tensor& pool = mDraftCacheManager->getKVCacheManager().getCombinedKVCache(static_cast<int32_t>(layer));
-        size_t const poolBytes = static_cast<size_t>(mDraftRingSnapshots[layer].getStride(0))
-            * utils::getTypeSize(mDraftRingSnapshots[layer].getDataType());
-        CUDA_CHECK(cudaMemcpyAsync(pool.rawPointer(),
-            byteOffset(mDraftRingSnapshots[layer].rawPointer(), static_cast<size_t>(snapshotSlot) * poolBytes),
-            poolBytes, restoreKind(), stream));
+            byteOffset(mCacheManager.liveState(spec).rawPointer(), static_cast<size_t>(batchSlot) * bytes),
+            byteOffset(mSnapshotStates.state(i).rawPointer(), static_cast<size_t>(snapshotSlot) * bytes), bytes,
+            cudaMemcpyDeviceToDevice, stream));
     }
 }
 
@@ -403,7 +281,7 @@ void HybridSnapshotStorage::restorePartialKv(
 void HybridSnapshotStorage::capturePartialKv(
     int32_t snapshotSlot, PageId sourceBasePage, PageId sourceDraftPage, int32_t validTokenCount, cudaStream_t stream)
 {
-    ELLM_CHECK(mDraftCacheManager != nullptr, "Hybrid MTP partial snapshot storage has no draft cache manager");
+    ELLM_CHECK(mDraftCacheManager != nullptr, "Hybrid spec partial snapshot storage has no draft cache manager");
     capturePartialKv(mCacheManager, mPartialKvSnapshots, snapshotSlot, sourceBasePage, validTokenCount, stream);
     capturePartialKv(
         *mDraftCacheManager, mDraftPartialKvSnapshots, snapshotSlot, sourceDraftPage, validTokenCount, stream);
@@ -412,7 +290,7 @@ void HybridSnapshotStorage::capturePartialKv(
 void HybridSnapshotStorage::restorePartialKv(int32_t snapshotSlot, PageId destinationBasePage,
     PageId destinationDraftPage, int32_t validTokenCount, cudaStream_t stream)
 {
-    ELLM_CHECK(mDraftCacheManager != nullptr, "Hybrid MTP partial snapshot storage has no draft cache manager");
+    ELLM_CHECK(mDraftCacheManager != nullptr, "Hybrid spec partial snapshot storage has no draft cache manager");
     restorePartialKv(mCacheManager, mPartialKvSnapshots, snapshotSlot, destinationBasePage, validTokenCount, stream);
     restorePartialKv(
         *mDraftCacheManager, mDraftPartialKvSnapshots, snapshotSlot, destinationDraftPage, validTokenCount, stream);
@@ -438,11 +316,9 @@ void HybridSnapshotStorage::capturePartialKv(HybridCacheManager& cacheManager, s
         size_t const pageOffset = static_cast<size_t>(sourcePage) * pageBytes;
         Tensor& snapshot = snapshots[static_cast<size_t>(layer)];
         CUDA_CHECK(cudaMemcpyAsync(byteOffset(snapshot.rawPointer(), snapshotBase),
-            byteOffset(kvCache.kPoolPtr(layer), pageOffset), copyBytes, captureKind(), stream));
+            byteOffset(kvCache.kPoolPtr(layer), pageOffset), copyBytes, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(byteOffset(snapshot.rawPointer(), snapshotBase + pageBytes),
-            byteOffset(kvCache.vPoolPtr(layer), static_cast<size_t>(sourcePage) * kvCache.vPageBytes(layer)),
-            kvCache.vPageBytes(layer) / static_cast<size_t>(kTOKENS_PER_PAGE) * static_cast<size_t>(validTokenCount),
-            captureKind(), stream));
+            byteOffset(kvCache.vPoolPtr(layer), pageOffset), copyBytes, cudaMemcpyDeviceToDevice, stream));
     }
 }
 
@@ -466,12 +342,9 @@ void HybridSnapshotStorage::restorePartialKv(HybridCacheManager& cacheManager, s
         size_t const pageOffset = static_cast<size_t>(destinationPage) * pageBytes;
         Tensor& snapshot = snapshots[static_cast<size_t>(layer)];
         CUDA_CHECK(cudaMemcpyAsync(byteOffset(kvCache.kPoolPtr(layer), pageOffset),
-            byteOffset(snapshot.rawPointer(), snapshotBase), copyBytes, restoreKind(), stream));
-        CUDA_CHECK(cudaMemcpyAsync(
-            byteOffset(kvCache.vPoolPtr(layer), static_cast<size_t>(destinationPage) * kvCache.vPageBytes(layer)),
-            byteOffset(snapshot.rawPointer(), snapshotBase + pageBytes),
-            kvCache.vPageBytes(layer) / static_cast<size_t>(kTOKENS_PER_PAGE) * static_cast<size_t>(validTokenCount),
-            restoreKind(), stream));
+            byteOffset(snapshot.rawPointer(), snapshotBase), copyBytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(byteOffset(kvCache.vPoolPtr(layer), pageOffset),
+            byteOffset(snapshot.rawPointer(), snapshotBase + pageBytes), copyBytes, cudaMemcpyDeviceToDevice, stream));
     }
 }
 
@@ -488,21 +361,6 @@ int32_t HybridSnapshotStorage::partialKvSlotCount() const noexcept
 int32_t HybridSnapshotStorage::boundaryHiddenDim() const noexcept
 {
     return mBoundaryHiddenDim;
-}
-
-SnapshotMemory HybridSnapshotStorage::memory() const noexcept
-{
-    return mMemory;
-}
-
-cudaMemcpyKind HybridSnapshotStorage::captureKind() const noexcept
-{
-    return mMemory == SnapshotMemory::kPinnedHost ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
-}
-
-cudaMemcpyKind HybridSnapshotStorage::restoreKind() const noexcept
-{
-    return mMemory == SnapshotMemory::kPinnedHost ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
 }
 
 void HybridSnapshotStorage::captureBoundaryHidden(
@@ -523,7 +381,7 @@ void HybridSnapshotStorage::captureBoundaryHidden(
     CUDA_CHECK(cudaMemcpyAsync(
         byteOffset(mBoundaryHiddenSnapshot.rawPointer(), static_cast<size_t>(snapshotSlot) * rowBytes),
         static_cast<std::byte const*>(sourceHiddenStates.rawPointer()) + static_cast<size_t>(physicalRow) * rowBytes,
-        rowBytes, captureKind(), stream));
+        rowBytes, cudaMemcpyDeviceToDevice, stream));
 }
 
 void HybridSnapshotStorage::restoreBoundaryHidden(
@@ -544,7 +402,7 @@ void HybridSnapshotStorage::restoreBoundaryHidden(
     CUDA_CHECK(
         cudaMemcpyAsync(byteOffset(destinationHiddenStates.rawPointer(), static_cast<size_t>(physicalRow) * rowBytes),
             byteOffset(mBoundaryHiddenSnapshot.rawPointer(), static_cast<size_t>(snapshotSlot) * rowBytes), rowBytes,
-            restoreKind(), stream));
+            cudaMemcpyDeviceToDevice, stream));
 }
 
 void HybridSnapshotStorage::validateRecurrentSlots(int32_t snapshotSlot, int32_t batchSlot) const
@@ -556,7 +414,7 @@ void HybridSnapshotStorage::validateRecurrentSlots(int32_t snapshotSlot, int32_t
 
 void HybridSnapshotStorage::validateBatchSlot(int32_t batchSlot) const
 {
-    ELLM_CHECK(batchSlot >= 0 && batchSlot < mCacheManager.getMambaCacheManager().getConfig().maxBatchSize,
+    ELLM_CHECK(batchSlot >= 0 && batchSlot < mCacheManager.getConfig().maxBatchSize,
         "Hybrid recurrent live batch slot is out of range");
 }
 
@@ -567,7 +425,7 @@ void HybridSnapshotStorage::validatePartialSlots(
         snapshotSlot >= 0 && snapshotSlot < mPartialKvSlotCount, "Hybrid partial KV snapshot slot is out of range");
     ELLM_CHECK(page >= 0 && page < cacheManager.getKVCacheManager().numPages(),
         "Hybrid partial KV physical page is out of range");
-    // Hybrid+MTP retains its boundary token in a private partial page even when the checkpoint length is page-aligned,
+    // Hybrid+spec retains its boundary token in a private partial page even when the checkpoint length is page-aligned,
     // in which case that page holds a full kTOKENS_PER_PAGE tokens; allow the inclusive upper bound.
     ELLM_CHECK(validTokenCount > 0 && validTokenCount <= kTOKENS_PER_PAGE,
         "Hybrid partial KV snapshot must contain a non-empty page");

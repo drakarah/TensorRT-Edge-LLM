@@ -40,10 +40,12 @@ for installation commands and CUDA 12/13 host-runtime guidance.
 
 | Dependency | Version | Notes |
 |---|---|---|
-| `nvidia-cutlass-dsl` | `4.8.0` | Pinned; isolate cu12 and cu13 compiler backends by environment |
+| `nvidia-cutlass-dsl` | `4.8.0` | Pinned public release; isolate cu12 and cu13 compiler backends by environment |
 | `cupy-cuda12x` | `12.3.0` | CUDA 12 build host |
 | `cupy-cuda13x` | `14.2.0` | CUDA 13 build host |
-| `cuda-python` | matches the build host | Required by every group's AOT export |
+
+`nvidia-cutlass-dsl` installs its CUDA driver bindings; do not install those
+bindings separately.
 
 ## Common Commands
 
@@ -98,7 +100,9 @@ cutedsl_x86_64_sm_120_cuda13.tar.gz
 cutedsl_x86_64_sm_120_cuda12.tar.gz
 cutedsl_aarch64_sm_87_cuda13.tar.gz
 cutedsl_aarch64_sm_90_cuda13.tar.gz
+cutedsl_aarch64_sm_100_cuda13.tar.gz
 cutedsl_aarch64_sm_101_cuda12.tar.gz
+cutedsl_aarch64_sm_103_cuda13.tar.gz
 cutedsl_aarch64_sm_110_cuda13.tar.gz
 cutedsl_aarch64_sm_110_sm_120_cuda13.tar.gz
 cutedsl_aarch64_sm_121_cuda12.tar.gz
@@ -197,8 +201,7 @@ python -m pip install --upgrade pip wheel
 export CUTE_DSL_VERSION=4.8.0
 python -m pip install \
   "nvidia-cutlass-dsl[cu13]==${CUTE_DSL_VERSION}" \
-  cupy-cuda13x==14.2.0 \
-  cuda-python
+  cupy-cuda13x==14.2.0
 
 python kernelSrcs/build_cutedsl.py \
   --kernels fmha \
@@ -228,6 +231,29 @@ Use incremental rebuilds only for the developer inner loop. If variants are
 removed or renamed, or if an artifact will be published for CI/release, perform
 a clean full-matrix rebuild so stale archive members cannot be retained.
 
+### TensorRT-RTX on Windows ARM64
+
+Use a separate virtual environment with CUDA 13 and the Visual Studio ARM64
+tools for Windows ARM64 (WoA) artifacts. This target requires the public
+CuTe DSL development package `4.9.0.dev1`:
+
+```powershell
+python -m venv .venv-cutedsl-rtx-woa
+.venv-cutedsl-rtx-woa\Scripts\Activate.ps1
+python -m pip install "nvidia-cutlass-dsl[cu13]==4.9.0.dev1" cupy-cuda13x==14.2.0
+cmake -E env CUTE_DSL_VERSION=4.9.0.dev1 python kernelSrcs/build_cutedsl.py --gpu_arch sm_121 --arch aarch64 --cuda-version 13 --output_dir cpp/kernels/cuteDSLArtifact/rtx --clean
+```
+
+RTX Spark uses SM121; the generator selects the `sm_121a` compile target.
+For CMake builds, use `CMAKE_CUDA_ARCHITECTURES=121a` if specifying the
+architecture explicitly. Generated artifacts go under
+`cpp/kernels/cuteDSLArtifact/rtx/windows/aarch64/<artifact_tag>/`.
+CMake uses `IS_TRT_RTX` from `FindTensorRT.cmake` and the Windows ARM64 target
+to select this directory. If artifacts are missing, its diagnostic supplies
+the generation command with the `CUTE_DSL_VERSION` override and output root
+shown above. Other targets retain their existing compiler pin and
+artifact directories. WoA runtime wheels are available for CPython 3.11–3.14.
+
 ## Script Options
 
 | Flag | Default | Description |
@@ -244,19 +270,17 @@ a clean full-matrix rebuild so stale archive members cannot be retained.
 
 ## CMake Integration
 
-Enable one or more groups with `ENABLE_CUTE_DSL`:
+Standard TensorRT Edge-LLM builds enable every kernel group:
 
 ```bash
-cmake .. -DENABLE_CUTE_DSL=fmha
-cmake .. -DENABLE_CUTE_DSL=gdn
-cmake .. -DENABLE_CUTE_DSL=gemm
-cmake .. -DENABLE_CUTE_DSL="fmha;gdn;gemm"
+cmake -S . -B build -DENABLE_CUTE_DSL=ALL
 ```
 
-`ENABLE_CUTE_DSL` defaults to `fmha`, the Context/ViT attention kernels. On
-SM100/SM101/SM110 the same family also activates the optimized Blackwell
-kernels when its variants are present. Every selection implicitly includes
-`fmha`, because the attention runner is compiled unconditionally.
+`ENABLE_CUTE_DSL` defaults to `ALL`. This keeps the installed runtime capable
+of loading every model component supported on the target architecture. Narrow
+group selections remain useful for kernel development builds. Every selection
+implicitly includes `fmha`, because the attention runner is compiled
+unconditionally.
 
 `cmake/CuteDsl.cmake` then:
 
@@ -287,7 +311,7 @@ cmake .. -DENABLE_CUTE_DSL=gemm -DCUTE_DSL_ARTIFACT_TAG=sm_110
 cmake .. -DENABLE_CUTE_DSL=gemm -DCUTE_DSL_ARTIFACT_TAG=sm_121
 ```
 
-`EMBEDDED_TARGET=gb10`, `auto-thor`, `jetson-thor`, `igx-thor`, and
+`EMBEDDED_TARGET=gb10`, `gb200`, `gb300`, `auto-thor`, `jetson-thor`, `igx-thor`, and
 `jetson-orin` map to a default artifact tag. `igx-thor` requires CUDA 13 or
 newer and selects `sm_110_sm_120`. Its generated dispatcher selects an
 architecture-qualified kernel entry point from the process's CUDA device and
@@ -314,14 +338,12 @@ tarball in a CI job or Docker build).
 Example cross build + CMake configure for Thor:
 
 ```bash
-python kernelSrcs/build_cutedsl.py --kernels fmha --gpu_arch sm_110 --arch aarch64
+python kernelSrcs/build_cutedsl.py --kernels ALL --gpu_arch sm_110 --arch aarch64
 
-cmake .. \
+cmake -S . -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DTRT_PACKAGE_DIR=/usr \
-    -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64_linux_toolchain.cmake \
-    -DEMBEDDED_TARGET=auto-thor \
-    -DENABLE_CUTE_DSL=fmha
+    -DEMBEDDED_TARGET=auto-thor
 ```
 
 ## Group-Specific Details

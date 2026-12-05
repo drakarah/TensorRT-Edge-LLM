@@ -18,17 +18,99 @@
 #include "tokenEncoder.h"
 #include "common/inputLimits.h"
 #include "tokenizerUtils.h"
-#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <limits>
+#include <queue>
 #include <stdexcept>
-#include <string_view>
 
 namespace trt_edgellm
 {
 namespace tokenizer
 {
+
+namespace
+{
+
+template <typename PairRank>
+void mergePiece(std::string const& piece, std::vector<std::pair<int, Rank>>& parts, PairRank const& pairRank)
+{
+    struct Link
+    {
+        int previous;
+        int next;
+        uint32_t generation{0};
+    };
+    struct Candidate
+    {
+        Rank rank;
+        int left;
+        int right;
+        uint32_t generation;
+    };
+    auto const lowerPriority = [](Candidate const& left, Candidate const& right) {
+        // Original offsets retain live-span order, including after merges.
+        return left.rank > right.rank || (left.rank == right.rank && left.left > right.left);
+    };
+    int const end = static_cast<int>(parts.size() - 1);
+    auto const maxRank = std::numeric_limits<Rank>::max();
+    std::vector<Link> links(parts.size());
+    std::vector<Candidate> initial;
+    initial.reserve(parts.size());
+    for (int i = 0; i <= end; ++i)
+    {
+        links[i] = {i - 1, i == end ? -1 : i + 1, 0};
+        if (parts[i].second != maxRank)
+        {
+            initial.push_back({parts[i].second, i, i + 1, 0});
+        }
+    }
+    std::priority_queue<Candidate, std::vector<Candidate>, decltype(lowerPriority)> pending(
+        lowerPriority, std::move(initial));
+    auto const refresh = [&](int left) {
+        auto& link = links[left];
+        ++link.generation;
+        int const right = link.next;
+        if (right == end)
+        {
+            return;
+        }
+        int const following = links[right].next;
+        auto const rank = pairRank(piece.substr(parts[left].first, parts[right].first - parts[left].first),
+            piece.substr(parts[right].first, parts[following].first - parts[right].first));
+        if (rank != maxRank)
+        {
+            pending.push({rank, left, right, link.generation});
+        }
+    };
+    while (!pending.empty())
+    {
+        auto const candidate = pending.top();
+        pending.pop();
+        auto& left = links[candidate.left];
+        // A neighboring merge can invalidate a rank without changing its endpoints.
+        if (left.next != candidate.right || left.generation != candidate.generation)
+        {
+            continue;
+        }
+        left.next = links[candidate.right].next;
+        links[left.next].previous = candidate.left;
+        links[candidate.right].next = -1;
+        refresh(candidate.left);
+        if (left.previous >= 0)
+        {
+            refresh(left.previous);
+        }
+    }
+    size_t output = 0;
+    for (int i = 0; i >= 0; i = links[i].next)
+    {
+        parts[output++] = parts[i];
+    }
+    parts.resize(output);
+}
+
+} // namespace
 
 // Size limits for token encoder processing
 constexpr size_t LARGE_PIECE_WARNING_BYTES = 65536; // 64KB warning threshold
@@ -178,41 +260,49 @@ std::string TokenEncoder::getRankToken(Rank rank) const
     return ""; // Rank not found
 }
 
-void TokenEncoder::bytePairEncode(std::string const& pieceStr, std::vector<Rank>& output) const
+void TokenEncoder::bytePairEncode(std::string const& piece, std::vector<Rank>& output) const
 {
-    std::string_view const piece(pieceStr);
     if (piece.empty())
     {
         return;
     }
 
     // Check if the piece is already in vocabulary
-    auto it = mEncoder.find(pieceStr);
+    auto it = mEncoder.find(piece);
     if (it != mEncoder.end())
     {
         output.emplace_back(it->second);
         return;
     }
 
+    // Initialize parts vector with (start_position, rank) pairs
+    // "rank" here is used as merge priority — either vocab rank (tiktoken-style)
+    // or explicit merge priority from the merges list (SentencePiece-style).
+    std::vector<std::pair<int, Rank>> parts;
+    parts.reserve(piece.size() + 1);
+
     auto const MAX_RANK = std::numeric_limits<Rank>::max();
+    bool hasMerge = false;
 
     // Helper: get the merge priority for a pair of adjacent substrings.
     // When mUseMergePriorities is true, look up using null-byte separated key (left + '\0' + right)
     // to avoid ambiguity when different (left, right) splits produce the same concatenation.
     // Otherwise fall back to vocabulary rank lookup on the concatenated string (tiktoken-style).
-    std::string key;
-    auto getPairPriority = [&](std::string_view left, std::string_view right) -> Rank {
-        key.assign(left);
+    auto getPairPriority = [&](std::string const& left, std::string const& right) -> Rank {
         if (mUseMergePriorities)
         {
+            std::string key = left;
             key += '\0';
             key += right;
             auto mergeIt = mMergePriorities.find(key);
             return (mergeIt != mMergePriorities.end()) ? mergeIt->second : MAX_RANK;
         }
-        key += right;
-        auto vocabIt = mEncoder.find(key);
-        return (vocabIt != mEncoder.end()) ? vocabIt->second : MAX_RANK;
+        else
+        {
+            std::string merged = left + right;
+            auto vocabIt = mEncoder.find(merged);
+            return (vocabIt != mEncoder.end()) ? vocabIt->second : MAX_RANK;
+        }
     };
 
     // Build character boundary positions.
@@ -247,93 +337,40 @@ void TokenEncoder::bytePairEncode(std::string const& pieceStr, std::vector<Rank>
     }
 
     // Initialize with bigram priorities (pairs of adjacent characters/bytes)
-    int32_t const numChars = static_cast<int32_t>(charPositions.size()) - 1; // number of initial units
+    size_t numChars = charPositions.size() - 1; // number of initial units
     if (numChars <= 1)
     {
         // Single character or empty piece: no merges possible, push raw token lookup.
-        auto it = mEncoder.find(pieceStr);
+        auto it = mEncoder.find(piece);
         if (it != mEncoder.end())
         {
             output.push_back(it->second);
         }
         return;
     }
+    for (size_t i = 0; i < numChars - 1; ++i)
+    {
+        std::string left(piece.begin() + charPositions[i], piece.begin() + charPositions[i + 1]);
+        std::string right(piece.begin() + charPositions[i + 1], piece.begin() + charPositions[i + 2]);
+        Rank rank = getPairPriority(left, right);
 
-    // Merge with a min-heap of candidate pairs over a linked list of symbols: O(n log n) in the
-    // piece length. SentencePiece-style tokenizers (Gemma) normalize spaces away before the
-    // pre-tokenizer, so a piece can be a whole prompt segment of thousands of characters. Pairs are
-    // ordered by (priority, start offset): the lowest priority merges first and, among equal
-    // priorities, the leftmost, as in the reference algorithm.
-    struct Symbol
-    {
-        int32_t start;
-        int32_t end;
-        int32_t prev;
-        int32_t next;
-    };
-    std::vector<Symbol> symbols(static_cast<size_t>(numChars));
-    for (int32_t i = 0; i < numChars; ++i)
-    {
-        symbols[i] = Symbol{charPositions[i], charPositions[i + 1], i - 1, i + 1 < numChars ? i + 1 : -1};
+        hasMerge |= rank != MAX_RANK;
+        parts.emplace_back(charPositions[i], rank);
     }
-    struct Candidate
+
+    // Add sentinel values
+    parts.emplace_back(charPositions[numChars - 1], MAX_RANK);
+    parts.emplace_back(charPositions[numChars], MAX_RANK);
+
+    if (hasMerge)
     {
-        Rank rank;
-        int32_t start;
-        int32_t left;
-        int32_t leftEnd;
-        int32_t rightEnd;
-    };
-    auto const later = [](Candidate const& a, Candidate const& b) {
-        return a.rank != b.rank ? a.rank > b.rank : a.start > b.start;
-    };
-    std::vector<Candidate> heap;
-    heap.reserve(static_cast<size_t>(numChars) * 2);
-    auto const pushPair = [&](int32_t left) {
-        if (left < 0 || symbols[left].next < 0)
-        {
-            return;
-        }
-        Symbol const& l = symbols[left];
-        Symbol const& r = symbols[l.next];
-        Rank const rank = getPairPriority(piece.substr(l.start, l.end - l.start), piece.substr(r.start, r.end - r.start));
-        if (rank != MAX_RANK)
-        {
-            heap.push_back(Candidate{rank, l.start, left, l.end, r.end});
-            std::push_heap(heap.begin(), heap.end(), later);
-        }
-    };
-    for (int32_t i = 0; i + 1 < numChars; ++i)
-    {
-        pushPair(i);
-    }
-    while (!heap.empty())
-    {
-        std::pop_heap(heap.begin(), heap.end(), later);
-        Candidate const c = heap.back();
-        heap.pop_back();
-        Symbol& left = symbols[c.left];
-        // Stale entry: the left symbol was merged away or either side changed since it was pushed.
-        if (left.start < 0 || left.next < 0 || left.end != c.leftEnd || symbols[left.next].end != c.rightEnd)
-        {
-            continue;
-        }
-        Symbol& right = symbols[left.next];
-        left.end = right.end;
-        left.next = right.next;
-        if (left.next >= 0)
-        {
-            symbols[left.next].prev = c.left;
-        }
-        right.start = -1;
-        pushPair(left.prev);
-        pushPair(c.left);
+        mergePiece(piece, parts, getPairPriority);
     }
 
     // Collect final tokens
-    for (int32_t i = 0; i >= 0; i = symbols[i].next)
+    for (size_t i = 0; i < parts.size() - 1; ++i)
     {
-        std::string token(piece.begin() + symbols[i].start, piece.begin() + symbols[i].end);
+        std::string token(piece.begin() + parts[i].first, piece.begin() + parts[i + 1].first);
         auto tokenIt = mEncoder.find(token);
         if (tokenIt != mEncoder.end())
         {

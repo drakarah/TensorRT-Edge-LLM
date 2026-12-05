@@ -44,12 +44,15 @@ from .models.diffusion_gemma import DiffusionGemmaBackbone
 from .models.gemma4.modeling_gemma4_text import Gemma4ForCausalLM
 from .models.flint.modeling_flint import FlintForCausalLM
 from .models.minicpm5.modeling_minicpm5 import MiniCPM5ForCausalLM
+from .models.lfm2 import Lfm2ForCausalLM
+from .models.lfm3 import Lfm3ForCausalLM
 from .models.muse_glimmer.modeling_muse_glimmer_text import \
     MuseGlimmerForCausalLM
 from .models.nemotron_h.modeling_nemotron_h import NemotronHCausalLM
+from .models.nemotron_h.modeling_nemotron_h_puzzle import \
+    NemotronHPuzzleCausalLM
 from .models.qwen3_5.modeling_qwen3_5_text import Qwen3_5CausalLM
 from .models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeCausalLM
-from .models.qwen4.modeling_qwen4 import Qwen4CausalLM
 from .models.qwen3_asr.modeling_qwen3_asr_text import Qwen3ASRLanguageModel
 from .models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeCausalLM
 from .models.qwen3_omni.modeling_qwen3_omni_moe_talker import \
@@ -63,6 +66,7 @@ from .models.qwen3_omni_next.modeling_qwen3_omni_next_moe_text import \
     Qwen3OmniNextMoeLanguageModel
 from .models.qwen3_omni_next.modeling_qwen3_omni_next_text import \
     Qwen3OmniNextLanguageModel
+from .models.qwen4_exp.modeling_qwen4_exp_text import Qwen4ExpCausalLM
 from .onnx.export import export_onnx
 
 
@@ -88,6 +92,11 @@ register_model("nemotron_h", NemotronHCausalLM, standard_attention_scale)
 register_model("flint", FlintForCausalLM, standard_attention_scale)
 # MiniCPM5-15B-A2.5B gated-attention sparse MoE (weights via tools/minicpm5/awq_to_mlx.py).
 register_model("minicpm5_moe", MiniCPM5ForCausalLM, standard_attention_scale)
+register_model("lfm2", Lfm2ForCausalLM, standard_attention_scale)
+register_model("lfm3", Lfm3ForCausalLM, standard_attention_scale)
+register_model("lfm3_vl", Lfm3ForCausalLM, standard_attention_scale)
+register_model("nemotron_h_puzzle", NemotronHPuzzleCausalLM,
+               standard_attention_scale)
 # Muse-Glimmer dense text decoder.
 # attention_scaling (qk_scale_factor/sqrt(head_dim)) is resolved in
 # ModelConfig.from_pretrained, so a standard default scale is fine here.
@@ -107,7 +116,6 @@ register_model("qwen3_5_moe_text", Qwen3_5MoeCausalLM,
 register_model("qwen3_5_moe", Qwen3_5MoeCausalLM, standard_attention_scale)
 register_model("qwen3_moe", Qwen3MoeCausalLM, standard_attention_scale)
 # Qwen4-35B-A3B: hybrid GDN/attention MoE with hyper-connections and the n-gram PLE.
-register_model("qwen4_moe_text", Qwen4CausalLM, standard_attention_scale)
 register_model("NemotronH_Nano_VL_V2", NemotronHCausalLM,
                standard_attention_scale)
 register_model("NemotronH_Nano_Omni_Reasoning_V3", NemotronHCausalLM,
@@ -138,6 +146,7 @@ register_model("qwen3_omni_next_talker_text", Qwen3OmniNextMoeTalkerCausalLM,
 register_model("qwen3_asr", Qwen3ASRLanguageModel, standard_attention_scale)
 register_model("qwen3_asr_thinker", Qwen3ASRLanguageModel,
                standard_attention_scale)
+register_model("qwen4_exp_text", Qwen4ExpCausalLM, standard_attention_scale)
 
 __all__ = [
     "__version__",

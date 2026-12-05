@@ -17,10 +17,9 @@
 
 #pragma once
 
-#include "runtime/state/contextCache/blockIndex.h"
+#include "runtime/state/contextCache/blockTree.h"
 #include "runtime/state/contextCache/cacheRecord.h"
 #include "runtime/state/contextCache/evictionPlanner.h"
-#include "runtime/state/contextCache/hostKvIndex.h"
 #include "runtime/state/contextCache/resourcePools.h"
 #include "runtime/state/contextCache/reusePlan.h"
 #include "runtime/state/contextCache/specStatePlan.h"
@@ -28,7 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace trt_edgellm
@@ -71,6 +70,7 @@ private:
 
     //! Acquisition provenance retained while the request executes so publication can validate the produced prefix.
     ReusePlanMode mMode{ReusePlanMode::kVanilla};
+    bool mPublishable{true};
     std::vector<BlockHash> mMatchedBlockHashes;
 
     //! Every remaining active reference owned by this lease and released by release() or destruction.
@@ -83,6 +83,8 @@ private:
     bool mHybridHasAttention{false};
     std::optional<int32_t> mRecurrentSnapshotBinding;
     std::optional<int32_t> mPartialKvSnapshotBinding;
+    //! Admission seed transferred once to BoundedSwaKVPageManager; ResourceIds remain lease-owned.
+    std::optional<SwaKVCacheState> mSwaState;
 };
 
 //! Outcome of planning and acquiring one request.
@@ -111,10 +113,20 @@ enum class PublishStatus : uint8_t
 
 struct PublishRequest
 {
+    PublishRequest(std::vector<BlockHash> hashes, int32_t stateLength,
+        std::optional<SwaWindowState> settledSwaState = std::nullopt)
+        : fullBlockHashes(std::move(hashes))
+        , residentStateLength(stateLength)
+        , swaWindowState(std::move(settledSwaState))
+    {
+    }
+
     std::vector<BlockHash> fullBlockHashes;
     //! Greatest logical prefix ready for publication. For speculative leases, both base and draft state must be
     //! materialized through this boundary.
     int32_t residentStateLength{};
+    //! Settled state supplied by BoundedSwaKVPageManager after the execution completion point.
+    std::optional<SwaWindowState> swaWindowState;
 };
 
 //! Detailed publication outcome describing the record path selected at commit time.
@@ -151,15 +163,7 @@ struct ContextCacheManagerMetrics
     uint64_t reclaimedDraftKvPages{};
     uint64_t reclaimedRecurrentSnapshots{};
     uint64_t reclaimedPartialKvSnapshots{};
-    //! Records whose base pages moved to host slots instead of being dropped.
-    uint64_t demotedRecords{};
-    //! Demoted records dropped to make room for a newer demotion.
-    uint64_t hostEvictedRecords{};
-    //! Demoted records whose pages were copied back because a request matched them, and the pages that needed a copy.
-    uint64_t promotedRecords{};
-    uint64_t restoredPages{};
-    //! Records dropped because a newer record of the same block chain made them redundant.
-    uint64_t supersededRecords{};
+    uint64_t reclaimedSwaKvPages{};
 };
 
 //! Host orchestrator for the complete context-cache lifecycle under an externally serialized single-writer contract.
@@ -172,13 +176,24 @@ struct ContextCacheManagerMetrics
 //! The lifecycle is acquire -> model execution -> publish or release. Each acquire method plans and pins the selected
 //! hit as one serialized manager operation before eviction and request-private allocation. Publication atomically
 //! adds cache ownership, canonical base-block mappings, and one complete record. ResourcePools owns capacity/refcounts,
-//! BaseBlockIndex owns canonical base lookup, SpecStateIndex owns coherent spec-state lookup, CacheRecordStore owns
-//! endpoints/LRU, and EvictionPlanner selects record victims without mutation.
+//! BlockTree owns canonical base lookup and is the single recency authority: its monotonic access clock orders both
+//! tree-leaf eviction and record eviction, so a base-page hit alone refreshes its owning record's priority.
+//! SpecStateIndex owns coherent spec-state lookup, CacheRecordStore owns endpoints and derives eviction order from the
+//! tree clock, and EvictionPlanner selects victims without mutation.
 class ContextCacheManager
 {
 public:
     ContextCacheManager(int32_t pageSize, ResourceDemand capacities, int32_t maxRecords,
-        std::optional<SpecReuseContract> specReuseContract = std::nullopt);
+        std::optional<SpecReuseContract> specReuseContract = std::nullopt,
+        std::optional<SwaCacheConfig> swaConfig = std::nullopt);
+
+    ReusePlan planVanilla(std::vector<BlockHash> const& inputFullBlockHashes, int32_t inputTokenCount,
+        ContextCacheLookupPolicy lookupPolicy = ContextCacheLookupPolicy::kUseCache) const;
+    //! Plan one coherent base/SWA/draft prefix without acquiring any resources.
+    ReusePlan planSpec(std::vector<BlockHash> const& inputFullBlockHashes, int32_t inputTokenCount,
+        ContextCacheLookupPolicy lookupPolicy = ContextCacheLookupPolicy::kUseCache) const;
+    //! Project settled physical history to a canonical immutable endpoint; missing replay history is not an error.
+    std::optional<SwaWindowState> projectSwaWindow(SwaWindowState const& source, int32_t endpoint) const;
 
     AcquireResult acquireVanilla(std::vector<BlockHash> const& inputFullBlockHashes, int32_t inputTokenCount,
         ContextCacheLookupPolicy lookupPolicy = ContextCacheLookupPolicy::kUseCache);
@@ -201,6 +216,15 @@ public:
     //! Reserve unpublished hybrid snapshot storage. Failure is retention pressure and leaves the lease unchanged.
     std::optional<HybridSnapshotReservation> reserveHybridSnapshots(
         CacheRequestLease& lease, bool needsPartialKvSnapshot);
+    //! Retain existing base pages for a read-only consumer. The returned lease cannot publish or allocate pages.
+    CacheRequestLease retainBasePages(std::vector<PageId> const& pages);
+    //! Transfer the seeded bounded-SWA state to its execution owner. Page references remain owned by the lease.
+    std::optional<SwaKVCacheState> takeSwaState(CacheRequestLease& lease);
+    //! True when a retained page is shared through cache or another active request and must not be overwritten.
+    bool isExternallyOwnedSwaPage(CacheRequestLease const& lease, PageId page) const;
+    //! Replace one retired shared SWA page with a private reservation owned by the same lease. Failure is fatal to the
+    //! request because the retired page has already been released; callers must tear down the lease without retrying.
+    PageId replaceSwaPage(CacheRequestLease& lease, PageId page);
     //! Release hit-snapshot active pins after the stream-ordered restore has completed.
     void releaseRestoredHybridSnapshots(CacheRequestLease& lease);
     //! Release producer ownership after capture is terminal and publication has committed.
@@ -217,42 +241,8 @@ public:
     //! boundary trimming) before committing it to lease allocation.
     AcquireResult acquire(ReusePlan plan);
 
-    //! Allocate base KV pages lowest-ID-first and only below @p pages, for a pool whose backing memory is mapped on
-    //! demand. The first call switches the pool (nothing may be allocated yet); later calls move the limit, which must
-    //! stay above every allocated page.
-    void limitBasePages(int32_t pages);
-    //! One past the highest base page held by an active request or a retained record.
-    int32_t baseHighWater() const noexcept;
-    //! The same for the draft KV pool of a speculative deployment (its pages are leased and retained with the base ones).
-    void limitDraftPages(int32_t pages);
-    int32_t draftHighWater() const noexcept;
-    //! Evict records that hold a base page at or above @p pages, least recently used first, until none is held. Records
-    //! below the target and the @p protectMostRecent most recently used records are kept, so the high water can stay above
-    //! the target. Between requests only. Returns the number of evicted records.
-    size_t evictToBaseHighWater(int32_t pages, size_t protectMostRecent = 0);
-
-    //! Keep the base pages of evicted hybrid records in @p slotCount host slots instead of dropping them. A record is
-    //! demoted only when it has at least @p minBlocks full blocks, a recurrent snapshot and no speculative state; it keeps
-    //! its snapshot slots. Off until called. Must be called at most once.
-    void enableHostTier(int32_t slotCount, int32_t minBlocks);
-    bool hostTierEnabled() const noexcept;
-    //! Restore the demoted record that the longest matching checkpoint candidate of a request names, queueing the
-    //! host-to-device copies (see takeHostTransfers). Does nothing when that candidate is resident or no candidate
-    //! names a record, and leaves the record demoted when no pages can be freed for it.
-    void restoreForRequest(std::vector<HybridCheckpointCandidate> const& candidates,
-        std::vector<BlockHash> const& inputFullBlockHashes, int32_t inputTokenCount);
-    //! Copies the host tier needs since the last call, in the order they must run: demotions copy a page out before its
-    //! slot or page is reused, restores copy a page back before the request reads it. The runtime must enqueue them in
-    //! order on the stream that writes the KV pool, before any kernel that may touch those pages.
-    std::vector<HostKvTransfer> takeHostTransfers();
-    HostKvIndex const* hostIndex() const noexcept;
-
-    //! Keep only the @p keep longest older hybrid records whose blocks are a prefix of a newly published record; drop the
-    //! rest, which frees their snapshot slots. Negative (the default) keeps every record. Applies to later publications.
-    void setSupersededRecordsKept(int32_t keep);
-
     ResourcePools const& pools() const noexcept;
-    BaseBlockIndex const& baseIndex() const noexcept;
+    BlockTree const& baseIndex() const noexcept;
     SpecStateIndex const& specIndex() const noexcept;
     CacheRecordStore const& records() const noexcept;
     ContextCacheManagerMetrics const& metrics() const noexcept;
@@ -265,33 +255,20 @@ private:
     void releaseLease(CacheRequestLease& lease) noexcept;
     bool growPages(CacheRequestLease& lease, ResourceDemand const& demand);
     PublishResult commitPreparedPublication(PreparedPublication publication);
-    //! Demote the record when the host tier can take it, otherwise drop it.
-    void evictRecord(RecordId id, bool allowDemote = true);
-    void dropRecord(RecordId id);
-    bool tryDemoteRecord(RecordId id);
-    bool promoteRecord(RecordId id);
-    void releaseBasePages(std::vector<PageId> const& pages);
-    void releaseHostUser(CacheRecordKey const& hostKey, RecordId id);
-    void applyEviction(EvictionPlan const& plan, ResourceDemand const& demand);
-    void dropSupersededRecords(RecordId published);
+    void evictRecord(RecordId id);
+    void applyTreeEviction(TreeEvictionPlan const& plan, std::vector<PageId> const& excludePages,
+        std::optional<RecordId> protectedRecord = std::nullopt);
     void releaseLeaseResource(CacheRequestLease& lease, ResourceId resource);
 
     int32_t mPageSize{};
+    std::optional<SwaCacheConfig> mSwaConfig;
+    int32_t mSwaPrivatePageLimit{};
     ResourcePools mPools;
-    bool mBasePagesLowestFirst{false};
-    bool mDraftPagesLowestFirst{false};
-    BaseBlockIndex mBaseIndex;
+    BlockTree mBaseIndex;
     SpecStateIndex mSpecIndex;
     std::optional<SpecReuseContract> mSpecReuseContract;
     CacheRecordStore mRecords;
     ContextCacheManagerMetrics mMetrics;
-
-    std::optional<HostKvIndex> mHost;
-    int32_t mHostMinBlocks{1};
-    //! Demoted records per host entry; records with the same block chain and different tails share one entry.
-    std::unordered_map<CacheRecordKey, std::vector<RecordId>> mHostUsers;
-    std::vector<HostKvTransfer> mPendingTransfers;
-    int32_t mSupersededKept{-1};
 };
 
 } // namespace rt

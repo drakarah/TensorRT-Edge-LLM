@@ -20,12 +20,16 @@ Weights are loaded only via :func:`loader.load_weights`.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
 import os
+import re
 import shutil
 from typing import TYPE_CHECKING, Any, Dict, Tuple
+
+from .model_types import canonical_config
 
 if TYPE_CHECKING:
     from ..models.default.modeling_default import CausalLM
@@ -34,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "RUNTIME_TOKENIZER_FILENAMES",
+    "validate_external_speculative_target",
     "normalize_rope_scaling_for_runtime",
     "rotary_dim_for_runtime",
     "load_checkpoint_config_dicts",
@@ -48,6 +53,21 @@ RUNTIME_TOKENIZER_FILENAMES: Tuple[str, ...] = (
     "tokenizer.model",
     "special_tokens_map.json",
 )
+
+
+def validate_external_speculative_target(config: Dict[str, Any],
+                                         *,
+                                         mode: str = "") -> None:
+    """Reject unsupported external speculative verifier architectures."""
+    model_type = str(config.get("model_type", "")).lower()
+    if model_type == "nemotron_h" and mode in ("dflash", "dspark",
+                                               "dspark_onnx"):
+        return
+    if model_type == "nemotron_h_puzzle" and mode == "lilicorr":
+        return
+    if model_type.startswith("nemotron"):
+        raise ValueError(
+            "Nemotron external speculative decoding is not supported")
 
 
 def normalize_rope_scaling_for_runtime(rope_scaling: Any) -> Any:
@@ -207,6 +227,15 @@ def _promote_alpamayo_llm_config(root: Dict[str, Any]) -> Dict[str, Any]:
     return llm
 
 
+# TODO: remove together with the pruning in load_checkpoint_config_dicts once
+# dense Qwen4 ships its own HF config class (no MoE defaults left to strip).
+_MOE_COUNT_KEYS = ("num_experts", "num_local_experts", "n_routed_experts",
+                   "moe_num_experts")
+_MOE_SIZING_KEYS = _MOE_COUNT_KEYS + (
+    "num_experts_per_tok", "moe_intermediate_size",
+    "shared_expert_intermediate_size", "decoder_sparse_step")
+
+
 def load_checkpoint_config_dicts(
         model_dir: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Return ``(root_dict, llm_dict)`` from the checkpoint config.
@@ -236,12 +265,34 @@ def load_checkpoint_config_dicts(
                 raw = json.load(_f)
         except (OSError, ImportError, ValueError):
             pass
+    source_raw = raw
+    raw = canonical_config(raw)
 
     try:
-        config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
-        root = config.to_dict()
-    except (ValueError, OSError) as exc:
+        if raw.get("model_type") == "lfm3_vl":
+            # The bundled provider config requires a newer Transformers version.
+            config = root = copy.deepcopy(raw)
+        elif raw is not source_raw:
+            # Transformers may not know the checkpoint's own model type.
+            config = AutoConfig.for_model(**copy.deepcopy(raw))
+            root = config.to_dict()
+        else:
+            # local_files_only stops transformers from writing Hub-cache
+            # bookkeeping into model_dir/.cache, which fails on a
+            # read-only or NFS-mounted checkpoint.
+            config = AutoConfig.from_pretrained(
+                model_dir,
+                trust_remote_code=True,
+                local_files_only=os.path.isdir(model_dir))
+            root = config.to_dict()
+    except (ValueError, OSError, AttributeError, KeyError) as exc:
+        # Transformers 5.17 expects RoPE for LFM3 convolution layers too.
+        if isinstance(exc, KeyError) and not (raw.get("model_type") == "lfm3"
+                                              and exc.args == ("conv", )):
+            raise
         # Unknown / not-yet-registered model type — fall back to raw JSON.
+        # transformers' RoPE validation raises AttributeError for DeepSpec
+        # Gemma4 drafts that mix scalar and per-layer-type rope_parameters.
         logger.warning(
             "AutoConfig.from_pretrained failed for %s (%s); "
             "falling back to raw config.json.",
@@ -251,10 +302,65 @@ def load_checkpoint_config_dicts(
         root = raw
         config = root
 
+    speculator_type = raw.get("speculators_model_type")
+    transformer_layer_config = raw.get("transformer_layer_config")
+    if (speculator_type in ("eagle3", "dflash", "dspark", "peagle")
+            and isinstance(transformer_layer_config, dict)):
+        # Speculators checkpoints keep the decoder architecture in a dedicated
+        # sub-config and the algorithm contract at the root.
+        root = raw
+        llm = dict(transformer_layer_config)
+        for key, value in raw.items():
+            if key not in llm and value is not None:
+                llm[key] = value
+
+        if speculator_type in ("eagle3", "peagle"):
+            target_layers = raw.get("eagle_aux_hidden_state_layer_ids")
+            if target_layers:
+                llm["target_layer_ids"] = list(target_layers)
+        elif speculator_type == "dflash":
+            aux_layers = [
+                int(layer)
+                for layer in raw.get("aux_hidden_state_layer_ids") or []
+            ]
+            if any(layer <= 0 for layer in aux_layers):
+                raise ValueError(
+                    "DFlash auxiliary hidden-state layer IDs must be positive")
+            dflash_config = {
+                "target_layer_ids": [layer - 1 for layer in aux_layers],
+                "block_size": raw.get("block_size", 8),
+            }
+            if raw.get("mask_token_id") is not None:
+                dflash_config["mask_token_id"] = raw["mask_token_id"]
+            llm["dflash_config"] = dflash_config
+        else:
+            aux_layers = [
+                int(layer)
+                for layer in raw.get("aux_hidden_state_layer_ids") or []
+            ]
+            if any(layer <= 0 for layer in aux_layers):
+                raise ValueError(
+                    "DSpark auxiliary hidden-state layer IDs must be positive")
+            dspark_config = {
+                "target_layer_ids": [layer - 1 for layer in aux_layers],
+                "block_size":
+                raw.get("block_size", 8),
+                "enable_confidence_head":
+                raw.get("enable_confidence_head", False),
+                "confidence_head_with_markov":
+                raw.get("confidence_head_with_markov", False),
+                "markov_head_type":
+                raw.get("markov_head_type", ""),
+                "markov_rank":
+                raw.get("markov_rank", 0),
+            }
+            if raw.get("mask_token_id") is not None:
+                dspark_config["mask_token_id"] = raw["mask_token_id"]
+            llm["dspark_config"] = dspark_config
     # Alpamayo-R1: flat config with no embedded VLM sub-config.
     # Load the full VLM architecture config from vlm_name_or_path and promote
     # the text sub-config so downstream sees a standard Qwen3-VL text config.
-    if root.get("model_type") == "alpamayo_r1":
+    elif root.get("model_type") == "alpamayo_r1":
         llm = _promote_alpamayo_llm_config(root)
     else:
         llm = _promote_llm_subconfig(config, root)
@@ -288,6 +394,33 @@ def load_checkpoint_config_dicts(
             if raw_window is not None:
                 llm["sliding_window"] = raw_window
             break
+    architectures = llm.get("architectures") or raw.get("architectures") or []
+    if (any("dspark" in str(name).lower() for name in architectures)
+            and not llm.get("dspark_config")
+            and isinstance(llm.get("dflash_config"), dict)):
+        llm["dspark_config"] = dict(llm["dflash_config"])
+
+    # Recover fields from nested text sub-config that AutoConfig.to_dict()
+    # drops (e.g. Gemma4TextConfig drops global_head_dim).
+    for subkey in ("text_config", "llm_config", "language_config"):
+        raw_sub = raw.get(subkey)
+        if isinstance(raw_sub, dict):
+            for key, val in raw_sub.items():
+                if key not in llm and val is not None:
+                    llm[key] = val
+            break
+
+    # AutoConfig fills class defaults; keep expert sizing only when the
+    # checkpoint itself declares an expert count.
+    # TODO: remove once dense Qwen4 ships its own HF config class.
+    if raw:
+        declared = (raw, _promote_llm_subconfig(raw, raw),
+                    raw.get("transformer_layer_config") or {})
+        if not any(
+                source.get(key) for source in declared
+                for key in _MOE_COUNT_KEYS):
+            for key in _MOE_SIZING_KEYS:
+                llm.pop(key, None)
 
     # VLM / transformers v5 rope compatibility: rope_scaling may be null
     # while rope_parameters carries the real config (transformers v5
@@ -315,6 +448,54 @@ def load_checkpoint_config_dicts(
     return root, llm
 
 
+def _alpamayo_kv_cache_scales(model: "CausalLM", root_cfg: Dict[str, Any],
+                              cfg_json: Dict[str, Any]):
+    """Return Alpamayo's per-layer FP8 K/V dequant scales, if required.
+
+    The ONNX export path caches each attention layer's calibrated ``[q, k,
+    v]`` values on ``_qkv_scales_float`` before tracing.  The action engine is
+    an external FP16 KV consumer, so its runtime sidecar must retain the K/V
+    entries instead of leaving them only inside the serialized LLM plugins.
+    """
+    if (root_cfg.get("model_type") != "alpamayo_r1"
+            or cfg_json.get("kv_cache_dtype") != "fp8"):
+        return None
+
+    layer_scales = {}
+    for name, module in model.named_modules():
+        if not getattr(module, "enable_fp8_kv_cache", False):
+            continue
+        if any(component in name
+               for component in ("visual", "vision", "action", "expert")):
+            continue
+        match = re.search(r"(?:^|\.)layers\.(\d+)\.self_attn$", name)
+        if match is None:
+            continue
+        layer = int(match.group(1))
+        if layer in layer_scales:
+            raise ValueError(
+                f"Alpamayo FP8 KV export found duplicate scales for decoder layer {layer}"
+            )
+        qkv_scales = getattr(module, "_qkv_scales_float", None)
+        if qkv_scales is None or len(qkv_scales) != 3:
+            raise ValueError(
+                "Alpamayo FP8 KV export is missing a Q/K/V scale triple")
+        pair = [float(qkv_scales[1]), float(qkv_scales[2])]
+        if not all(math.isfinite(scale) and scale > 0.0 for scale in pair):
+            raise ValueError(
+                "Alpamayo FP8 KV dequant scales must be finite and positive")
+        layer_scales[layer] = pair
+
+    expected_layers = int(cfg_json["num_hidden_layers"])
+    expected_indices = set(range(expected_layers))
+    if set(layer_scales) != expected_indices:
+        raise ValueError(
+            "Alpamayo FP8 KV export found "
+            f"scales for decoder layers {sorted(layer_scales)}, expected "
+            f"{sorted(expected_indices)}")
+    return [layer_scales[layer] for layer in range(expected_layers)]
+
+
 def load_config_dict(model_dir: str) -> Dict[str, Any]:
     """Return only the promoted LLM config dict."""
     return load_checkpoint_config_dicts(model_dir)[1]
@@ -332,6 +513,8 @@ def _determine_spec_decode_type(config) -> str:
         return "gemma4_mtp"
     if config.is_eagle3_draft or config.eagle_base:
         return "eagle3"
+    if config.is_domino_draft or config.domino_base:
+        return "domino"
     if config.is_dflash_draft or config.dflash_base:
         return "dflash"
     if config.is_jetspec_draft or config.jetspec_base:
@@ -570,10 +753,36 @@ def build_runtime_llm_config_dict(
         out["kv_sharing_donors"] = donors
 
     ple_enabled = config.hidden_size_per_layer_input > 0
-    out["ple_enabled"] = ple_enabled
-    out["num_ple_inputs"] = config.num_hidden_layers if ple_enabled else 0
-    out["ple_hidden_size"] = (config.hidden_size_per_layer_input
-                              if ple_enabled else 0)
+    out["gemma_ple_enabled"] = ple_enabled
+    out["gemma_ple_layer_count"] = config.num_hidden_layers if ple_enabled else 0
+    out["gemma_ple_hidden_size"] = (config.hidden_size_per_layer_input
+                                    if ple_enabled else 0)
+
+    # Qwen4-Exp n-gram injection. Unrelated to the Gemma4 fields above despite the shared name;
+    # these describe a hashed n-gram table the runtime gathers from, not per-layer embeddings.
+    # Absent entirely when no layer asks for it, so that the runtime builds no state and binds
+    # no tensor for a model without one.
+    if config.ngram_layers:
+        out["ngram_layers"] = config.ngram_layers
+        out["ngram_embed_dim"] = config.ple_embed_dim
+        out["ngram_conv_kernel"] = config.ple_conv_kernel_size
+        # The injection writes into every residual stream at once, so its conv spans the full
+        # multi-stream width. Emitted directly: the runtime needs the width, not the reason.
+        out["ngram_conv_dim"] = config.hc_count * config.hidden_size
+        out["ngram_size"] = config.ngram_size
+        out["ngram_heads_per_order"] = config.heads_per_ngram
+        # Read from the model class, as the hybrid state dtypes below are: that attribute is what
+        # `export_onnx` builds the dummy state tensor from, which fixes the engine binding dtype.
+        # Separate from `conv_state_dtype`, which is only emitted for models with recurrent layers.
+        ngram_conv_dtype = getattr(model, "NGRAM_CONV_STATE_DTYPE", None)
+        if ngram_conv_dtype is None:
+            raise AttributeError(
+                f"{type(model).__name__} declares ngram_layers but does not expose "
+                f"NGRAM_CONV_STATE_DTYPE. Add a class-level NGRAM_CONV_STATE_DTYPE "
+                f"(torch.dtype) matching the dtype of the n-gram conv state tensor its "
+                f"export_onnx builds.")
+        out["ngram_conv_state_dtype"] = _torch_dtype_to_config_str(
+            ngram_conv_dtype)
 
     # longrope requires original_max_position_embeddings for scaling factor computation.
     if (isinstance(rope_scaling, dict)
@@ -645,10 +854,10 @@ def build_runtime_llm_config_dict(
     # a different cache capacity.
     _emit_kv_table = config.layer_types and (
         config.is_hybrid or config.num_attn_layers != config.num_hidden_layers
-        or attention_layer_types)
+        or attention_layer_types or config.indexer_head_dim > 0)
     if _emit_kv_table:
         from ..config import (_VALID_ATTENTION_LAYER_TYPES, LAYER_ATTN,
-                              LAYER_GDN, LAYER_MAMBA)
+                              LAYER_CONV, LAYER_GDN, LAYER_MAMBA)
 
         gemma4_kv_layer_config = None
         if attention_layer_types:
@@ -672,9 +881,12 @@ def build_runtime_llm_config_dict(
                 else:
                     layer_config = {
                         "num_kv_heads": config.num_key_value_heads,
-                        "head_dim": config.head_dim,
+                        "head_dim": config.kv_pool_head_dim,
                     }
                 kv_layer_configs.append(layer_config)
+            elif lt == LAYER_CONV:
+                normalized_layer_types.append("conv")
+                kv_layer_configs.append(None)
             elif lt in (LAYER_MAMBA, LAYER_GDN):
                 normalized_layer_types.append("mamba")
                 kv_layer_configs.append(None)
@@ -683,46 +895,44 @@ def build_runtime_llm_config_dict(
         out["layer_types"] = normalized_layer_types
         out["kv_layer_configs"] = kv_layer_configs
 
-    # Qwen4: the PLE depthwise conv keeps its state in one extra recurrent-layer slot (conv_state_{Ng}, no recurrent
-    # binding) after the GDN layers; all conv states share the uniform width set by Qwen4CausalLM.post_load_finalize.
-    # The runtime n-gram preprocessor reads the hash parameters and table location from ``qwen4_ngram``.
-    q4 = getattr(config, "qwen4_cfg", None)
-    has_ple_layer = bool(q4) and any(0 <= i - 1 < config.num_hidden_layers for i in q4.get("ple_layer_ids", []))
-    if has_ple_layer and config.gdn_cfg is not None and "layer_types" in out:
-        out["num_linear_attn_layers"] = config.num_gdn_layers + 1
-        out["conv_kernel"] = config.gdn_cfg.conv_kernel
-        out["layer_types"] = list(out["layer_types"]) + ["mamba"]
-        out["kv_layer_configs"] = list(out["kv_layer_configs"]) + [None]
-        out["conv_only_state_layers"] = [config.num_gdn_layers]
-        out["qwen4_ngram"] = {
-            "ple_embed_dim": q4.get("ple_embed_dim"),
-            "ngram_size": q4.get("ngram_size"),
-            "heads_per_ngram": q4.get("heads_per_ngram"),
-            "ple_layer_ids": q4.get("ple_layer_ids"),
-        }
+    # Declares that every attention layer runs Qwen Sparse Attention (see
+    # kv_pool_head_dim), which the runtime's compact capability check refuses.
+    if config.indexer_head_dim > 0:
+        out["indexer_head_dim"] = config.indexer_head_dim
 
     if config.is_eagle3_draft:
         draft_vocab = config.draft_vocab_size or config.vocab_size
         target_hidden = config.eagle3_target_hidden_size
+        eagle3_config = {
+            "target_layer_ids": list(config.eagle3_target_layer_ids),
+            "num_target_layers": config.eagle3_num_target_layers,
+        }
+        if config.eagle_fc_norm:
+            eagle3_config["fc_norm"] = True
+        if config.eagle_norm_output:
+            eagle3_config["norm_output"] = True
+        if config.draft_candidate_count > 0:
+            eagle3_config["candidate_head"] = {
+                "type": "low_rank",
+                "rank": config.draft_candidate_rank,
+                "num_candidates": config.draft_candidate_count,
+            }
         out.update({
             "draft_vocab_size": draft_vocab,
             "base_model_hidden_size":
             target_hidden * config.eagle3_num_target_layers,
-            "eagle3_config": {
-                "target_layer_ids": list(config.eagle3_target_layer_ids),
-                "num_target_layers": config.eagle3_num_target_layers,
-            },
+            "eagle3_config": eagle3_config,
         })
 
     if config.is_mtp_draft:
         # draft_vocab_size stays the full vocab; reduced_vocab_size, if set,
-        # narrows only the logits width. Base hidden states use hidden_size.
-        # Qwen4: the draft reads and emits the 4-stream residual (hc x hidden); its token embedding stays hidden wide.
-        hc_width = (config.qwen4_cfg or {}).get("hc_count", 1) * config.hidden_size
+        # narrows only the logits width. The base feeds back its residual,
+        # which is hc_count streams wide on a multi-stream model.
         out.update({
-            "draft_vocab_size": config.vocab_size,
-            "base_model_hidden_size": hc_width,
-            "draft_hidden_states_width": hc_width,
+            "draft_vocab_size":
+            config.vocab_size,
+            "base_model_hidden_size":
+            config.hidden_size * max(config.hc_count, 1),
         })
 
     if config.gemma4_mtp_base:
@@ -799,14 +1009,37 @@ def build_runtime_llm_config_dict(
             "mask_token_id": config.dflash_mask_token_id,
             "supports_probabilistic_sampling": version == 2,
         }
+        is_lilicorr = config.dflash_projector_type == "lilicorr"
         if version == 2:
             dflash.update({
                 "is_causal": bool(config.dflash2_is_causal),
                 "conv_kernel_size": config.dflash2_conv_kernel_size,
                 "conv_group_size": config.dflash2_conv_group_size,
-                "selector_rank": config.dflash2_selector_rank,
-                "selector_top_k": config.dflash2_selector_top_k,
-                "selector_file": "dflash2_selector.safetensors",
+            })
+            if config.dflash_base and getattr(config, "hc_count", 1) > 1:
+                dflash["hc_tap_mode"] = config.dflash_hc_tap_mode
+            if not is_lilicorr:
+                dflash.update({
+                    "selector_rank": config.dflash2_selector_rank,
+                    "selector_top_k": config.dflash2_selector_top_k,
+                    "selector_file": "dflash2_selector.safetensors",
+                })
+        if is_lilicorr:
+            dflash.update({
+                "projector_type":
+                "lilicorr",
+                "lilicorr_candidate_topk":
+                config.lilicorr_candidate_topk,
+            })
+        if config.dflash_projector_type == "domino":
+            dflash.update({
+                "projector_type": "domino",
+                "gru_hidden_dim": config.domino_gru_hidden_dim,
+                "proj_dim": config.domino_proj_dim,
+                "prefix_len": config.domino_prefix_len,
+                "pool_size": config.domino_pool_size,
+                "shift_label": config.domino_shift_label,
+                "heads_file": "domino_heads.safetensors",
             })
         out["dflash_config"] = dflash
         if config.is_dflash_draft:
@@ -908,6 +1141,27 @@ def build_runtime_llm_config_dict(
     # validator cross-checks the config dtype against the engine binding at
     # init, so a drift would fail loudly at load time; this keeps both sides
     # pinned to one source.
+    if config.short_conv_cfg is not None:
+        sc = config.short_conv_cfg
+        dtype = _torch_dtype_to_config_str(model.CONV_STATE_DTYPE)
+        out.update(num_conv_only_layers=config.num_conv_layers,
+                   num_linear_attn_layers=0,
+                   conv_dim=sc.dim,
+                   conv_kernel=sc.kernel,
+                   conv_state_dtype=dtype,
+                   use_rope=config.num_attn_layers > 0)
+        out["layers"] = [{
+            "states": [{
+                "kind": "conv",
+                "shape": [sc.dim, sc.kernel],
+                "dtype": dtype
+            }]
+        } if layer_type == "conv" else {
+            "kv": kv,
+            "states": []
+        } for layer_type, kv in zip(out["layer_types"],
+                                    out["kv_layer_configs"])]
+
     if out.get("num_linear_attn_layers", 0) > 0:
         for attr, key in (("RECURRENT_STATE_DTYPE", "recurrent_state_dtype"),
                           ("CONV_STATE_DTYPE", "conv_state_dtype")):
@@ -920,6 +1174,58 @@ def build_runtime_llm_config_dict(
                     f"the dtype of the dummy state tensor its export_onnx "
                     f"builds and the dtype mandated by the plugin schema.")
             out[key] = _torch_dtype_to_config_str(torch_dtype)
+
+    # Dense per-layer routing table for a heterogeneous hybrid stack that interleaves standalone
+    # MLP/MoE layers between the cache-bearing ones (Nemotron-H). The compact layer_types /
+    # kv_layer_configs above drop those bare layers, so their count no longer equals
+    # num_hidden_layers and the runtime cannot recover absolute indices to route recurrent state:
+    # it leaves its derived table empty and the recurrent cache fails to initialize. Emit the dense
+    # native schema the runtime parses as the source of truth -- one entry per absolute decoder
+    # layer, a bare {"idx": i} for an MLP/MoE slot -- gated to exactly the stack the compact table
+    # cannot describe, so pure-attention and pure-recurrent models keep their existing path.
+    if _emit_kv_table and len(
+            config.layer_types) != len(normalized_layer_types):
+        attention_types = (LAYER_ATTN, ) + _VALID_ATTENTION_LAYER_TYPES
+        # Mamba2 is the only mixer with B/C groups, so a positive group count names the kind; this
+        # mirrors the runtime's buildLayerSpecs selector and parseStateKind token spellings.
+        mixer_kind = ("mamba2" if out.get("recurrent_state_num_groups", 0) > 0
+                      else "gdn")
+        dense_layers: list = []
+        compact_idx = 0
+        for layer_idx, lt in enumerate(config.layer_types):
+            if lt in attention_types:
+                dense_layers.append({
+                    "idx": layer_idx,
+                    "kv": dict(kv_layer_configs[compact_idx]),
+                })
+                compact_idx += 1
+            elif lt in (LAYER_MAMBA, LAYER_GDN):
+                dense_layers.append({
+                    "idx":
+                    layer_idx,
+                    "states": [
+                        {
+                            "kind":
+                            mixer_kind,
+                            "shape": [
+                                out["recurrent_state_num_heads"],
+                                out["recurrent_state_head_dim"],
+                                out["recurrent_state_size"],
+                            ],
+                            "dtype":
+                            out["recurrent_state_dtype"],
+                        },
+                        {
+                            "kind": "conv",
+                            "shape": [out["conv_dim"], out["conv_kernel"]],
+                            "dtype": out["conv_state_dtype"],
+                        },
+                    ],
+                })
+                compact_idx += 1
+            else:
+                dense_layers.append({"idx": layer_idx})
+        out["layers"] = dense_layers
 
     if world_size > 1 or tp_size > 1:
         # Rank-local fields are emitted throughout this function. Capture
@@ -980,18 +1286,17 @@ def _build_alpamayo_tokenizer(config: Dict[str, Any], out_dir: str) -> None:
         return
 
     try:
-        from transformers import AutoProcessor
+        from transformers import AutoTokenizer
         try:
-            processor = AutoProcessor.from_pretrained(vlm_name,
+            tokenizer = AutoTokenizer.from_pretrained(vlm_name,
                                                       trust_remote_code=True)
         except (OSError, ValueError) as online_exc:
             logger.warning(
                 "Failed to load Alpamayo tokenizer from %s (%s); "
                 "retrying local cache", vlm_name, online_exc)
-            processor = AutoProcessor.from_pretrained(vlm_name,
+            tokenizer = AutoTokenizer.from_pretrained(vlm_name,
                                                       trust_remote_code=True,
                                                       local_files_only=True)
-        tokenizer = processor.tokenizer
 
         # Add discrete trajectory tokens
         traj_vocab_size = config.get("traj_vocab_size", 768)
@@ -1056,13 +1361,76 @@ def _build_alpamayo_tokenizer(config: Dict[str, Any], out_dir: str) -> None:
 
 def _runtime_embedding_scale(model: "CausalLM") -> float:
     """Return the scale folded into runtime token embedding sidecars."""
-    config = model.config
+    return runtime_embedding_scale(model.config)
+
+
+def runtime_embedding_scale(config) -> float:
+    """Return the scale folded into the runtime token embedding table of a model with *config*."""
     explicit_scale = getattr(config, "embedding_scale", None)
     if explicit_scale is not None:
         return float(explicit_scale)
     if str(getattr(config, "model_type", "")).startswith("gemma4"):
         return math.sqrt(float(config.hidden_size))
     return 1.0
+
+
+def _gemma_ple_checkpoint_metadata(model_dir, config):
+    from . import ple_source
+
+    location = None
+    weight_scale = None
+    if (os.path.isfile(os.path.join(model_dir, "model.safetensors.index.json"))
+            or any(
+                name.endswith(".safetensors")
+                for name in os.listdir(model_dir))):
+        key, identity = ple_source.gemma_ple_identity(
+            model_dir, config.is_diffusion_gemma)
+        if identity["dtype"] == "F8_E4M3":
+            weight_scale = ple_source.gemma_ple_weight_scale(model_dir, key)
+    else:
+        import torch
+
+        index_path = os.path.join(model_dir, "pytorch_model.bin.index.json")
+        if os.path.isfile(index_path):
+            with open(index_path) as source:
+                weight_map = json.load(source)["weight_map"]
+            key = ple_source.select_gemma_ple_tensor(weight_map,
+                                                     config.is_diffusion_gemma)
+            filename = weight_map[key]
+            path = ple_source.checkpoint_shard_path(model_dir, filename)
+            state = torch.load(path, map_location="meta", weights_only=True)
+        else:
+            filename = "pytorch_model.bin"
+            path = ple_source.checkpoint_shard_path(model_dir, filename)
+            state = torch.load(path, map_location="meta", weights_only=True)
+            state = state.get("state_dict", state)
+            key = ple_source.select_gemma_ple_tensor(state,
+                                                     config.is_diffusion_gemma)
+        state = state.get("state_dict", state)
+        tensor = state[key]
+        offset = getattr(tensor.untyped_storage(), "_checkpoint_offset", None)
+        if offset is None or not tensor.is_contiguous():
+            raise ValueError(
+                "PLE checkpoint requires a contiguous tensor with an archive byte offset"
+            )
+        offset += tensor.storage_offset() * tensor.element_size()
+        byte_count = tensor.numel() * tensor.element_size()
+        dtype = {
+            torch.float16: "F16",
+            torch.bfloat16: "BF16",
+            torch.float32: "F32"
+        }.get(tensor.dtype)
+        identity = {
+            "dtype": dtype,
+            "shape": list(tensor.shape),
+            "bytes": byte_count,
+            "samples": ple_source.read_ple_samples(path, offset, byte_count)
+        }
+        location = {"file": filename, "offset": offset, "bytes": byte_count}
+    return ple_source.make_gemma_ple_source_metadata(
+        key, identity, config.vocab_size_per_layer_input,
+        config.num_hidden_layers * config.hidden_size_per_layer_input,
+        config.hidden_size_per_layer_input, location, weight_scale)
 
 
 def write_runtime_artifacts(model: "CausalLM",
@@ -1086,7 +1454,7 @@ def write_runtime_artifacts(model: "CausalLM",
 
     from tensorrt_edgellm._safetensors_io import save_file
 
-    from ..chat_template import write_chat_template
+    from ..chat_template import provider_compat_dir, write_chat_template
 
     os.makedirs(out_dir, exist_ok=True)
 
@@ -1116,6 +1484,9 @@ def write_runtime_artifacts(model: "CausalLM",
         model,
         global_llm_config=global_llm_config,
         existing_rank_configs=existing_rank_configs)
+    kv_cache_scales = _alpamayo_kv_cache_scales(model, root_cfg, cfg_json)
+    if kv_cache_scales is not None:
+        cfg_json["kv_cache_scales"] = kv_cache_scales
 
     # For VLM models, the C++ VLM runner (qwenViTRunner, internViTRunner)
     # reads vision_config from the LLM config.json.  Preserve it from the
@@ -1146,8 +1517,19 @@ def write_runtime_artifacts(model: "CausalLM",
     if eos_ids:
         cfg_json["eos_token_id"] = list(dict.fromkeys(eos_ids))
 
-    with open(cfg_path, "w") as f:
-        json.dump(cfg_json, f, indent=2)
+    ple_dir = getattr(model, "_ple_checkpoint_dir", model_dir)
+    if model.config.ple_enabled:
+        cfg_json["ple_pool"] = _gemma_ple_checkpoint_metadata(
+            ple_dir, model.config)
+        cfg_json["checkpoint_dir"] = os.path.abspath(ple_dir)
+    elif model.config.ngram_layers:
+        from . import ple_source
+        cfg_json["ple_pool"] = ple_source.make_ngram_pool_metadata(
+            ple_dir, model.config.ple_embed_dim, model.config.ngram_heads)
+        cfg_json["checkpoint_dir"] = os.path.abspath(ple_dir)
+    with open(cfg_path + ".tmp", "w") as output:
+        json.dump(cfg_json, output, indent=2)
+    os.replace(cfg_path + ".tmp", cfg_path)
     logger.info("Wrote %s to %s", config_filename, out_dir)
 
     if not write_shared_artifacts:
@@ -1170,50 +1552,50 @@ def write_runtime_artifacts(model: "CausalLM",
             embed = getattr(getattr(model, "backbone", None), "embeddings",
                             None)
         if embed is not None:
-            runtime_weight = getattr(embed, "runtime_weight", None)
-            weight = (runtime_weight() if callable(runtime_weight) else
-                      embed.weight.data).detach().cpu()
-            embedding_scale = _runtime_embedding_scale(model)
-            if embedding_scale != 1.0:
-                weight = weight * embedding_scale
-            # C++ runtime requires FP16 (or FP8) embedding; cast if needed.
-            if weight.dtype in (torch.float32, torch.bfloat16):
-                weight = weight.to(torch.float16)
             embedding_path = os.path.join(out_dir, "embedding.safetensors")
-            if fp8_embedding:
-                from .embedding_quantization import quantize_embedding_to_fp8
-                embedding_fp8, scales = quantize_embedding_to_fp8(weight)
-                save_file(
-                    {
-                        "embedding": embedding_fp8,
-                        "embedding_scale": scales
-                    }, embedding_path)
-                logger.info("Wrote FP8 embedding.safetensors (%s)",
-                            list(weight.shape))
+            from .embedding_quantization import write_modelopt_embedding
+            runtime_weight = getattr(embed, "runtime_weight", None)
+            quantized_weight = (not callable(runtime_weight)
+                                and embed.weight.dtype
+                                in (torch.float8_e4m3fn, torch.uint8))
+            if quantized_weight:
+                if fp8_embedding:
+                    raise ValueError(
+                        "--fp8-embedding cannot requantize a ModelOpt embedding"
+                    )
+                if not model_dir or not write_modelopt_embedding(
+                        model_dir, embed, _runtime_embedding_scale(model),
+                        embedding_path):
+                    raise ValueError(
+                        "Quantized token embedding requires ModelOpt scales in the checkpoint"
+                    )
             else:
-                save_file({"embedding": weight}, embedding_path)
-                logger.info("Wrote embedding.safetensors (%s)",
-                            list(weight.shape))
+                weight = (runtime_weight() if callable(runtime_weight) else
+                          embed.weight.data).detach().cpu()
+                embedding_scale = _runtime_embedding_scale(model)
+                if embedding_scale != 1.0 and not fp8_embedding:
+                    weight = weight * embedding_scale
+                # C++ runtime requires FP16 (or FP8) embedding; cast if needed.
+                if weight.dtype in (torch.float32, torch.bfloat16):
+                    weight = weight.to(torch.float16)
+                if fp8_embedding:
+                    from .embedding_quantization import \
+                        quantize_embedding_to_fp8
+                    embedding_fp8, scales = quantize_embedding_to_fp8(weight)
+                    save_file(
+                        {
+                            "embedding": embedding_fp8,
+                            "embedding_scale": scales * embedding_scale
+                        }, embedding_path)
+                    logger.info("Wrote FP8 embedding.safetensors (%s)",
+                                list(weight.shape))
+                else:
+                    save_file({"embedding": weight}, embedding_path)
+                    logger.info("Wrote embedding.safetensors (%s)",
+                                list(weight.shape))
         else:
             logger.warning(
                 "embed_tokens not found; skipping embedding.safetensors")
-
-        if model.config.ple_enabled:
-            ple_embed = getattr(getattr(model, "model", None),
-                                "embed_tokens_per_layer", None)
-            if ple_embed is None:
-                raise ValueError(
-                    "Gemma4 PLE is enabled but embed_tokens_per_layer is missing"
-                )
-            ple_weight = ple_embed.weight.data.detach().cpu()
-            ple_weight = ple_weight * math.sqrt(
-                model.config.hidden_size_per_layer_input)
-            if ple_weight.dtype in (torch.float32, torch.bfloat16):
-                ple_weight = ple_weight.to(torch.float16)
-            ple_path = os.path.join(out_dir, "ple_embedding.safetensors")
-            save_file({"weight": ple_weight.contiguous()}, ple_path)
-            logger.info("Wrote ple_embedding.safetensors (%s)",
-                        list(ple_weight.shape))
 
     # Alpamayo-R1: tokenizer lives in the VLM checkpoint, not in model_dir.
     # Build it first so that tokenizer files exist before the copy loop
@@ -1227,10 +1609,16 @@ def write_runtime_artifacts(model: "CausalLM",
             shutil.copy2(src, os.path.join(out_dir, fname))
             logger.info("Copied %s", fname)
 
+    tok_json_dst = os.path.join(out_dir, "tokenizer.json")
+    compat_dir = provider_compat_dir(model_dir) if model_dir else None
+    if (not os.path.exists(tok_json_dst) and compat_dir is not None
+            and (compat_dir / "tokenizer.json").is_file()):
+        shutil.copy2(compat_dir / "tokenizer.json", tok_json_dst)
+        logger.info("Copied tokenizer.json from %s", compat_dir)
+
     # If tokenizer.json is missing but vocab.json+merges.txt exist (GPT-2
     # format, used by Qwen3-ASR/TTS), generate tokenizer.json using the
     # transformers library so the C++ runtime can load it.
-    tok_json_dst = os.path.join(out_dir, "tokenizer.json")
     if not os.path.exists(tok_json_dst) and model_dir:
         vocab_src = os.path.join(model_dir, "vocab.json")
         merges_src = os.path.join(model_dir, "merges.txt")

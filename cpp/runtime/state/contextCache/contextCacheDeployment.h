@@ -19,6 +19,7 @@
 
 #include "runtime/config/deploymentConfig.h"
 #include "runtime/state/contextCache/specReuseContract.h"
+#include "runtime/state/swaKVCacheState.h"
 
 #include <cstdint>
 #include <optional>
@@ -39,6 +40,7 @@ struct ContextCacheDeploymentProfile
 {
     ContextCacheModelStateKind baseStateKind{};
     std::optional<SpecReuseContract> specReuseContract;
+    std::optional<SwaCacheConfig> swaConfig;
 
     bool hasAttention() const noexcept
     {
@@ -70,10 +72,9 @@ struct ContextCacheDeploymentProfile
         return isSpeculative() && specReuseContract->ownsPagedSpecState;
     }
 
-    //! A speculative draft whose KV is a static ring that checkpoints snapshot whole.
-    bool ringedDraftKv() const noexcept
+    bool usesBoundedSwa() const noexcept
     {
-        return isSpeculative() && specReuseContract->ringedDraftKv;
+        return swaConfig.has_value();
     }
 };
 

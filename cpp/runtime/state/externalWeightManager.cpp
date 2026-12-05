@@ -17,30 +17,32 @@
 
 #include "runtime/state/externalWeightManager.h"
 
-#include "common/hostMemoryAccounting.h"
 #include "common/checkMacros.h"
+#include "common/dynamicLibrary.h"
 #include "common/logger.h"
 #include "common/safetensorsUtils.h"
-#include "common/trtUtils.h"
 #include "profiling/nvtx_wrapper.h"
+#include "runtime/config/llmEngineConfig.h"
 #include "runtime/exec/engineExecutor.h"
 #include "runtime/weight/checkpointReader.h"
 #include "runtime/weight/checkpointWeightAssemble.h"
 
-#include <NvInferRuntime.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <dlfcn.h>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#if !defined(_WIN32)
 #include <sys/stat.h>
+#endif
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace trt_edgellm
@@ -83,7 +85,8 @@ bool isPluginResourceBinding(Json const& binding)
 bool registerPluginWeightResource(int32_t deviceId, int32_t resourceId, void const* weight, void const* scale,
     int32_t outFeatures, int32_t inFeatures, int32_t scaleCols)
 {
-    auto registerResource = reinterpret_cast<RegisterPluginWeightFn>(dlsym(RTLD_DEFAULT, kRegisterPluginWeightSymbol));
+    auto registerResource
+        = reinterpret_cast<RegisterPluginWeightFn>(getLoadedEdgellmPluginSymbol(kRegisterPluginWeightSymbol));
     ELLM_CHECK(registerResource != nullptr, std::string{kRegisterPluginWeightSymbol} + " was not found in the plugin");
     return registerResource(deviceId, resourceId, weight, scale, outFeatures, inFeatures, scaleCols);
 }
@@ -91,7 +94,7 @@ bool registerPluginWeightResource(int32_t deviceId, int32_t resourceId, void con
 bool unregisterPluginWeightResource(int32_t deviceId, int32_t resourceId) noexcept
 {
     auto unregisterResource
-        = reinterpret_cast<UnregisterPluginWeightFn>(dlsym(RTLD_DEFAULT, kUnregisterPluginWeightSymbol));
+        = reinterpret_cast<UnregisterPluginWeightFn>(getLoadedEdgellmPluginSymbol(kUnregisterPluginWeightSymbol));
     return unregisterResource != nullptr && unregisterResource(deviceId, resourceId);
 }
 
@@ -182,7 +185,7 @@ void validateCheckpointIdentity(
         ELLM_CHECK(checkpoint.findHost(name, actual),
             "Runtime " + source + " checkpoint does not match build provider " + buildSource + ": missing tensor "
                 + name);
-        nvinfer1::DataType const expectedType
+        trt_edgellm::DataType const expectedType
             = safetensors::dataTypeFromString(expected["dtype"].get_ref<std::string const&>());
         Coords const expectedShape(expected["shape"].get<std::vector<int64_t>>());
         size_t const expectedBytes = nonnegativeSize(expected["bytes"], "checkpoint identity byte count");
@@ -222,6 +225,49 @@ std::filesystem::path normalizedPath(std::filesystem::path const& path)
     return std::filesystem::absolute(path).lexically_normal();
 }
 
+struct FileIdentity
+{
+    uint64_t bytes;
+    uint64_t mtimeNs;
+};
+
+//! Return file metadata compatible with Python os.stat(), or nullopt when the path is not a regular file.
+std::optional<FileIdentity> getFileIdentity(std::filesystem::path const& path)
+{
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA metadata{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &metadata)
+        || (metadata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    {
+        return std::nullopt;
+    }
+
+    ULARGE_INTEGER fileSize{};
+    fileSize.LowPart = metadata.nFileSizeLow;
+    fileSize.HighPart = metadata.nFileSizeHigh;
+
+    ULARGE_INTEGER modified{};
+    modified.LowPart = metadata.ftLastWriteTime.dwLowDateTime;
+    modified.HighPart = metadata.ftLastWriteTime.dwHighDateTime;
+    constexpr uint64_t kWINDOWS_TO_UNIX_EPOCH_TICKS = 116444736000000000ULL;
+    if (modified.QuadPart < kWINDOWS_TO_UNIX_EPOCH_TICKS
+        || modified.QuadPart - kWINDOWS_TO_UNIX_EPOCH_TICKS > std::numeric_limits<uint64_t>::max() / 100ULL)
+    {
+        return std::nullopt;
+    }
+    return FileIdentity{fileSize.QuadPart, (modified.QuadPart - kWINDOWS_TO_UNIX_EPOCH_TICKS) * 100ULL};
+#else
+    struct stat metadata{};
+    if (::stat(path.c_str(), &metadata) != 0 || !S_ISREG(metadata.st_mode))
+    {
+        return std::nullopt;
+    }
+    return FileIdentity{static_cast<uint64_t>(metadata.st_size),
+        static_cast<uint64_t>(metadata.st_mtim.tv_sec) * 1000000000ULL
+            + static_cast<uint64_t>(metadata.st_mtim.tv_nsec)};
+#endif
+}
+
 bool checkpointFilesUnchanged(std::filesystem::path const& directory, Json const& identity)
 {
     if (!identity.contains("build_source") || !identity["build_source"].is_string()
@@ -246,15 +292,9 @@ bool checkpointFilesUnchanged(std::filesystem::path const& directory, Json const
         ELLM_CHECK(expected.is_object() && expected.contains("bytes") && expected.contains("mtime_ns"),
             "Malformed checkpoint identity file: " + filename);
 
-        struct stat metadata{};
-        if (::stat((directory / relative).c_str(), &metadata) != 0 || !S_ISREG(metadata.st_mode))
-        {
-            return false;
-        }
-        uint64_t const bytes = static_cast<uint64_t>(metadata.st_size);
-        uint64_t const mtimeNs = static_cast<uint64_t>(metadata.st_mtim.tv_sec) * 1000000000ULL
-            + static_cast<uint64_t>(metadata.st_mtim.tv_nsec);
-        if (bytes != expected["bytes"].get<uint64_t>() || mtimeNs != expected["mtime_ns"].get<uint64_t>())
+        std::optional<FileIdentity> const actual = getFileIdentity(directory / relative);
+        if (!actual || actual->bytes != expected["bytes"].get<uint64_t>()
+            || actual->mtimeNs != expected["mtime_ns"].get<uint64_t>())
         {
             return false;
         }
@@ -372,16 +412,8 @@ std::vector<CheckpointReader::TensorLocation> checkpointLocations(Json const& bi
     return result;
 }
 
-//! EDGELLM_HOST_EXTERNAL_WEIGHTS=<substring>: sidecar files whose name contains the substring stay in pinned host memory
-//! and the engine reads them over PCIe (UVA), so a model whose expert weights exceed the device memory still loads.
-bool keepSidecarOnHost(std::string const& file)
-{
-    char const* pattern = std::getenv("EDGELLM_HOST_EXTERNAL_WEIGHTS");
-    return pattern != nullptr && *pattern != '\0' && file.find(pattern) != std::string::npos;
-}
-
 void loadSidecars(std::filesystem::path const& engineDir, std::filesystem::path const& configPath, Json const& config,
-    std::vector<Tensor>& weights, std::vector<Tensor>& hostWeights, cudaStream_t stream)
+    std::vector<Tensor>& weights, cudaStream_t stream)
 {
     Json const files = config.value("external_weight_files", Json::array());
     ELLM_CHECK(files.is_array(), "external_weight_files must be an array in " + configPath.string());
@@ -392,23 +424,8 @@ void loadSidecars(std::filesystem::path const& engineDir, std::filesystem::path 
             "Malformed external weight entry in " + configPath.string());
         std::filesystem::path const path = engineDir / entry["file"].get<std::string>();
         std::vector<Tensor> loaded;
-        bool const onHost = keepSidecarOnHost(entry["file"].get<std::string>());
-        ELLM_CHECK(safetensors::loadSafetensors(path, loaded, stream, onHost ? DeviceType::kCPU : DeviceType::kGPU),
-            "Failed to load external weights: " + path.string());
-        if (onHost)
-        {
-            LOG_INFO("External weights %s stay in pinned host memory (EDGELLM_HOST_EXTERNAL_WEIGHTS)", path.c_str());
-            std::vector<Tensor> views;
-            views.reserve(loaded.size());
-            for (Tensor& tensor : loaded)
-            {
-                HostMemoryAccounting::add(HostMemoryCategory::kExpertWeights, tensor.getMemoryCapacity());
-                views.emplace_back(tensor.rawPointer(), tensor.getShape(), DeviceType::kGPU, tensor.getDataType(),
-                    tensor.getName());
-                hostWeights.push_back(std::move(tensor));
-            }
-            loaded = std::move(views);
-        }
+        ELLM_CHECK(
+            safetensors::loadSafetensors(path, loaded, stream), "Failed to load external weights: " + path.string());
 
         if (entry.contains("tensors"))
         {
@@ -428,80 +445,530 @@ void loadSidecars(std::filesystem::path const& engineDir, std::filesystem::path 
     }
 }
 
-void validateTensor(nvinfer1::ICudaEngine const& engine, Tensor const& tensor)
+//! Checks an external weight against the model's contract: an input of the same data type and one static shape.
+void validateTensor(ModelView const& model, Tensor const& tensor)
 {
     std::string const& name = tensor.getName();
-    ELLM_CHECK(isEngineInput(engine, name), "External weight " + name + " is not an engine input");
+    ELLM_CHECK(model.hasIOTensor(name.c_str()) && model.isInput(name.c_str()),
+        "External weight " + name + " is not an engine input");
 
-    nvinfer1::DataType const expectedType = engine.getTensorDataType(name.c_str());
+    trt_edgellm::DataType const expectedType = model.getBindingDataType(name.c_str());
     ELLM_CHECK(tensor.getDataType() == expectedType,
         "External weight " + name + " has dtype " + std::to_string(static_cast<int32_t>(tensor.getDataType()))
             + "; engine expects " + std::to_string(static_cast<int32_t>(expectedType)));
 
-    nvinfer1::Dims const expectedShape = engine.getTensorShape(name.c_str());
-    ELLM_CHECK(!hasDynamicDims(expectedShape), "External weight input " + name + " must have a static shape");
-    ELLM_CHECK(dimsEqual(expectedShape, tensor.getShape().getTRTDims()),
-        "External weight " + name + " has shape " + tensor.getShape().formatString() + "; engine expects "
-            + dimsToString(expectedShape));
-}
-
-} // namespace
-
-ExternalWeightManager::ExternalWeightManager(ExternalWeightManager&& other) noexcept
-{
-    *this = std::move(other);
-}
-
-ExternalWeightManager& ExternalWeightManager::operator=(ExternalWeightManager&& other) noexcept
-{
-    if (this == &other)
+    std::optional<Coords> const expectedShape = model.declaredShape(name.c_str());
+    bool isStatic = expectedShape.has_value();
+    for (int32_t d = 0; isStatic && d < expectedShape->getNumDims(); ++d)
     {
-        return *this;
+        isStatic = (*expectedShape)[d] >= 0;
     }
-    releasePluginResources();
-    mWeightStorage = std::move(other.mWeightStorage);
-    mWeights = std::move(other.mWeights);
-    mBindingContracts = std::move(other.mBindingContracts);
-    mHostWeights = std::move(other.mHostWeights);
-    mPluginResourceTensors = std::move(other.mPluginResourceTensors);
-    mPluginResourceRegistrations = std::move(other.mPluginResourceRegistrations);
-    mEmbedding = std::move(other.mEmbedding);
-    mPleEmbedding = std::move(other.mPleEmbedding);
-    mLoaded = std::exchange(other.mLoaded, false);
-    mValidated = std::exchange(other.mValidated, false);
-    mRegistered = std::exchange(other.mRegistered, false);
-    other.mPluginResourceRegistrations.clear();
-    return *this;
+    ELLM_CHECK(isStatic, "External weight input " + name + " must have a static shape");
+    ELLM_CHECK(*expectedShape == tensor.getShape(),
+        "External weight " + name + " has shape " + tensor.getShape().formatString() + "; engine expects "
+            + expectedShape->formatString());
 }
 
-ExternalWeightManager::~ExternalWeightManager() noexcept
+void materializeBinding(CheckpointReader& checkpoint, Json const& binding, std::vector<Tensor> const& preparedWeights,
+    Tensor& output, cudaStream_t stream, std::function<void()> const& checkCancelled)
 {
-    releasePluginResources();
-}
-
-void ExternalWeightManager::releasePluginResources() noexcept
-{
-    for (PluginResourceRegistration const& registration : mPluginResourceRegistrations)
+    if (checkCancelled)
     {
-        if (!unregisterPluginWeightResource(registration.deviceId, registration.resourceId))
+        checkCancelled();
+    }
+    std::vector<std::string> keys;
+    appendCheckpointKeys(binding, keys);
+    bool const managesRegistration = checkpointWeightManagesSourceRegistration(binding);
+    if (!managesRegistration)
+    {
+        checkpoint.registerTensors(keys);
+    }
+    try
+    {
+        loadCheckpointWeight(checkpoint, binding, preparedWeights, output, stream);
+        if (!managesRegistration)
         {
-            LOG_WARNING("Failed to unregister fused NVFP4 weight resource %d on device %d", registration.resourceId,
-                registration.deviceId);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
         }
     }
-    mPluginResourceRegistrations.clear();
+    catch (...)
+    {
+        cudaError_t const status = cudaStreamSynchronize(stream);
+        if (status != cudaSuccess)
+        {
+            LOG_WARNING("Failed to drain checkpoint weight transforms: %s", cudaGetErrorString(status));
+        }
+        checkpoint.unregisterTensors();
+        throw;
+    }
+    if (!managesRegistration)
+    {
+        checkpoint.unregisterTensors();
+        checkpoint.discardTensors(keys);
+    }
 }
 
-void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::filesystem::path const& configPath,
-    cudaStream_t stream, std::filesystem::path const& componentCheckpointDir,
-    std::filesystem::path const& targetCheckpointDir, std::optional<int32_t> tpRank, std::optional<int32_t> tpSize,
-    ExternalWeightManager const* sharedWeightsFrom)
+using Clock = std::chrono::steady_clock;
+
+struct CheckpointSources
 {
-    NVTX_SCOPED_RANGE(nvtx_model_weight_preparation, "MODEL_WEIGHT_PREPARATION", nvtx_colors::YELLOW);
-    ELLM_CHECK(!mLoaded, "ExternalWeightManager::load called more than once");
-    Json const config = readConfig(configPath);
-    Json bindings = config.value("checkpoint_weight_bindings", Json::array());
-    ELLM_CHECK(bindings.is_array(), "checkpoint_weight_bindings must be an array in " + configPath.string());
+    std::filesystem::path componentDir;
+    std::vector<std::string> componentKeys;
+    std::vector<std::string> targetKeys;
+    bool sharedTarget{false};
+    std::shared_ptr<CheckpointReader> component;
+    std::shared_ptr<CheckpointReader> target;
+    std::chrono::milliseconds checkpointIndexTime{0};
+    std::chrono::milliseconds checkpointValidationTime{0};
+
+    void open(Json const& config, Json const& bindings, std::filesystem::path const& componentCheckpointDir,
+        std::filesystem::path const& targetCheckpointDir)
+    {
+        componentDir = componentCheckpointDir;
+        if (componentDir.empty())
+        {
+            componentDir = config.value("checkpoint_dir", "");
+        }
+        ELLM_CHECK(!componentDir.empty(), "A component checkpoint directory is required for runtime weight loading");
+
+        collectKeys(bindings, targetCheckpointDir);
+
+        sharedTarget = !targetKeys.empty()
+            && std::filesystem::absolute(componentDir).lexically_normal()
+                == std::filesystem::absolute(targetCheckpointDir).lexically_normal();
+        if (sharedTarget)
+        {
+            componentKeys.insert(componentKeys.end(), targetKeys.begin(), targetKeys.end());
+        }
+
+        openReaders(bindings, targetCheckpointDir);
+    }
+
+    void collectKeys(Json const& bindings, std::filesystem::path const& targetCheckpointDir)
+    {
+        for (auto const& binding : bindings)
+        {
+            std::string const source = binding.value("checkpoint_source", "component");
+            if (source == "component")
+            {
+                appendCheckpointKeys(binding, componentKeys);
+            }
+            else
+            {
+                ELLM_CHECK(source == "target", "Unsupported checkpoint_source: " + source);
+                ELLM_CHECK(
+                    !targetCheckpointDir.empty(), "A target checkpoint directory is required for target-model weights");
+                appendCheckpointKeys(binding, targetKeys);
+            }
+        }
+    }
+
+    void openReaders(Json const& bindings, std::filesystem::path const& targetCheckpointDir)
+    {
+        std::vector<CheckpointReader::TensorLocation> componentLocations = checkpointLocations(bindings, "component");
+        std::vector<CheckpointReader::TensorLocation> targetLocations = checkpointLocations(bindings, "target");
+        if (sharedTarget)
+        {
+            componentLocations.insert(componentLocations.end(), std::make_move_iterator(targetLocations.begin()),
+                std::make_move_iterator(targetLocations.end()));
+            targetLocations.clear();
+        }
+
+        auto phaseStart = Clock::now();
+        component = std::make_shared<CheckpointReader>(componentDir, componentLocations);
+        if (!targetKeys.empty() && !sharedTarget)
+        {
+            target = std::make_shared<CheckpointReader>(targetCheckpointDir, targetLocations);
+        }
+        checkpointIndexTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
+    }
+
+    void validate(
+        Json const& config, std::filesystem::path const& configPath, std::filesystem::path const& targetCheckpointDir)
+    {
+        ELLM_CHECK(config.contains("checkpoint_identity"),
+            "Runtime config with checkpoint-backed weights has no checkpoint identity; rebuild the engine");
+        Json const& identity = config["checkpoint_identity"];
+        ELLM_CHECK(identity.is_object() && identity.value("version", 0) == 1 && identity.contains("sources")
+                && identity["sources"].is_object(),
+            "Malformed checkpoint_identity in " + configPath.string());
+        Json const& sources = identity["sources"];
+        auto const phaseStart = Clock::now();
+        if (!componentKeys.empty())
+        {
+            ELLM_CHECK(sources.contains("component"), "Runtime config has no identity for its component checkpoint");
+            bool const unchanged = checkpointFilesUnchanged(componentDir, sources["component"]);
+            validateCheckpointIdentity(*component, sources["component"], "component", !unchanged);
+        }
+        if (!targetKeys.empty())
+        {
+            ELLM_CHECK(sources.contains("target"), "Runtime config has no identity for its target checkpoint");
+            std::filesystem::path const& targetDir = sharedTarget ? componentDir : targetCheckpointDir;
+            bool const unchanged = checkpointFilesUnchanged(targetDir, sources["target"]);
+            validateCheckpointIdentity(sharedTarget ? *component : *target, sources["target"], "target", !unchanged);
+        }
+        checkpointValidationTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
+    }
+
+    CheckpointReader& forBinding(Json const& binding) const
+    {
+        std::string const source = binding.value("checkpoint_source", "component");
+        if (source == "component")
+        {
+            return *component;
+        }
+        ELLM_CHECK(source == "target", "Unsupported checkpoint_source: " + source);
+        if (sharedTarget)
+        {
+            return *component;
+        }
+        ELLM_CHECK(target != nullptr, "Target checkpoint reader was not initialized");
+        return *target;
+    }
+};
+
+struct BindingLayout
+{
+    Coords shape;
+    trt_edgellm::DataType dtype{trt_edgellm::DataType::kFLOAT};
+    size_t offset{0};
+    bool materialize{true};
+    bool refit{false};
+    bool prerequisiteForInput{false};
+};
+
+class CheckpointBindingPlan
+{
+public:
+    explicit CheckpointBindingPlan(Json const& bindings)
+        : layouts(bindings.size())
+        , mBindings(bindings)
+    {
+        parseBindings();
+        assignPersistentOffsets(true);
+        assignPersistentOffsets(false);
+        resolveAliases();
+        markInputPrerequisites();
+    }
+
+    std::shared_ptr<Tensor> allocateStorage(std::function<void()> const& checkCancelled) const
+    {
+        size_t const alignedStorageBytes = alignWeightBytes(mStorageBytes);
+        ELLM_CHECK(alignedStorageBytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
+            "Weight arena is too large");
+        size_t const arenaAlignmentPadding = mHasPackedNvfp4Weights ? kPackedNvfp4ArenaAlignment - 1 : 0;
+        ELLM_CHECK(arenaAlignmentPadding <= std::numeric_limits<size_t>::max() - alignedStorageBytes,
+            "Aligned weight arena size overflow");
+        if (checkCancelled)
+        {
+            checkCancelled();
+        }
+        size_t const allocationBytes = alignedStorageBytes + arenaAlignmentPadding;
+        std::shared_ptr<Tensor> storage;
+        if (allocationBytes > 0)
+        {
+            storage = std::make_shared<Tensor>(Coords{static_cast<int64_t>(allocationBytes)}, DeviceType::kGPU,
+                trt_edgellm::DataType::kUINT8, "ExternalWeightManager::weightArena");
+        }
+        return storage;
+    }
+
+    std::vector<Tensor> makeViews(std::shared_ptr<Tensor> const& arena) const
+    {
+        auto preparedWeights = makePrimaryViews(alignedStorage(arena));
+        bindInputPrerequisiteAliases(preparedWeights);
+        return preparedWeights;
+    }
+
+    std::vector<BindingLayout> layouts;
+    std::unordered_map<std::string, size_t> bindingIndices;
+    size_t aliasedWeightBytes{0};
+
+private:
+    uint8_t* alignedStorage(std::shared_ptr<Tensor> const& arena) const
+    {
+        auto* storage = arena ? static_cast<uint8_t*>(arena->rawPointer()) : nullptr;
+        if (mHasPackedNvfp4Weights)
+        {
+            uintptr_t const address = reinterpret_cast<uintptr_t>(storage);
+            uintptr_t const alignedAddress
+                = (address + kPackedNvfp4ArenaAlignment - 1) & ~(kPackedNvfp4ArenaAlignment - 1);
+            storage = reinterpret_cast<uint8_t*>(alignedAddress);
+        }
+        return storage;
+    }
+
+    std::vector<Tensor> makePrimaryViews(uint8_t* storage) const
+    {
+        auto const& bindings = mBindings;
+        std::vector<Tensor> preparedWeights;
+        preparedWeights.reserve(bindings.size());
+        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+        {
+            Json const& binding = bindings[bindingIndex];
+            BindingLayout const& layout = layouts[bindingIndex];
+            std::string const name = binding.at("engine_name").get<std::string>();
+            if (layout.refit && layout.prerequisiteForInput && layout.materialize)
+            {
+                preparedWeights.emplace_back(layout.shape, DeviceType::kGPU, layout.dtype, name);
+            }
+            else
+            {
+                preparedWeights.emplace_back(layout.refit ? nullptr : storage + layout.offset, layout.shape,
+                    DeviceType::kGPU, layout.dtype, name);
+            }
+        }
+        return preparedWeights;
+    }
+
+    void bindInputPrerequisiteAliases(std::vector<Tensor>& preparedWeights) const
+    {
+        auto const& bindings = mBindings;
+        for (size_t index = 0; index < bindings.size(); ++index)
+        {
+            if (layouts[index].refit && layouts[index].prerequisiteForInput && !layouts[index].materialize)
+            {
+                auto& owner
+                    = preparedWeights[bindingIndices.at(bindings[index].at(kStorageAliasField).get<std::string>())];
+                preparedWeights[index] = Tensor(owner.rawPointer(), owner.getShape(), owner.getDeviceType(),
+                    owner.getDataType(), bindings[index].at("engine_name").get<std::string>());
+            }
+        }
+    }
+
+    void parseBindings()
+    {
+        auto const& bindings = mBindings;
+        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+        {
+            Json const& binding = bindings[bindingIndex];
+            ELLM_CHECK(binding.is_object(), "checkpoint_weight_bindings entries must be objects");
+            ELLM_CHECK(binding.contains("engine_name") && binding["engine_name"].is_string(),
+                "Checkpoint binding is missing engine_name");
+            std::string const name = binding["engine_name"].get<std::string>();
+            ELLM_CHECK(
+                bindingIndices.emplace(name, bindingIndex).second, "Duplicate checkpoint binding engine_name: " + name);
+            Coords const shape = bindingShape(binding);
+            ELLM_CHECK(binding.contains("dtype") && binding["dtype"].is_string(),
+                "Checkpoint binding is missing its destination dtype: " + binding.value("engine_name", ""));
+            trt_edgellm::DataType const dtype
+                = safetensors::dataTypeFromString(binding["dtype"].get_ref<std::string const&>());
+            layouts[bindingIndex].shape = shape;
+            layouts[bindingIndex].dtype = dtype;
+            layouts[bindingIndex].refit = binding.value("destination", "input") == "refit";
+        }
+        mHasPackedNvfp4Weights = std::any_of(bindings.begin(), bindings.end(), [](Json const& binding) {
+            return binding.value("destination", "input") != "refit" && !binding.contains(kStorageAliasField)
+                && isPackedNvfp4Binding(binding);
+        });
+    }
+
+    void assignPersistentOffsets(bool packedNvfp4)
+    {
+        auto const& bindings = mBindings;
+        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+        {
+            Json const& binding = bindings[bindingIndex];
+            if (layouts[bindingIndex].refit || binding.contains(kStorageAliasField)
+                || isPackedNvfp4Binding(binding) != packedNvfp4)
+            {
+                continue;
+            }
+            BindingLayout& layout = layouts[bindingIndex];
+            size_t const bytes = static_cast<size_t>(layout.shape.volume()) * utils::getTypeSize(layout.dtype);
+            ELLM_CHECK(bytes > 0, "Checkpoint binding has an empty tensor: " + binding.value("engine_name", ""));
+            mStorageBytes = alignWeightBytes(mStorageBytes);
+            layout.offset = mStorageBytes;
+            ELLM_CHECK(bytes <= std::numeric_limits<size_t>::max() - mStorageBytes, "Weight arena size overflow");
+            mStorageBytes += bytes;
+        }
+    }
+
+    void resolveAliases()
+    {
+        auto const& bindings = mBindings;
+        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+        {
+            Json const& binding = bindings[bindingIndex];
+            if (!binding.contains(kStorageAliasField))
+            {
+                continue;
+            }
+            ELLM_CHECK(binding[kStorageAliasField].is_string(), "storage_alias_of must name an engine binding");
+            std::string const targetName = binding[kStorageAliasField].get<std::string>();
+            auto const target = bindingIndices.find(targetName);
+            ELLM_CHECK(
+                target != bindingIndices.end(), "Checkpoint storage alias names an unknown binding: " + targetName);
+            ELLM_CHECK(target->second != bindingIndex, "Checkpoint binding cannot alias itself: " + targetName);
+            validateStorageAlias(binding, bindings[target->second]);
+
+            BindingLayout& layout = layouts[bindingIndex];
+            BindingLayout const& targetLayout = layouts[target->second];
+            ELLM_CHECK(layout.refit == targetLayout.refit, "Checkpoint storage aliases cannot cross refit lifetimes");
+            ELLM_CHECK(layout.shape == targetLayout.shape && layout.dtype == targetLayout.dtype,
+                "Checkpoint storage alias shape or dtype differs from target: "
+                    + binding["engine_name"].get<std::string>());
+            layout.offset = targetLayout.offset;
+            layout.materialize = false;
+            size_t const bytes = static_cast<size_t>(layout.shape.volume()) * utils::getTypeSize(layout.dtype);
+            ELLM_CHECK(
+                bytes <= std::numeric_limits<size_t>::max() - aliasedWeightBytes, "Aliased weight byte count overflow");
+            aliasedWeightBytes += bytes;
+        }
+    }
+
+    void markInputPrerequisites()
+    {
+        auto const& bindings = mBindings;
+        for (size_t index = 0; index < bindings.size(); ++index)
+        {
+            std::string const dependency = bindings[index].value("activation_permutation_engine_name", "");
+            if (layouts[index].refit || dependency.empty())
+            {
+                continue;
+            }
+            size_t const prerequisite = bindingIndices.at(dependency);
+            if (layouts[prerequisite].refit)
+            {
+                layouts[prerequisite].prerequisiteForInput = true;
+                if (bindings[prerequisite].contains(kStorageAliasField))
+                {
+                    layouts[bindingIndices.at(bindings[prerequisite].at(kStorageAliasField).get<std::string>())]
+                        .prerequisiteForInput = true;
+                }
+            }
+        }
+    }
+
+    Json const& mBindings;
+    size_t mStorageBytes{0};
+    bool mHasPackedNvfp4Weights{false};
+};
+
+void materializePersistentWeights(Json const& bindings, CheckpointBindingPlan const& plan,
+    CheckpointSources const& sources, std::vector<Tensor>& preparedWeights, cudaStream_t stream,
+    std::function<void()> const& checkCancelled)
+{
+    for (auto const phase : {CheckpointWeightPhase::kPrerequisite, CheckpointWeightPhase::kWeight})
+    {
+        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+        {
+            Json const& binding = bindings[bindingIndex];
+            if (!plan.layouts[bindingIndex].materialize || checkpointWeightPhase(binding) != phase
+                || (plan.layouts[bindingIndex].refit && !plan.layouts[bindingIndex].prerequisiteForInput))
+            {
+                continue;
+            }
+            CheckpointReader& checkpoint = sources.forBinding(binding);
+            materializeBinding(
+                checkpoint, binding, preparedWeights, preparedWeights[bindingIndex], stream, checkCancelled);
+        }
+    }
+    ELLM_CHECK(sources.component->registeredBytes() == 0,
+        "Checkpoint source mappings remain registered after component weight materialization");
+    ELLM_CHECK(sources.target == nullptr || sources.target->registeredBytes() == 0,
+        "Checkpoint source mappings remain registered after target weight materialization");
+}
+
+struct DeferredCheckpointWeights
+{
+    std::shared_ptr<CheckpointReader> component;
+    std::shared_ptr<CheckpointReader> target;
+    std::unordered_map<std::string, Json> bindings;
+    // Prerequisite views can outlive the manager that transferred this source.
+    std::shared_ptr<Tensor> prerequisiteStorage;
+    std::vector<Tensor> prerequisites;
+    std::function<void()> checkCancelled;
+
+    void materialize(std::vector<Tensor>& outputs, cudaStream_t stream)
+    {
+        auto const prepared = makeTransformViews(outputs);
+        materializePhase(CheckpointWeightPhase::kPrerequisite, prepared, outputs, stream);
+        materializePhase(CheckpointWeightPhase::kWeight, prepared, outputs, stream);
+        ELLM_CHECK(component->registeredBytes() == 0 && (target == nullptr || target->registeredBytes() == 0),
+            "Checkpoint mappings remain registered after refit batch materialization");
+    }
+
+private:
+    std::vector<Tensor> makeTransformViews(std::vector<Tensor>& outputs)
+    {
+        std::vector<Tensor> prepared;
+        for (auto& tensor : prerequisites)
+        {
+            prepared.emplace_back(
+                tensor.rawPointer(), tensor.getShape(), tensor.getDeviceType(), tensor.getDataType(), tensor.getName());
+        }
+        for (auto& tensor : outputs)
+        {
+            prepared.emplace_back(
+                tensor.rawPointer(), tensor.getShape(), tensor.getDeviceType(), tensor.getDataType(), tensor.getName());
+        }
+        return prepared;
+    }
+
+    void materializePhase(CheckpointWeightPhase phase, std::vector<Tensor> const& prepared,
+        std::vector<Tensor>& outputs, cudaStream_t stream)
+    {
+        for (auto& tensor : outputs)
+        {
+            Json const& binding = bindings.at(tensor.getName());
+            if (binding.contains(kStorageAliasField) || checkpointWeightPhase(binding) != phase)
+            {
+                continue;
+            }
+            auto const& checkpoint = binding.value("checkpoint_source", "component") == "target" ? target : component;
+            ELLM_CHECK(checkpoint != nullptr, "Missing deferred checkpoint reader");
+            materializeBinding(*checkpoint, binding, prepared, tensor, stream, checkCancelled);
+        }
+    }
+};
+
+std::unique_ptr<RefitWeightSet> makeDeferredRefitWeights(Json const& bindings, CheckpointBindingPlan const& plan,
+    CheckpointSources const& sources, std::shared_ptr<Tensor> const& storage, std::vector<Tensor>& preparedWeights,
+    std::function<void()> const& checkCancelled)
+{
+    auto refit = std::make_unique<RefitWeightSet>();
+    auto source = std::make_shared<DeferredCheckpointWeights>();
+    source->component = sources.component;
+    source->target = sources.sharedTarget ? sources.component : sources.target;
+    source->checkCancelled = checkCancelled;
+    std::unordered_set<std::string> prerequisites;
+    for (size_t index = 0; index < bindings.size(); ++index)
+    {
+        if (!plan.layouts[index].refit)
+        {
+            continue;
+        }
+        Json const& binding = bindings[index];
+        RefitWeightSpec spec{binding.at("engine_name").get<std::string>(), plan.layouts[index].shape,
+            plan.layouts[index].dtype, binding.value(kStorageAliasField, "")};
+        std::string const dependency = binding.value("activation_permutation_engine_name", "");
+        if (!dependency.empty())
+        {
+            size_t const prerequisite = plan.bindingIndices.at(dependency);
+            if (plan.layouts[prerequisite].refit)
+            {
+                spec.dependencies.push_back(dependency);
+            }
+            else if (prerequisites.insert(dependency).second)
+            {
+                auto& tensor = preparedWeights[prerequisite];
+                source->prerequisiteStorage = storage;
+                source->prerequisites.emplace_back(tensor.rawPointer(), tensor.getShape(), tensor.getDeviceType(),
+                    tensor.getDataType(), tensor.getName());
+            }
+        }
+        source->bindings.emplace(spec.name, binding);
+        refit->weights.push_back(std::move(spec));
+    }
+    refit->materialize = [source](std::vector<Tensor>& outputs, cudaStream_t batchStream) {
+        source->materialize(outputs, batchStream);
+    };
+    return refit;
+}
+
+void applyTensorParallelRank(Json& bindings, std::optional<int32_t> tpRank, std::optional<int32_t> tpSize)
+{
     ELLM_CHECK(
         tpRank.has_value() == tpSize.has_value(), "External weight TP rank and TP size must be provided together");
     ELLM_CHECK(!tpRank.has_value() || *tpRank >= 0, "External weight TP rank must be nonnegative");
@@ -527,9 +994,99 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
         ELLM_CHECK(!tpSize.has_value() || shardSize == *tpSize, "tp_shard.size does not match the runtime TP size");
         shard["rank"] = *tpRank;
     }
+}
 
-    using Clock = std::chrono::steady_clock;
-    auto const start = Clock::now();
+Json prepareCheckpointBindings(Json const& config, std::filesystem::path const& configPath,
+    std::optional<int32_t> tpRank, std::optional<int32_t> tpSize)
+{
+    Json bindings = config.value("checkpoint_weight_bindings", Json::array());
+    ELLM_CHECK(bindings.is_array(), "checkpoint_weight_bindings must be an array in " + configPath.string());
+    ELLM_CHECK(config.contains("ple_pool") || std::none_of(bindings.begin(), bindings.end(), isPleEmbeddingBinding),
+        "PLE checkpoint bindings require a pool artifact; re-export and rebuild legacy PLE engines.");
+    if (config.contains("ple_pool"))
+    {
+        ELLM_CHECK(config.at("ple_pool").is_object(), "ple_pool must be an object");
+        bindings.erase(std::remove_if(bindings.begin(), bindings.end(), isPleEmbeddingBinding), bindings.end());
+    }
+    applyTensorParallelRank(bindings, tpRank, tpSize);
+
+    return bindings;
+}
+
+struct PluginResourceParts
+{
+    Tensor const* weight{nullptr};
+    Tensor const* scale{nullptr};
+};
+
+std::unordered_map<int32_t, PluginResourceParts> collectPluginResources(
+    Json const& bindings, std::vector<Tensor> const& preparedWeights)
+{
+    std::unordered_map<int32_t, PluginResourceParts> pluginResources;
+    for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+    {
+        Json const& binding = bindings[bindingIndex];
+        if (!isPluginResourceBinding(binding))
+        {
+            continue;
+        }
+        int32_t const resourceId = binding.at("plugin_resource_id").get<int32_t>();
+        ELLM_CHECK(resourceId >= 0, "plugin_resource_id must be nonnegative");
+        std::string const kind = binding.at("plugin_resource_kind").get<std::string>();
+        PluginResourceParts& parts = pluginResources[resourceId];
+        if (kind == "weight")
+        {
+            ELLM_CHECK(parts.weight == nullptr, "Duplicate plugin weight resource id");
+            parts.weight = &preparedWeights[bindingIndex];
+        }
+        else
+        {
+            ELLM_CHECK(kind == "scale", "Unsupported plugin resource kind: " + kind);
+            ELLM_CHECK(parts.scale == nullptr, "Duplicate plugin scale resource id");
+            parts.scale = &preparedWeights[bindingIndex];
+        }
+    }
+    return pluginResources;
+}
+
+void validatePluginResource(PluginResourceParts const& parts)
+{
+    ELLM_CHECK(parts.weight != nullptr && parts.scale != nullptr,
+        "Fused NVFP4 plugin resource is missing its weight or scale");
+    Coords const weightShape = parts.weight->getShape();
+    Coords const scaleShape = parts.scale->getShape();
+    ELLM_CHECK(parts.weight->getDataType() == trt_edgellm::DataType::kUINT8,
+        "Fused NVFP4 plugin weights must use packed UINT8 storage");
+    ELLM_CHECK(parts.scale->getDataType() == trt_edgellm::DataType::kFP8,
+        "Fused NVFP4 plugin block scales must use FP8 storage");
+    ELLM_CHECK(weightShape.getNumDims() == 2 && scaleShape.getNumDims() == 2 && weightShape[0] == scaleShape[0],
+        "Fused NVFP4 plugin resource shapes are inconsistent");
+    ELLM_CHECK(weightShape[0] <= std::numeric_limits<int32_t>::max()
+            && weightShape[1] <= std::numeric_limits<int32_t>::max() / 2
+            && scaleShape[1] <= std::numeric_limits<int32_t>::max(),
+        "Fused NVFP4 plugin resource shape exceeds INT32 limits");
+    int32_t const inFeatures = static_cast<int32_t>(weightShape[1] * 2);
+    int32_t const scaleCols = static_cast<int32_t>(scaleShape[1]);
+    ELLM_CHECK(inFeatures % 16 == 0 && scaleCols == inFeatures / 16,
+        "Fused NVFP4 plugin resource weight and scale widths are inconsistent");
+}
+
+void registerPluginResource(int32_t deviceId, int32_t resourceId, PluginResourceParts const& parts)
+{
+    validatePluginResource(parts);
+    int32_t const outFeatures = static_cast<int32_t>(parts.weight->getShape()[0]);
+    int32_t const inFeatures = static_cast<int32_t>(parts.weight->getShape()[1] * 2);
+    int32_t const scaleCols = static_cast<int32_t>(parts.scale->getShape()[1]);
+    ELLM_CHECK(registerPluginWeightResource(deviceId, resourceId, parts.weight->rawPointer(), parts.scale->rawPointer(),
+                   outFeatures, inFeatures, scaleCols),
+        "Fused NVFP4 plugin rejected external weight resource " + std::to_string(resourceId));
+}
+
+} // namespace
+
+struct ExternalWeightManager::LoadStatistics
+{
+    Clock::time_point const start = Clock::now();
     std::chrono::milliseconds checkpointIndexTime{0};
     std::chrono::milliseconds checkpointValidationTime{0};
     std::chrono::milliseconds checkpointRegistrationTime{0};
@@ -537,420 +1094,208 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
     std::chrono::milliseconds transformTime{0};
     size_t weightArenaBytes = 0;
     size_t aliasedWeightBytes = 0;
-    size_t sharedWeightBytes = 0;
     size_t peakRegisteredSourceBytes = 0;
-    if (bindings.empty())
+
+    void recordSourceRegistration(CheckpointSources const& sources)
     {
-        loadSidecars(engineDir, configPath, config, mWeights, mHostWeights, stream);
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-    }
-    else
-    {
-        std::filesystem::path componentDir = componentCheckpointDir;
-        if (componentDir.empty())
+        auto registrationTime = sources.component->registrationTime();
+        peakRegisteredSourceBytes = sources.component->peakRegisteredBytes();
+        if (sources.target != nullptr)
         {
-            componentDir = config.value("checkpoint_dir", "");
-        }
-        ELLM_CHECK(!componentDir.empty(), "A component checkpoint directory is required for runtime weight loading");
-
-        std::vector<std::string> componentKeys;
-        std::vector<std::string> targetKeys;
-        for (auto const& binding : bindings)
-        {
-            std::string const source = binding.value("checkpoint_source", "component");
-            if (source == "component")
-            {
-                appendCheckpointKeys(binding, componentKeys);
-            }
-            else
-            {
-                ELLM_CHECK(source == "target", "Unsupported checkpoint_source: " + source);
-                ELLM_CHECK(
-                    !targetCheckpointDir.empty(), "A target checkpoint directory is required for target-model weights");
-                appendCheckpointKeys(binding, targetKeys);
-            }
-        }
-
-        bool const sharedTarget = !targetKeys.empty()
-            && std::filesystem::absolute(componentDir).lexically_normal()
-                == std::filesystem::absolute(targetCheckpointDir).lexically_normal();
-        if (sharedTarget)
-        {
-            componentKeys.insert(componentKeys.end(), targetKeys.begin(), targetKeys.end());
-        }
-
-        std::vector<CheckpointReader::TensorLocation> componentLocations = checkpointLocations(bindings, "component");
-        std::vector<CheckpointReader::TensorLocation> targetLocations = checkpointLocations(bindings, "target");
-        if (sharedTarget)
-        {
-            componentLocations.insert(componentLocations.end(), std::make_move_iterator(targetLocations.begin()),
-                std::make_move_iterator(targetLocations.end()));
-            targetLocations.clear();
-        }
-
-        auto phaseStart = Clock::now();
-        CheckpointReader component(componentDir, componentLocations);
-        std::unique_ptr<CheckpointReader> target;
-        if (!targetKeys.empty() && !sharedTarget)
-        {
-            target = std::make_unique<CheckpointReader>(targetCheckpointDir, targetLocations);
-        }
-        checkpointIndexTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
-
-        ELLM_CHECK(config.contains("checkpoint_identity"),
-            "Runtime config with checkpoint-backed weights has no checkpoint identity; rebuild the engine");
-        Json const& identity = config["checkpoint_identity"];
-        ELLM_CHECK(identity.is_object() && identity.value("version", 0) == 1 && identity.contains("sources")
-                && identity["sources"].is_object(),
-            "Malformed checkpoint_identity in " + configPath.string());
-        Json const& sources = identity["sources"];
-        phaseStart = Clock::now();
-        if (!componentKeys.empty())
-        {
-            ELLM_CHECK(sources.contains("component"), "Runtime config has no identity for its component checkpoint");
-            bool const unchanged = checkpointFilesUnchanged(componentDir, sources["component"]);
-            validateCheckpointIdentity(component, sources["component"], "component", !unchanged);
-        }
-        if (!targetKeys.empty())
-        {
-            ELLM_CHECK(sources.contains("target"), "Runtime config has no identity for its target checkpoint");
-            std::filesystem::path const& targetDir = sharedTarget ? componentDir : targetCheckpointDir;
-            bool const unchanged = checkpointFilesUnchanged(targetDir, sources["target"]);
-            validateCheckpointIdentity(sharedTarget ? component : *target, sources["target"], "target", !unchanged);
-        }
-        checkpointValidationTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
-
-        auto checkpointFor = [&](Json const& binding) -> CheckpointReader& {
-            std::string const source = binding.value("checkpoint_source", "component");
-            if (source == "component")
-            {
-                return component;
-            }
-            ELLM_CHECK(source == "target", "Unsupported checkpoint_source: " + source);
-            ELLM_CHECK(
-                !targetCheckpointDir.empty(), "A target checkpoint directory is required for target-model weights");
-            if (sharedTarget)
-            {
-                return component;
-            }
-            ELLM_CHECK(target != nullptr, "Target checkpoint reader was not initialized");
-            return *target;
-        };
-
-        phaseStart = Clock::now();
-        struct BindingLayout
-        {
-            Coords shape;
-            nvinfer1::DataType dtype{nvinfer1::DataType::kFLOAT};
-            size_t offset{0};
-            bool materialize{true};
-            void* shared{nullptr}; //!< Address of an identical tensor another engine's manager already holds.
-        };
-        std::vector<BindingLayout> layouts(bindings.size());
-        std::unordered_map<std::string, size_t> bindingIndices;
-        size_t storageBytes = 0;
-        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
-        {
-            Json const& binding = bindings[bindingIndex];
-            ELLM_CHECK(binding.is_object(), "checkpoint_weight_bindings entries must be objects");
-            ELLM_CHECK(binding.contains("engine_name") && binding["engine_name"].is_string(),
-                "Checkpoint binding is missing engine_name");
-            std::string const name = binding["engine_name"].get<std::string>();
-            ELLM_CHECK(
-                bindingIndices.emplace(name, bindingIndex).second, "Duplicate checkpoint binding engine_name: " + name);
-            Coords const shape = bindingShape(binding);
-            ELLM_CHECK(binding.contains("dtype") && binding["dtype"].is_string(),
-                "Checkpoint binding is missing its destination dtype: " + binding.value("engine_name", ""));
-            nvinfer1::DataType const dtype
-                = safetensors::dataTypeFromString(binding["dtype"].get_ref<std::string const&>());
-            layouts[bindingIndex].shape = shape;
-            layouts[bindingIndex].dtype = dtype;
-
-            Json contract = binding;
-            contract.erase("checkpoint_source");
-            std::string const contractText = contract.dump();
-            if (sharedWeightsFrom != nullptr && binding.value("checkpoint_source", "component") == "target"
-                && !binding.contains(kStorageAliasField) && !isPluginResourceBinding(binding)
-                && !isEmbeddingBinding(binding) && !isPleEmbeddingBinding(binding))
-            {
-                Tensor const* const peer = sharedWeightsFrom->findSharedWeight(name, contractText);
-                if (peer != nullptr && peer->getShape() == shape && peer->getDataType() == dtype)
-                {
-                    layouts[bindingIndex].shared = const_cast<void*>(peer->rawPointer());
-                    layouts[bindingIndex].materialize = false;
-                    sharedWeightBytes += static_cast<size_t>(shape.volume()) * utils::getTypeSize(dtype);
-                }
-            }
-            mBindingContracts[name] = contractText;
-        }
-        bool const hasPackedNvfp4Weights = std::any_of(bindings.begin(), bindings.end(),
-            [](Json const& binding) { return !binding.contains(kStorageAliasField) && isPackedNvfp4Binding(binding); });
-        auto allocateBindings = [&](bool packedNvfp4) {
-            for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
-            {
-                Json const& binding = bindings[bindingIndex];
-                if (binding.contains(kStorageAliasField) || isPackedNvfp4Binding(binding) != packedNvfp4
-                    || layouts[bindingIndex].shared != nullptr)
-                {
-                    continue;
-                }
-                BindingLayout& layout = layouts[bindingIndex];
-                size_t const bytes = static_cast<size_t>(layout.shape.volume()) * utils::getTypeSize(layout.dtype);
-                ELLM_CHECK(bytes > 0, "Checkpoint binding has an empty tensor: " + binding.value("engine_name", ""));
-                storageBytes = alignWeightBytes(storageBytes);
-                layout.offset = storageBytes;
-                ELLM_CHECK(bytes <= std::numeric_limits<size_t>::max() - storageBytes, "Weight arena size overflow");
-                storageBytes += bytes;
-            }
-        };
-        allocateBindings(/*packedNvfp4=*/true);
-        allocateBindings(/*packedNvfp4=*/false);
-        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
-        {
-            Json const& binding = bindings[bindingIndex];
-            if (!binding.contains(kStorageAliasField))
-            {
-                continue;
-            }
-            ELLM_CHECK(binding[kStorageAliasField].is_string(), "storage_alias_of must name an engine binding");
-            std::string const targetName = binding[kStorageAliasField].get<std::string>();
-            auto const target = bindingIndices.find(targetName);
-            ELLM_CHECK(
-                target != bindingIndices.end(), "Checkpoint storage alias names an unknown binding: " + targetName);
-            ELLM_CHECK(target->second != bindingIndex, "Checkpoint binding cannot alias itself: " + targetName);
-            validateStorageAlias(binding, bindings[target->second]);
-
-            BindingLayout& layout = layouts[bindingIndex];
-            BindingLayout const& targetLayout = layouts[target->second];
-            ELLM_CHECK(targetLayout.shared == nullptr, "A storage alias cannot target a weight shared with another engine");
-            ELLM_CHECK(layout.shape == targetLayout.shape && layout.dtype == targetLayout.dtype,
-                "Checkpoint storage alias shape or dtype differs from target: "
-                    + binding["engine_name"].get<std::string>());
-            layout.offset = targetLayout.offset;
-            layout.materialize = false;
-            size_t const bytes = static_cast<size_t>(layout.shape.volume()) * utils::getTypeSize(layout.dtype);
-            ELLM_CHECK(
-                bytes <= std::numeric_limits<size_t>::max() - aliasedWeightBytes, "Aliased weight byte count overflow");
-            aliasedWeightBytes += bytes;
-        }
-        storageBytes = alignWeightBytes(storageBytes);
-        ELLM_CHECK(
-            storageBytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()), "Weight arena is too large");
-        size_t const arenaAlignmentPadding = hasPackedNvfp4Weights ? kPackedNvfp4ArenaAlignment - 1 : 0;
-        ELLM_CHECK(arenaAlignmentPadding <= std::numeric_limits<size_t>::max() - storageBytes,
-            "Aligned weight arena size overflow");
-        size_t const allocationBytes = storageBytes + arenaAlignmentPadding;
-        // Every binding may be shared with another engine's manager: then there is nothing to allocate here.
-        if (allocationBytes > 0)
-        {
-            mWeightStorage = Tensor(Coords{static_cast<int64_t>(allocationBytes)}, DeviceType::kGPU,
-                nvinfer1::DataType::kUINT8, "ExternalWeightManager::weightArena");
-        }
-        weightArenaBytes = allocationBytes;
-        arenaAllocationTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
-
-        phaseStart = Clock::now();
-        auto* storage = allocationBytes > 0 ? static_cast<uint8_t*>(mWeightStorage.rawPointer()) : nullptr;
-        if (hasPackedNvfp4Weights)
-        {
-            uintptr_t const address = reinterpret_cast<uintptr_t>(storage);
-            uintptr_t const alignedAddress
-                = (address + kPackedNvfp4ArenaAlignment - 1) & ~(kPackedNvfp4ArenaAlignment - 1);
-            storage = reinterpret_cast<uint8_t*>(alignedAddress);
-        }
-        std::vector<Tensor> preparedWeights;
-        preparedWeights.reserve(bindings.size());
-        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
-        {
-            Json const& binding = bindings[bindingIndex];
-            BindingLayout const& layout = layouts[bindingIndex];
-            preparedWeights.emplace_back(layout.shared != nullptr ? static_cast<void*>(layout.shared)
-                                                                  : static_cast<void*>(storage + layout.offset),
-                layout.shape, DeviceType::kGPU, layout.dtype, binding.at("engine_name").get<std::string>());
-        }
-        auto materializePhase = [&](CheckpointWeightPhase phase) {
-            for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
-            {
-                Json const& binding = bindings[bindingIndex];
-                if (!layouts[bindingIndex].materialize || checkpointWeightPhase(binding) != phase)
-                {
-                    continue;
-                }
-                CheckpointReader& checkpoint = checkpointFor(binding);
-                std::vector<std::string> keys;
-                appendCheckpointKeys(binding, keys);
-                bool const managesSourceRegistration = checkpointWeightManagesSourceRegistration(binding);
-                if (!managesSourceRegistration)
-                {
-                    checkpoint.registerTensors(keys);
-                }
-                peakRegisteredSourceBytes = std::max(peakRegisteredSourceBytes, component.peakRegisteredBytes());
-                if (target != nullptr)
-                {
-                    peakRegisteredSourceBytes = std::max(peakRegisteredSourceBytes, target->peakRegisteredBytes());
-                }
-                try
-                {
-                    loadCheckpointWeight(checkpoint, binding, preparedWeights, preparedWeights[bindingIndex], stream);
-                    if (!managesSourceRegistration)
-                    {
-                        CUDA_CHECK(cudaStreamSynchronize(stream));
-                    }
-                    peakRegisteredSourceBytes = std::max(peakRegisteredSourceBytes, checkpoint.peakRegisteredBytes());
-                }
-                catch (...)
-                {
-                    // The source registration must outlive any transform already
-                    // queued on this stream, even when a later launch fails.
-                    cudaError_t const drainStatus = cudaStreamSynchronize(stream);
-                    if (drainStatus != cudaSuccess)
-                    {
-                        LOG_WARNING(
-                            "Failed to drain checkpoint weight transforms: %s", cudaGetErrorString(drainStatus));
-                    }
-                    checkpoint.unregisterTensors();
-                    throw;
-                }
-                if (!managesSourceRegistration)
-                {
-                    checkpoint.unregisterTensors();
-                    checkpoint.discardTensors(keys);
-                }
-            }
-        };
-        materializePhase(CheckpointWeightPhase::kPrerequisite);
-        materializePhase(CheckpointWeightPhase::kWeight);
-        ELLM_CHECK(component.registeredBytes() == 0,
-            "Checkpoint source mappings remain registered after component weight materialization");
-        ELLM_CHECK(target == nullptr || target->registeredBytes() == 0,
-            "Checkpoint source mappings remain registered after target weight materialization");
-        auto registrationTime = component.registrationTime();
-        if (target != nullptr)
-        {
-            registrationTime += target->registrationTime();
+            registrationTime += sources.target->registrationTime();
+            peakRegisteredSourceBytes = std::max(peakRegisteredSourceBytes, sources.target->peakRegisteredBytes());
         }
         checkpointRegistrationTime = std::chrono::duration_cast<std::chrono::milliseconds>(registrationTime);
-        transformTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
-
-        struct PluginResourceParts
-        {
-            Tensor const* weight{nullptr};
-            Tensor const* scale{nullptr};
-        };
-        std::unordered_map<int32_t, PluginResourceParts> pluginResources;
-        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
-        {
-            Json const& binding = bindings[bindingIndex];
-            if (!isPluginResourceBinding(binding))
-            {
-                continue;
-            }
-            int32_t const resourceId = binding.at("plugin_resource_id").get<int32_t>();
-            ELLM_CHECK(resourceId >= 0, "plugin_resource_id must be nonnegative");
-            std::string const kind = binding.at("plugin_resource_kind").get<std::string>();
-            PluginResourceParts& parts = pluginResources[resourceId];
-            if (kind == "weight")
-            {
-                ELLM_CHECK(parts.weight == nullptr, "Duplicate plugin weight resource id");
-                parts.weight = &preparedWeights[bindingIndex];
-            }
-            else
-            {
-                ELLM_CHECK(kind == "scale", "Unsupported plugin resource kind: " + kind);
-                ELLM_CHECK(parts.scale == nullptr, "Duplicate plugin scale resource id");
-                parts.scale = &preparedWeights[bindingIndex];
-            }
-        }
-        int32_t deviceId = -1;
-        CUDA_CHECK(cudaGetDevice(&deviceId));
-        mPluginResourceRegistrations.reserve(mPluginResourceRegistrations.size() + pluginResources.size());
-        for (auto const& [resourceId, parts] : pluginResources)
-        {
-            ELLM_CHECK(parts.weight != nullptr && parts.scale != nullptr,
-                "Fused NVFP4 plugin resource is missing its weight or scale");
-            Coords const weightShape = parts.weight->getShape();
-            Coords const scaleShape = parts.scale->getShape();
-            ELLM_CHECK(parts.weight->getDataType() == nvinfer1::DataType::kUINT8,
-                "Fused NVFP4 plugin weights must use packed UINT8 storage");
-            ELLM_CHECK(parts.scale->getDataType() == nvinfer1::DataType::kFP8,
-                "Fused NVFP4 plugin block scales must use FP8 storage");
-            ELLM_CHECK(weightShape.getNumDims() == 2 && scaleShape.getNumDims() == 2 && weightShape[0] == scaleShape[0],
-                "Fused NVFP4 plugin resource shapes are inconsistent");
-            ELLM_CHECK(weightShape[0] <= std::numeric_limits<int32_t>::max()
-                    && weightShape[1] <= std::numeric_limits<int32_t>::max() / 2
-                    && scaleShape[1] <= std::numeric_limits<int32_t>::max(),
-                "Fused NVFP4 plugin resource shape exceeds INT32 limits");
-            int32_t const outFeatures = static_cast<int32_t>(weightShape[0]);
-            int32_t const inFeatures = static_cast<int32_t>(weightShape[1] * 2);
-            int32_t const scaleCols = static_cast<int32_t>(scaleShape[1]);
-            ELLM_CHECK(inFeatures % 16 == 0 && scaleCols == inFeatures / 16,
-                "Fused NVFP4 plugin resource weight and scale widths are inconsistent");
-            ELLM_CHECK(registerPluginWeightResource(deviceId, resourceId, parts.weight->rawPointer(),
-                           parts.scale->rawPointer(), outFeatures, inFeatures, scaleCols),
-                "Fused NVFP4 plugin rejected external weight resource " + std::to_string(resourceId));
-            mPluginResourceRegistrations.push_back(PluginResourceRegistration{deviceId, resourceId});
-        }
-
-        for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
-        {
-            Json const& binding = bindings[bindingIndex];
-            BindingLayout const& layout = layouts[bindingIndex];
-            Tensor tensor = std::move(preparedWeights[bindingIndex]);
-            if (isPluginResourceBinding(binding))
-            {
-                mPluginResourceTensors.push_back(std::move(tensor));
-            }
-            else if (isEmbeddingBinding(binding))
-            {
-                ELLM_CHECK(!mEmbedding.has_value(), "Runtime config has multiple embedding bindings");
-                if (binding.at("engine_name").get<std::string>() != "__embedding__")
-                {
-                    mWeights.emplace_back(storage + layout.offset, layout.shape, DeviceType::kGPU, layout.dtype,
-                        binding.at("engine_name").get<std::string>());
-                }
-                mEmbedding = std::move(tensor);
-            }
-            else if (isPleEmbeddingBinding(binding))
-            {
-                ELLM_CHECK(!mPleEmbedding.has_value(), "Runtime config has multiple PLE embedding bindings");
-                mPleEmbedding = std::move(tensor);
-            }
-            else
-            {
-                mWeights.push_back(std::move(tensor));
-            }
-        }
     }
 
-    // This is the startup/inference boundary. Source-layout tensors and
-    // checkpoint mappings are gone; only immutable engine inputs and plugin
-    // resources remain.
-    mLoaded = true;
-    if (!mWeights.empty() || !mPluginResourceTensors.empty() || mEmbedding.has_value() || mPleEmbedding.has_value())
+    void report(int32_t modelWeightTensorCount, bool hasEmbedding, bool sidecars) const
     {
-        int32_t const modelWeightTensorCount = static_cast<int32_t>(mWeights.size() + mPluginResourceTensors.size());
-        auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
-        if (bindings.empty())
+        if (modelWeightTensorCount == 0 && !hasEmbedding)
         {
-            LOG_INFO("Loaded %d transformed model weight tensor(s)%s%s in %lld ms", modelWeightTensorCount,
-                mEmbedding.has_value() ? " and the embedding table" : "",
-                mPleEmbedding.has_value() ? " and the PLE table" : "", static_cast<long long>(elapsed.count()));
+            return;
+        }
+        auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
+        if (sidecars)
+        {
+            LOG_INFO("Loaded %d transformed model weight tensor(s)%s in %lld ms", modelWeightTensorCount,
+                hasEmbedding ? " and the embedding table" : "", static_cast<long long>(elapsed.count()));
         }
         else
         {
             LOG_INFO(
-                "Prepared %d model weight tensor(s)%s%s from checkpoint in %lld ms "
+                "Prepared %d model weight tensor(s)%s from checkpoint in %lld ms "
                 "(index %lld ms, validate %lld ms, map/register %lld ms, peak mapped source %zu bytes, "
-                "arena %zu bytes, shared with the target engine %zu bytes, aliases saved %zu bytes in %lld ms, transform %lld ms)",
-                modelWeightTensorCount, mEmbedding.has_value() ? " and the embedding table" : "",
-                mPleEmbedding.has_value() ? " and the PLE table" : "", static_cast<long long>(elapsed.count()),
-                static_cast<long long>(checkpointIndexTime.count()),
+                "arena %zu bytes, aliases saved %zu bytes in %lld ms, transform %lld ms)",
+                modelWeightTensorCount, hasEmbedding ? " and the embedding table" : "",
+                static_cast<long long>(elapsed.count()), static_cast<long long>(checkpointIndexTime.count()),
                 static_cast<long long>(checkpointValidationTime.count()),
                 static_cast<long long>(checkpointRegistrationTime.count()), peakRegisteredSourceBytes, weightArenaBytes,
-                sharedWeightBytes, aliasedWeightBytes, static_cast<long long>(arenaAllocationTime.count()),
+                aliasedWeightBytes, static_cast<long long>(arenaAllocationTime.count()),
                 static_cast<long long>(transformTime.count()));
         }
     }
+};
+
+ExternalWeightManager::ExternalWeightManager(ExternalWeightManager&& other) noexcept
+{
+    *this = std::move(other);
+}
+
+ExternalWeightManager& ExternalWeightManager::operator=(ExternalWeightManager&& other) noexcept
+{
+    if (this == &other)
+    {
+        return *this;
+    }
+    releasePluginResources();
+    mWeightStorage = std::move(other.mWeightStorage);
+    mRefitWeights = std::move(other.mRefitWeights);
+    mWeights = std::move(other.mWeights);
+    mPluginResourceTensors = std::move(other.mPluginResourceTensors);
+    mPluginResourceRegistrations = std::move(other.mPluginResourceRegistrations);
+    mEmbedding = std::move(other.mEmbedding);
+    mLoaded = std::exchange(other.mLoaded, false);
+    mValidated = std::exchange(other.mValidated, false);
+    mRegistered = std::exchange(other.mRegistered, false);
+    mRefitTaken = std::exchange(other.mRefitTaken, false);
+    other.mPluginResourceRegistrations.clear();
+    return *this;
+}
+
+ExternalWeightManager::~ExternalWeightManager() noexcept
+{
+    releasePluginResources();
+}
+
+void ExternalWeightManager::releasePluginResources() noexcept
+{
+    for (PluginResourceRegistration const& registration : mPluginResourceRegistrations)
+    {
+        if (!unregisterPluginWeightResource(registration.deviceId, registration.resourceId))
+        {
+            LOG_WARNING("Failed to unregister fused NVFP4 weight resource %d on device %d", registration.resourceId,
+                registration.deviceId);
+        }
+    }
+    mPluginResourceRegistrations.clear();
+}
+
+void ExternalWeightManager::registerPluginResources(Json const& bindings, std::vector<Tensor> const& preparedWeights)
+{
+    auto const pluginResources = collectPluginResources(bindings, preparedWeights);
+    int32_t deviceId = -1;
+    CUDA_CHECK(cudaGetDevice(&deviceId));
+    mPluginResourceRegistrations.reserve(mPluginResourceRegistrations.size() + pluginResources.size());
+    for (auto const& [resourceId, parts] : pluginResources)
+    {
+        registerPluginResource(deviceId, resourceId, parts);
+        mPluginResourceRegistrations.push_back(PluginResourceRegistration{deviceId, resourceId});
+    }
+}
+
+void ExternalWeightManager::publishPersistentWeights(Json const& bindings, std::vector<Tensor>& preparedWeights)
+{
+    for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+    {
+        Json const& binding = bindings[bindingIndex];
+        Tensor tensor = std::move(preparedWeights[bindingIndex]);
+        if (binding.value("destination", "input") == "refit")
+        {
+            continue;
+        }
+        else if (isPluginResourceBinding(binding))
+        {
+            mPluginResourceTensors.push_back(std::move(tensor));
+        }
+        else if (isEmbeddingBinding(binding))
+        {
+            ELLM_CHECK(!mEmbedding.has_value(), "Runtime config has multiple embedding bindings");
+            if (binding.at("engine_name").get<std::string>() != "__embedding__")
+            {
+                mWeights.emplace_back(tensor.rawPointer(), tensor.getShape(), DeviceType::kGPU, tensor.getDataType(),
+                    binding.at("engine_name").get<std::string>());
+            }
+            mEmbedding = std::move(tensor);
+        }
+        else
+        {
+            mWeights.push_back(std::move(tensor));
+        }
+    }
+}
+
+void ExternalWeightManager::loadCheckpointWeights(Json const& config, Json const& bindings,
+    std::filesystem::path const& configPath, std::filesystem::path const& componentCheckpointDir,
+    std::filesystem::path const& targetCheckpointDir, cudaStream_t stream, std::function<void()> const& checkCancelled,
+    LoadStatistics& stats)
+{
+    CheckpointSources sources;
+    sources.open(config, bindings, componentCheckpointDir, targetCheckpointDir);
+    sources.validate(config, configPath, targetCheckpointDir);
+    stats.checkpointIndexTime = sources.checkpointIndexTime;
+    stats.checkpointValidationTime = sources.checkpointValidationTime;
+
+    auto phaseStart = Clock::now();
+    CheckpointBindingPlan const plan(bindings);
+    mWeightStorage = plan.allocateStorage(checkCancelled);
+    stats.weightArenaBytes = mWeightStorage ? static_cast<size_t>(mWeightStorage->getShape().volume()) : 0;
+    stats.aliasedWeightBytes = plan.aliasedWeightBytes;
+    stats.arenaAllocationTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
+
+    phaseStart = Clock::now();
+    auto preparedWeights = plan.makeViews(mWeightStorage);
+    materializePersistentWeights(bindings, plan, sources, preparedWeights, stream, checkCancelled);
+    stats.recordSourceRegistration(sources);
+    stats.transformTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
+
+    if (mRefitWeights != nullptr)
+    {
+        mRefitWeights
+            = makeDeferredRefitWeights(bindings, plan, sources, mWeightStorage, preparedWeights, checkCancelled);
+    }
+    registerPluginResources(bindings, preparedWeights);
+    publishPersistentWeights(bindings, preparedWeights);
+}
+
+void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::filesystem::path const& configPath,
+    cudaStream_t stream, std::filesystem::path const& componentCheckpointDir,
+    std::filesystem::path const& targetCheckpointDir, std::optional<int32_t> tpRank, std::optional<int32_t> tpSize,
+    std::function<void()> const& checkCancelled)
+{
+    if (checkCancelled)
+    {
+        checkCancelled();
+    }
+    NVTX_SCOPED_RANGE(nvtx_model_weight_preparation, "MODEL_WEIGHT_PREPARATION", nvtx_colors::YELLOW);
+    ELLM_CHECK(!mLoaded, "ExternalWeightManager::load called more than once");
+    Json const config = readConfig(configPath);
+    if (validateWeightlessConfig(config))
+    {
+        mRefitWeights = std::make_unique<RefitWeightSet>();
+    }
+    Json const bindings = prepareCheckpointBindings(config, configPath, tpRank, tpSize);
+
+    LoadStatistics stats;
+    if (bindings.empty())
+    {
+        loadSidecars(engineDir, configPath, config, mWeights, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    else
+    {
+        loadCheckpointWeights(
+            config, bindings, configPath, componentCheckpointDir, targetCheckpointDir, stream, checkCancelled, stats);
+    }
+
+    if (checkCancelled)
+    {
+        checkCancelled();
+    }
+
+    // Deferred refit retains its checkpoint readers, but no source mappings remain CUDA-registered.
+    mLoaded = true;
+    stats.report(static_cast<int32_t>(mWeights.size() + mPluginResourceTensors.size()), mEmbedding.has_value(),
+        bindings.empty());
 }
 
 std::optional<Tensor> ExternalWeightManager::takeEmbedding()
@@ -961,38 +1306,22 @@ std::optional<Tensor> ExternalWeightManager::takeEmbedding()
     return embedding;
 }
 
-std::optional<Tensor> ExternalWeightManager::takePleEmbedding()
+std::unique_ptr<RefitWeightSet> ExternalWeightManager::takeRefitWeights()
 {
-    ELLM_CHECK(mLoaded, "takePleEmbedding called before load");
-    std::optional<Tensor> embedding = std::move(mPleEmbedding);
-    mPleEmbedding.reset();
-    return embedding;
-}
-
-Tensor const* ExternalWeightManager::findSharedWeight(std::string const& engineName, std::string const& contract) const
-{
-    auto const known = mBindingContracts.find(engineName);
-    if (known == mBindingContracts.end() || known->second != contract)
-    {
-        return nullptr;
-    }
-    for (Tensor const& weight : mWeights)
-    {
-        if (weight.getName() == engineName)
-        {
-            return &weight;
-        }
-    }
-    return nullptr;
+    ELLM_CHECK(mLoaded, "takeRefitWeights called before load");
+    ELLM_CHECK(!mRefitTaken, "takeRefitWeights called more than once");
+    mRefitTaken = true;
+    return std::move(mRefitWeights);
 }
 
 void ExternalWeightManager::validateAgainstEngine(EngineExecutor const& executor, std::string_view engineLabel)
 {
     ELLM_CHECK(mLoaded, "ExternalWeightManager::validateAgainstEngine called before load");
     ELLM_CHECK(!mValidated, "ExternalWeightManager::validateAgainstEngine called more than once");
+    ExecutorModelView const model{executor};
     for (auto const& tensor : mWeights)
     {
-        validateTensor(executor.getEngine(), tensor);
+        validateTensor(model, tensor);
     }
     mValidated = true;
     if (!mWeights.empty())
@@ -1002,16 +1331,15 @@ void ExternalWeightManager::validateAgainstEngine(EngineExecutor const& executor
     }
 }
 
-void ExternalWeightManager::bindToContext(
-    nvinfer1::ICudaEngine const& engine, nvinfer1::IExecutionContext& context, std::string_view engineLabel)
+void ExternalWeightManager::bindToModel(
+    ModelView const& model, std::function<void(Tensor&)> const& bind, std::string_view engineLabel)
 {
-    ELLM_CHECK(mLoaded, "ExternalWeightManager::bindToContext called before load");
-    ELLM_CHECK(!mValidated, "ExternalWeightManager::bindToContext called more than once");
+    ELLM_CHECK(mLoaded, "ExternalWeightManager::bindToModel called before load");
+    ELLM_CHECK(!mValidated, "ExternalWeightManager::bindToModel called more than once");
     for (auto& tensor : mWeights)
     {
-        validateTensor(engine, tensor);
-        ELLM_CHECK(context.setInputTensorAddress(tensor.getName().c_str(), tensor.rawPointer()),
-            "Failed to bind external weight " + tensor.getName());
+        validateTensor(model, tensor);
+        bind(tensor);
     }
     mValidated = true;
     mRegistered = true;

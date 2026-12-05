@@ -24,6 +24,7 @@
 #include "common/pagedKvTypes.h"
 #include "common/parallelArtifactNames.h"
 #include "common/ropeUtils.h"
+#include "common/skipSoftmaxScaleTable.h"
 #include "common/specDecodeConfigUtils.h"
 #include "common/trtUtils.h"
 #include "common/version.h"
@@ -69,14 +70,28 @@ bool isSpecDecodeDraft(Json const& config, char const* type)
     return specDecodeType(config) == type && engineRole(config) == "draft";
 }
 
-//! DFlash-family draft engines (dflash/dflash2/jetspec share the DFlashDraftModel
+//! Whether an EAGLE draft's head is the in-engine low-rank candidate head (`eagle3_config.candidate_head`).
+bool hasEagleCandidateHead(Json const& config)
+{
+    auto const eagleConfig = config.find("eagle3_config");
+    if (eagleConfig == config.end() || !eagleConfig->is_object())
+    {
+        return false;
+    }
+    auto const candidateHead = eagleConfig->find("candidate_head");
+    return candidateHead != eagleConfig->end() && candidateHead->is_object()
+        && candidateHead->value("num_candidates", 0) > 0;
+}
+
+//! DFlash-family draft engines (dflash/dflash2/jetspec/domino share the DFlashDraftModel
 //! ONNX; dspark uses the DSpark draft) are the only engines that contain a plugin
 //! declaring aliased I/O: DFlashTargetKVCacheUpdatePlugin's present KV pool aliases
 //! its past KV pool. No other engine needs the kALIASED_PLUGIN_IO preview.
 bool usesAliasedPluginIO(Json const& config)
 {
     return isSpecDecodeDraft(config, "dflash") || isSpecDecodeDraft(config, "dflash2")
-        || isSpecDecodeDraft(config, "jetspec") || isSpecDecodeDraft(config, "dspark");
+        || isSpecDecodeDraft(config, "jetspec") || isSpecDecodeDraft(config, "dspark")
+        || isSpecDecodeDraft(config, "domino");
 }
 
 //! The CodePredictor exports one model name per Qwen3-Omni variant, all sharing this suffix.
@@ -90,7 +105,7 @@ bool isCodePredictor(Json const& config)
 bool isValidSpecDecodeType(std::string const& type)
 {
     return type == "none" || type == "mtp" || type == "eagle3" || type == "dflash" || type == "dflash2"
-        || type == "jetspec" || type == "dspark" || type == "gemma4_mtp";
+        || type == "jetspec" || type == "dspark" || type == "domino" || type == "gemma4_mtp";
 }
 
 bool isValidEngineRole(std::string const& role)
@@ -293,6 +308,54 @@ std::string getEngineFileName(LLMBuilderConfig const& config)
     return parallel_artifacts::engineFileName(makeArtifactContext(config));
 }
 
+using BeginCompactBuildReportFn = uint64_t (*)();
+using EndCompactBuildReportFn = bool (*)(uint64_t);
+
+//! The plugin library's compact build report around one engine build (edgellmBeginCompactBuildReport); the destructor
+//! ends it when end() was not called.
+class CompactBuildReportScope
+{
+public:
+    explicit CompactBuildReportScope(void* pluginLibrary)
+    {
+        if (pluginLibrary != nullptr)
+        {
+            auto const begin = reinterpret_cast<BeginCompactBuildReportFn>(
+                getDynamicLibrarySymbol(pluginLibrary, "edgellmBeginCompactBuildReport"));
+            mEnd = reinterpret_cast<EndCompactBuildReportFn>(
+                getDynamicLibrarySymbol(pluginLibrary, "edgellmEndCompactBuildReport"));
+            if (begin != nullptr && mEnd != nullptr)
+            {
+                mId = begin();
+                return;
+            }
+        }
+        LOG_WARNING("The plugin library has no compact build report; the engine will run without compact steps.");
+        mEnd = nullptr;
+    }
+
+    CompactBuildReportScope(CompactBuildReportScope const&) = delete;
+    CompactBuildReportScope& operator=(CompactBuildReportScope const&) = delete;
+
+    ~CompactBuildReportScope()
+    {
+        end();
+    }
+
+    //! End the report: whether the plugin library found the engine built in this scope built for compact execution
+    //! (it logs why not).
+    bool end()
+    {
+        bool const compact = mEnd != nullptr && mEnd(mId);
+        mEnd = nullptr;
+        return compact;
+    }
+
+private:
+    EndCompactBuildReportFn mEnd{nullptr};
+    uint64_t mId{0};
+};
+
 std::string getOnnxFilePath(std::filesystem::path const& onnxDir, LLMBuilderConfig const& config)
 {
     parallel_artifacts::RankArtifactContext const context = makeArtifactContext(config);
@@ -314,11 +377,6 @@ bool LLMBuilder::build()
     std::string trtVersion = std::to_string(NV_TENSORRT_MAJOR) + "." + std::to_string(NV_TENSORRT_MINOR) + "."
         + std::to_string(NV_TENSORRT_PATCH);
     LOG_INFO("Using TRT_VERSION=%s", trtVersion.c_str());
-    std::string const lunowudFlags = applyCompileWorkarounds();
-    if (!lunowudFlags.empty())
-    {
-        LOG_INFO("Using __LUNOWUD=%s", lunowudFlags.c_str());
-    }
 
     // Load plugin library
     auto pluginHandles = loadEdgellmPluginLib();
@@ -329,6 +387,16 @@ bool LLMBuilder::build()
         return false;
     }
 
+    // Apply the compile workarounds after config.json is parsed: the exporter's `use_trt_native_moe` marker
+    // keeps CUDA Tile code generation enabled for TensorRT's native MoE layer.
+    bool const useTrtNativeMoe = mModelConfig.value("use_trt_native_moe", false);
+    std::string const lunowudFlags
+        = applyCompileWorkarounds(useTrtNativeMoe, mModelConfig.value("model", std::string{}));
+    if (!lunowudFlags.empty())
+    {
+        LOG_INFO("Using __LUNOWUD=%s", lunowudFlags.c_str());
+    }
+
     int64_t const minimumActivePages
         = rt::computeMinimumKvPoolPages(mBuilderConfig.maxBatchSize, mBuilderConfig.maxKVCacheCapacity);
     int64_t const kvPoolPages = mBuilderConfig.resolvedKVPoolPages();
@@ -336,12 +404,12 @@ bool LLMBuilder::build()
     std::string const mode = specDecodeType(mModelConfig);
     bool const attentionOnlyReusableSpec = mNumLinearAttnLayers == 0
         && (mode == "eagle3" || mode == "gemma4_mtp" || mode == "dflash" || mode == "dflash2" || mode == "jetspec"
-            || mode == "dspark");
-    // Hybrid (linear-attention) MTP retains attention KV pages next to recurrent checkpoints in the context cache.
-    // The MTP draft engine itself has no linear layers; the runtime only lets it retain pages under a hybrid base.
-    bool const hybridMtpReusableSpec = mode == "mtp" && (mNumLinearAttnLayers > 0 || engineRole(mModelConfig) == "draft");
+            || mode == "dspark" || mode == "domino");
+    bool const hybridReusableSpec = mNumLinearAttnLayers > 0 && mNbKVCacheInputs > 0
+        && (mode == "mtp" || mode == "eagle3" || mode == "dflash" || mode == "jetspec" || mode == "dspark"
+            || mode == "domino");
     bool const supportsCrossRequestRetention
-        = mNbKVCacheInputs > 0 && (mode == "none" || attentionOnlyReusableSpec || hybridMtpReusableSpec);
+        = mNbKVCacheInputs > 0 && (mode == "none" || attentionOnlyReusableSpec || hybridReusableSpec);
     if (hasExtraRetainedPages && !supportsCrossRequestRetention)
     {
         LOG_ERROR(
@@ -394,6 +462,7 @@ bool LLMBuilder::build()
         "LLMBuilder: every common decoder ONNX must expose the unified token-major ABI. Re-export the model.");
     ELLM_CHECK(getInputRank(*network, binding_names::kInputsEmbeds) == 2,
         "LLMBuilder: inputs_embeds must be rank-2 [physical_tokens, hidden_size]. Re-export the model.");
+    makeEmptyShapeInputDynamic(*network, binding_names::kContextSequenceCountCarrier);
 
     // Create builder config
     auto config = createBuilderConfig(builder.get(), usesAliasedPluginIO(mModelConfig));
@@ -433,7 +502,13 @@ bool LLMBuilder::build()
 
     // Build and save engine
     std::string const engineFilePath = (mEngineDir / engineFileName).string();
-    if (!buildAndSerializeEngine(builder.get(), network.get(), config.get(), engineFilePath))
+    bool built = false;
+    {
+        CompactBuildReportScope compactReport(pluginHandles.get());
+        built = buildAndSerializeEngine(builder.get(), network.get(), config.get(), engineFilePath);
+        mCompactExecution = compactReport.end();
+    }
+    if (!built)
     {
         return false;
     }
@@ -478,6 +553,11 @@ bool LLMBuilder::build()
         }
 
         if (!copyDFlash2Files())
+        {
+            return false;
+        }
+
+        if (!copyDominoFiles())
         {
             return false;
         }
@@ -528,7 +608,8 @@ bool LLMBuilder::parseConfig()
     if (!isValidSpecDecodeType(specType))
     {
         LOG_ERROR(
-            "Invalid spec_decode_type='%s'. Expected one of: none, mtp, eagle3, dflash, jetspec, dspark, "
+            "Invalid spec_decode_type='%s'. Expected one of: none, mtp, eagle3, dflash, dflash2, jetspec, dspark, "
+            "domino, "
             "gemma4_mtp.",
             specType.c_str());
         return false;
@@ -567,28 +648,41 @@ bool LLMBuilder::parseConfig()
             role.c_str());
         return false;
     }
+    if (!dFlashV2BuildCapacityCoversCheckpoint(mModelConfig, mBuilderConfig))
+    {
+        Json const dflashConfig = mModelConfig.value("dflash_config", Json::object());
+        int64_t const checkpointBlockSize = dflashConfig.value("block_size", static_cast<int64_t>(0));
+        int64_t const engineCapacity
+            = role == "draft" ? mBuilderConfig.maxSpecDraftTokens : mBuilderConfig.maxSpecVerifyTokens;
+        if (isLiLiCorrDraftConfig(mModelConfig))
+        {
+            LOG_ERROR(
+                "LiLiCorr draft requires --max-spec-draft-tokens equal to checkpoint block_size %ld (got %ld): the "
+                "candidate-lattice head has a fixed block_size - 1 slot extent.",
+                checkpointBlockSize, engineCapacity);
+            return false;
+        }
+        LOG_ERROR("DFlash2 %s capacity %ld must cover checkpoint block_size %ld.", role.c_str(), engineCapacity,
+            checkpointBlockSize);
+        return false;
+    }
     if (mBuilderConfig.numSwaPages == 0 && mModelConfig.contains("num_swa_pages"))
     {
         mBuilderConfig.numSwaPages = mModelConfig["num_swa_pages"].get<int64_t>();
     }
 
     mHiddenSize = mModelConfig["hidden_size"].get<int32_t>();
-    // MTP draft consumes one target hidden state. Other draft modes may
-    // concatenate multiple target layers; prefer the exported contract when it
-    // is present and keep the legacy EAGLE3 hidden_size*3 fallback below.
-    mDraftHiddenStatesDim = mHiddenSize;
+    // Prefer the exported base_model_hidden_size: a Qwen4-Exp MTP draft takes the
+    // hc_count-stream residual, wider than hidden_size. EAGLE3's hidden_size*3
+    // fallback stays below.
     if (isSpecDecodeDraft(mModelConfig, "mtp"))
     {
-        // Qwen4 MTP carries the base model's full hyper-connection residual (hc * hidden_size) in both hidden-state
-        // inputs; the exported config states that width as draft_hidden_states_width.
-        mTargetModelOutputHiddenDim = mModelConfig.contains("draft_hidden_states_width")
-            ? mModelConfig["draft_hidden_states_width"].get<int32_t>()
-            : mHiddenSize;
-        mDraftHiddenStatesDim = mTargetModelOutputHiddenDim;
+        mTargetModelOutputHiddenDim = mModelConfig.value("base_model_hidden_size", mHiddenSize);
     }
     else if ((isSpecDecodeDraft(mModelConfig, "eagle3") || isSpecDecodeDraft(mModelConfig, "dflash")
                  || isSpecDecodeDraft(mModelConfig, "dflash2") || isSpecDecodeDraft(mModelConfig, "jetspec")
-                 || isSpecDecodeDraft(mModelConfig, "dspark") || isSpecDecodeDraft(mModelConfig, "gemma4_mtp"))
+                 || isSpecDecodeDraft(mModelConfig, "dspark") || isSpecDecodeDraft(mModelConfig, "domino")
+                 || isSpecDecodeDraft(mModelConfig, "gemma4_mtp"))
         && mModelConfig.contains("base_model_hidden_size"))
     {
         mTargetModelOutputHiddenDim = mModelConfig["base_model_hidden_size"].get<int32_t>();
@@ -609,12 +703,35 @@ bool LLMBuilder::parseConfig()
         mHeadSize = mHiddenSize / numAttentionHeads;
     }
 
+    mNumConvOnlyLayers = mModelConfig.value("num_conv_only_layers", 0);
+    ELLM_CHECK(mNumConvOnlyLayers >= 0, "num_conv_only_layers must be non-negative");
+    if (mNumConvOnlyLayers > 0)
+    {
+        ELLM_CHECK(mModelConfig.value("num_linear_attn_layers", 0) == 0,
+            "Mixed standalone convolution and Mamba/GDN models are unsupported");
+        ELLM_CHECK(mModelConfig.value("spec_decode_type", std::string("none")) == "none",
+            "Speculative decoding is unsupported for convolution-only layers");
+    }
     mNumLinearAttnLayers = mModelConfig.value("num_linear_attn_layers", 0);
     mRecurrentStateNumHeads = mModelConfig.value("recurrent_state_num_heads", 0);
     mRecurrentStateHeadDim = mModelConfig.value("recurrent_state_head_dim", 0);
     mRecurrentStateSize = mModelConfig.value("recurrent_state_size", 0);
     mConvDim = mModelConfig.value("conv_dim", 0);
     mConvKernel = mModelConfig.value("conv_kernel", 0);
+    ELLM_CHECK(mNumConvOnlyLayers == 0 || (mConvDim > 0 && mConvKernel >= 2 && mConvKernel <= 8),
+        "Standalone convolution requires positive channels and a supported kernel width (2..8)");
+
+    mNgramLayers = mModelConfig.value("ngram_layers", std::vector<int32_t>{});
+    if (!mNgramLayers.empty())
+    {
+        mNgramEmbedDim = mModelConfig.value("ngram_embed_dim", 0);
+        int32_t const ngramSize = mModelConfig.value("ngram_size", 0);
+        int32_t const convKernel = mModelConfig.value("ngram_conv_kernel", 0);
+        mNgramConvDim = mModelConfig.value("ngram_conv_dim", 0);
+        mNgramConvStateLen = (convKernel - 1) * ngramSize;
+        ELLM_CHECK(mNgramEmbedDim > 0 && mNgramConvDim > 0 && mNgramConvStateLen > 0,
+            "ngram_layers is set but the injection geometry in the runtime config is incomplete");
+    }
 
     if (mModelConfig.contains("kv_layer_configs") && mModelConfig["kv_layer_configs"].is_array())
     {
@@ -743,9 +860,11 @@ bool LLMBuilder::parseConfig()
     }
     if (reducedCapacity.has_value())
     {
-        if (mModelConfig.value("kv_cache_dtype", "fp16") == "fp8")
+        if (mBuilderConfig.specDraft && !mModelConfig.value("shares_target_kv", false))
         {
-            LOG_ERROR("Reduced SWA KV pools do not support FP8 KV cache.");
+            LOG_ERROR(
+                "Bounded KV storage is not supported for independent speculative drafts. "
+                "Use full-capacity KV pools; sliding-window attention remains supported.");
             return false;
         }
         try
@@ -788,7 +907,7 @@ bool LLMBuilder::setupLLMOptimizationProfiles(
     bool result = true;
 
     if (isSpecDecodeDraft(mModelConfig, "dflash") || isSpecDecodeDraft(mModelConfig, "dflash2")
-        || isSpecDecodeDraft(mModelConfig, "jetspec"))
+        || isSpecDecodeDraft(mModelConfig, "jetspec") || isSpecDecodeDraft(mModelConfig, "domino"))
     {
         result &= setupDFlashDraftProfiles(*contextProfile, *generationProfile);
         if (!result)
@@ -851,23 +970,26 @@ bool LLMBuilder::setupLLMOptimizationProfiles(
         result &= setupVanillaProfiles(*contextProfile, *generationProfile, network);
     }
 
-    // Setup hybrid state profiles for MTP/DFlash/JetSpec/DSpark base models.
-    if (isSpecDecodeBase(mModelConfig, "mtp") || isSpecDecodeBase(mModelConfig, "dflash")
-        || isSpecDecodeBase(mModelConfig, "dflash2") || isSpecDecodeBase(mModelConfig, "jetspec")
-        || isSpecDecodeBase(mModelConfig, "dspark"))
+    // Setup hybrid state profiles for MTP/EAGLE/DFlash/JetSpec/DSpark base models.
+    if (isSpecDecodeBase(mModelConfig, "mtp") || isSpecDecodeBase(mModelConfig, "eagle3")
+        || isSpecDecodeBase(mModelConfig, "dflash") || isSpecDecodeBase(mModelConfig, "dflash2")
+        || isSpecDecodeBase(mModelConfig, "jetspec") || isSpecDecodeBase(mModelConfig, "dspark")
+        || isSpecDecodeBase(mModelConfig, "domino"))
     {
         result &= setupIntermediateRecurrentStateProfiles(*contextProfile, *generationProfile);
         result &= setupIntermediateConvStateProfiles(*contextProfile, *generationProfile);
         result &= setupLinearAttentionSpecVerifyProfiles(*contextProfile, *generationProfile, network);
     }
 
-    // Setup Gemma4 PLE profiles when ple_token_embeds_* inputs are present.
-    result &= setupPleProfiles(*contextProfile, *generationProfile, network);
+    result &= setupPleProfiles(*contextProfile, *generationProfile);
+
+    // Setup Qwen4-Exp n-gram injection profiles; a different feature that shares the "PLE" name.
+    result &= setupNgramPleProfiles(*contextProfile, *generationProfile);
 
     // Setup Deepstack profiles for Qwen3VL models
     result &= setupDeepstackProfiles(*contextProfile, *generationProfile, network);
 
-    // Setup lm_head_weight profile for CodePredictor (Qwen3-Omni)
+    // Setup lm_head_weight profile for an LM head the runtime binds
     result &= setupLmHeadWeightProfiles(*contextProfile, *generationProfile, network);
 
     if (mBuilderConfig.maxLoraRank > 0)
@@ -967,15 +1089,17 @@ bool LLMBuilder::setupCommonProfiles(nvinfer1::IOptimizationProfile& contextProf
     result &= setupConvStateProfiles(&contextProfile, &generationProfile);
     LOG_DEBUG("Conv state profiles done.");
 
-    // skip_softmax_scale: [S] INT8 shape-only runtime skip-softmax override carrier.
-    // dim0 IS the integer scale factor S; a meaningful S satisfies lambda < 1, i.e.
-    // S < context length <= maxKVCacheCapacity.
-    if (hasInputBinding(network, binding_names::kSkipSoftmaxScale))
+    // Skip-softmax scale tables ([2N] INT32; length 0 is dense).
+    for (char const* const tableBinding :
+        {binding_names::kSkipSoftmaxPrefillScale, binding_names::kSkipSoftmaxDecodeScale})
     {
-        result &= setOptimizationProfile(&contextProfile, binding_names::kSkipSoftmaxScale, createDims({0}),
-            createDims({0}), createDims({mBuilderConfig.maxKVCacheCapacity}));
-        result &= setOptimizationProfile(&generationProfile, binding_names::kSkipSoftmaxScale, createDims({0}),
-            createDims({0}), createDims({mBuilderConfig.maxKVCacheCapacity}));
+        if (hasInputBinding(network, tableBinding))
+        {
+            result &= setOptimizationProfile(&contextProfile, tableBinding, createDims({0}), createDims({0}),
+                createDims({rt::kSKIP_SOFTMAX_SCALE_TABLE_MAX_LEN}));
+            result &= setOptimizationProfile(&generationProfile, tableBinding, createDims({0}), createDims({0}),
+                createDims({rt::kSKIP_SOFTMAX_SCALE_TABLE_MAX_LEN}));
+        }
     }
 
     return result;
@@ -1020,6 +1144,9 @@ bool LLMBuilder::setupRopeProfiles(nvinfer1::IOptimizationProfile& contextProfil
     return result;
 }
 
+//! Widest verify window the CodePredictor runtime can request; must stay >= kCpSpecMaxK.
+constexpr int64_t kCodePredictorMaxVerifyWindow = 8;
+
 std::pair<RaggedProfileRange, RaggedProfileRange> LLMBuilder::tokenAlignedProfileRanges() const
 {
     RaggedProfileRange const prefill = mBuilderConfig.raggedPrefillProfileRange();
@@ -1033,7 +1160,14 @@ std::pair<RaggedProfileRange, RaggedProfileRange> LLMBuilder::tokenAlignedProfil
         return {
             prefill, mBuilderConfig.raggedMultiTokenGenerationProfileRange(mBuilderConfig.resolvedRoleQueryLength())};
     }
-    return {prefill, mBuilderConfig.raggedDecodeProfileRange()};
+    RaggedProfileRange generation = mBuilderConfig.raggedDecodeProfileRange();
+    // A CodePredictor verifies several RVQ depths in one generation call, so every
+    // token-aligned binding, RoPE rows included, must admit that window.
+    if (isCodePredictor(mModelConfig))
+    {
+        generation.max.physicalTokens = mBuilderConfig.checkedPhysicalTokens(kCodePredictorMaxVerifyWindow);
+    }
+    return {prefill, generation};
 }
 
 bool LLMBuilder::setupDiffusionBackboneProfiles(nvinfer1::IOptimizationProfile& contextProfile,
@@ -1088,9 +1222,9 @@ bool LLMBuilder::setupDiffusionBackboneProfiles(nvinfer1::IOptimizationProfile& 
     result &= setOptimizationProfile(&generationProfile, binding_names::kQueryStartOffsets, createDims({2}),
         createDims({mBuilderConfig.maxBatchSize + 1}), createDims({mBuilderConfig.maxBatchSize + 1}));
     result &= setOptimizationProfile(&contextProfile, binding_names::kContextSequenceCountCarrier, createDims({0}),
-        createDims({0}), createDims({0}));
+        createDims({0}), createDims({emptyShapeInputProfileMax()}));
     result &= setOptimizationProfile(&generationProfile, binding_names::kContextSequenceCountCarrier, createDims({0}),
-        createDims({0}), createDims({0}));
+        createDims({0}), createDims({emptyShapeInputProfileMax()}));
     result &= setOptimizationProfile(
         &contextProfile, binding_names::kExecutionPhaseMarker, createDims({1}), createDims({7}), createDims({8}));
     result &= setOptimizationProfile(
@@ -1116,20 +1250,12 @@ bool LLMBuilder::setupDiffusionBackboneProfiles(nvinfer1::IOptimizationProfile& 
     return result;
 }
 
-//! Widest verify window the CodePredictor runtime can request; must stay >= kCpSpecMaxK.
-constexpr int64_t kCodePredictorMaxVerifyWindow = 8;
-
 bool LLMBuilder::setupVanillaProfiles(nvinfer1::IOptimizationProfile& contextProfile,
     nvinfer1::IOptimizationProfile& generationProfile, nvinfer1::INetworkDefinition const& network)
 {
     bool result = true;
-    RaggedProfileRange const prefill = mBuilderConfig.raggedPrefillProfileRange();
-    RaggedProfileRange decode = mBuilderConfig.raggedDecodeProfileRange();
+    auto const [prefill, decode] = tokenAlignedProfileRanges();
     bool const codePredictor = isCodePredictor(mModelConfig);
-    if (codePredictor)
-    {
-        decode.max.physicalTokens = mBuilderConfig.checkedPhysicalTokens(kCodePredictorMaxVerifyWindow);
-    }
     auto setTokenProfile = [&](char const* name, int64_t width = 0) {
         auto dims = [&](int64_t tokens) { return width == 0 ? createDims({tokens}) : createDims({tokens, width}); };
         result &= setOptimizationProfile(&contextProfile, name, dims(prefill.min.physicalTokens),
@@ -1175,7 +1301,7 @@ bool LLMBuilder::setupVanillaProfiles(nvinfer1::IOptimizationProfile& contextPro
         createDims({prefill.min.numSequences}), createDims({prefill.opt.numSequences}),
         createDims({prefill.max.numSequences}));
     result &= setOptimizationProfile(&generationProfile, binding_names::kContextSequenceCountCarrier, createDims({0}),
-        createDims({0}), createDims({codePredictor ? decode.max.numSequences : 0}));
+        createDims({0}), createDims({codePredictor ? decode.max.numSequences : emptyShapeInputProfileMax()}));
     result
         &= setOptimizationProfile(&contextProfile, binding_names::kLogitsIndices, createDims({prefill.min.logitsRows}),
             createDims({prefill.opt.logitsRows}), createDims({prefill.max.logitsRows}));
@@ -1243,7 +1369,7 @@ bool LLMBuilder::setupSpecDecodeProfiles(nvinfer1::IOptimizationProfile& context
     result &= setOptimizationProfile(&contextProfile, binding_names::kContextSequenceCountCarrier, createDims({1}),
         createDims({contextOptSequences}), createDims({contextOptSequences}));
     result &= setOptimizationProfile(&generationProfile, binding_names::kContextSequenceCountCarrier, createDims({0}),
-        createDims({0}), createDims({0}));
+        createDims({0}), createDims({emptyShapeInputProfileMax()}));
     if (hasInputBinding(network, binding_names::kLogitsIndices))
     {
         result &= setOptimizationProfile(&contextProfile, binding_names::kLogitsIndices,
@@ -1260,7 +1386,10 @@ bool LLMBuilder::setupSpecDecodeProfiles(nvinfer1::IOptimizationProfile& context
 
     if (mBuilderConfig.specDraft)
     {
-        setTokenProfile(binding_names::kDraftModelHiddenStates, mDraftHiddenStatesDim);
+        // An MTP draft feeds back the same state it receives from the base.
+        int32_t const draftHiddenDim
+            = isSpecDecodeDraft(mModelConfig, "mtp") ? mTargetModelOutputHiddenDim : mHiddenSize;
+        setTokenProfile(binding_names::kDraftModelHiddenStates, draftHiddenDim);
         setTokenProfile(binding_names::kBaseModelHiddenStates, mTargetModelOutputHiddenDim);
     }
 
@@ -1276,6 +1405,14 @@ bool LLMBuilder::setupSpecDecodeProfiles(nvinfer1::IOptimizationProfile& context
         &contextProfile, binding_names::kExecutionPhaseMarker, createDims({1}), createDims({1}), createDims({8}));
     result &= setOptimizationProfile(&generationProfile, binding_names::kExecutionPhaseMarker, createDims({1}),
         createDims({mBuilderConfig.specDraft ? 4 : 5}), createDims({8}));
+    if (hasInputBinding(network, binding_names::kSpecVerifyLayout))
+    {
+        result &= setOptimizationProfile(&contextProfile, binding_names::kSpecVerifyLayout, createDims({0}),
+            createDims({0}), createDims({emptyShapeInputProfileMax()}));
+        result &= setOptimizationProfile(&generationProfile, binding_names::kSpecVerifyLayout, createDims({0}),
+            createDims({mBuilderConfig.specDraft ? 0 : 1}),
+            createDims({mBuilderConfig.specDraft ? emptyShapeInputProfileMax() : 2}));
+    }
 
     return result;
 }
@@ -1286,10 +1423,10 @@ bool LLMBuilder::setupDFlashDraftProfiles(
     bool result = true;
 
     bool const isDFlash2 = isDFlashV2DraftConfig(mModelConfig);
-    int64_t const maxDraftTokens = std::max<int64_t>(1, mBuilderConfig.maxDraftTreeSize);
+    int64_t const maxDraftTokens = std::max<int64_t>(1, mBuilderConfig.maxSpecDraftTokens);
     if (isDFlash2 && (maxDraftTokens < 2 || maxDraftTokens > 16))
     {
-        LOG_ERROR("DFlash2 requires maxDraftTreeSize in [2, 16]");
+        LOG_ERROR("DFlash2 requires maxSpecDraftTokens in [2, 16]");
         return false;
     }
     int64_t const optDraftTokens = maxDraftTokens;
@@ -1309,7 +1446,7 @@ bool LLMBuilder::setupDFlashDraftProfiles(
     auto setupOneProfile = [&](nvinfer1::IOptimizationProfile& profile, int64_t optTargetHiddenLen,
                                int64_t maxTargetHiddenLen) {
         bool ok = true;
-        int64_t const minProposalRows = isDFlash2 ? 2 : 1;
+        int64_t const minProposalRows = dFlashDraftMinProposalRows(mModelConfig, mBuilderConfig);
         int64_t const optProposalRows = mBuilderConfig.maxBatchSize * optDraftTokens;
         int64_t const maxProposalRows = mBuilderConfig.maxBatchSize * maxDraftTokens;
         int64_t const optDeltaRows = mBuilderConfig.maxBatchSize * optTargetHiddenLen;
@@ -1341,8 +1478,8 @@ bool LLMBuilder::setupDFlashDraftProfiles(
         }
         ok &= setOptimizationProfile(&profile, binding_names::kQueryStartOffsets, createDims({2}),
             createDims({mBuilderConfig.maxBatchSize + 1}), createDims({mBuilderConfig.maxBatchSize + 1}));
-        ok &= setOptimizationProfile(
-            &profile, binding_names::kContextSequenceCountCarrier, createDims({0}), createDims({0}), createDims({0}));
+        ok &= setOptimizationProfile(&profile, binding_names::kContextSequenceCountCarrier, createDims({0}),
+            createDims({0}), createDims({emptyShapeInputProfileMax()}));
         ok &= setOptimizationProfile(
             &profile, binding_names::kExecutionPhaseMarker, createDims({1}), createDims({4}), createDims({8}));
         // kv_page_table: [batch, 2, maxPagesPerSeq] int32 for proposal self-attention and target-KV updates.
@@ -1409,14 +1546,12 @@ bool LLMBuilder::setupGemma4MTPDraftProfiles(nvinfer1::IOptimizationProfile& con
         }
         ok &= setOptimizationProfile(&profile, binding_names::kQueryStartOffsets, createDims({2}),
             createDims({mBuilderConfig.maxBatchSize + 1}), createDims({mBuilderConfig.maxBatchSize + 1}));
-        ok &= setOptimizationProfile(
-            &profile, binding_names::kContextSequenceCountCarrier, createDims({0}), createDims({0}), createDims({0}));
+        ok &= setOptimizationProfile(&profile, binding_names::kContextSequenceCountCarrier, createDims({0}),
+            createDims({0}), createDims({emptyShapeInputProfileMax()}));
         ok &= setOptimizationProfile(
             &profile, binding_names::kExecutionPhaseMarker, createDims({1}), createDims({4}), createDims({8}));
 
-        // kv_page_table: [batch, 2, maxPagesPerSeq] int32 — the TARGET pool's page table
-        // (the assistant reads the target's paged KV pool; the runtime binds the target's
-        // identity table here).
+        // The assistant borrows the target's gathered full/SWA tables at full logical width.
         int32_t const maxPagesPerSeq
             = rt::computeMaxPagesPerSeq(static_cast<int32_t>(mBuilderConfig.maxKVCacheCapacity));
         ok &= setOptimizationProfile(&profile, binding_names::kKVPageTable, createDims({1, 2, maxPagesPerSeq}),
@@ -1432,6 +1567,14 @@ bool LLMBuilder::setupGemma4MTPDraftProfiles(nvinfer1::IOptimizationProfile& con
                 &profile, binding_names::kSwaKVCacheMode, createDims({0}), createDims({1}), createDims({1}));
         }
 
+        if (hasInputBinding(network, binding_names::kSwaKVPageTable))
+        {
+            ok &= setOptimizationProfile(&profile, binding_names::kSwaKVPageTable, createDims({1, 2, maxPagesPerSeq}),
+                createDims({mBuilderConfig.maxBatchSize, 2, maxPagesPerSeq}),
+                createDims({mBuilderConfig.maxBatchSize, 2, maxPagesPerSeq}));
+            ok &= setOptimizationProfile(
+                &profile, binding_names::kSwaKVCacheMode, createDims({0}), createDims({1}), createDims({1}));
+        }
         if (auto const rotaryDim = getStaticInputDim(network, binding_names::kRopeCosSinSliding, 1))
         {
             ok &= setupRopeProfile(profile, binding_names::kRopeCosSinSliding, *rotaryDim);
@@ -1445,21 +1588,18 @@ bool LLMBuilder::setupGemma4MTPDraftProfiles(nvinfer1::IOptimizationProfile& con
             ok &= setupRopeProfile(profile, binding_names::kRopeCosSin, *rotaryDim);
         }
 
-        // KV cache per-layer: the assistant binds the TARGET model's paged pool tensors
-        // directly ([2, numPages, kTOKENS_PER_PAGE, numKVHeads, headDim]), so the profile
-        // uses the same fixed page count as the target's setupKVCacheProfiles.
+        // Borrowed pools use the same full/bounded profile envelope as the target.
         for (int i = 0; i < mNbKVCacheInputs; ++i)
         {
             int64_t const layerHeadSize = (!mPerLayerHeadSize.empty()) ? mPerLayerHeadSize[i] : mHeadSize;
             int64_t const layerNumKVHeads = (!mPerLayerNumKVHeads.empty()) ? mPerLayerNumKVHeads[i] : mNumKVHeads;
             int32_t const layerCapacity
                 = mPerLayerKVCacheCapacity.empty() ? 0 : mPerLayerKVCacheCapacity[static_cast<size_t>(i)];
-            // Same MIN/OPT/MAX page profile as the target's KV binding (bounded layers span bounded to full storage).
-            std::array<int64_t, 3> const pageProfile = mBuilderConfig.resolveKVPoolPageProfile(layerCapacity);
+            auto const pages = mBuilderConfig.resolveKVPoolPageProfile(layerCapacity);
             ok &= setOptimizationProfile(&profile, binding_names::formatKVCacheName(i, true).c_str(),
-                createDims({2, pageProfile[0], rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize}),
-                createDims({2, pageProfile[1], rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize}),
-                createDims({2, pageProfile[2], rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize}));
+                createDims({2, pages[0], rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize}),
+                createDims({2, pages[1], rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize}),
+                createDims({2, pages[2], rt::kTOKENS_PER_PAGE, layerNumKVHeads, layerHeadSize}));
         }
 
         return ok;
@@ -1475,13 +1615,14 @@ bool LLMBuilder::setupDSparkDraftProfiles(
 {
     bool result = true;
 
-    int64_t const maxProposalTokens = std::max<int64_t>(1, mBuilderConfig.maxDraftTreeSize);
+    int64_t const maxDraftQueryTokens = std::max<int64_t>(1, mBuilderConfig.maxSpecDraftTokens);
     nlohmann::json const emptyDSparkConfig = nlohmann::json::object();
     nlohmann::json const& dsparkConfig
         = mModelConfig.contains("dspark_config") ? mModelConfig["dspark_config"] : emptyDSparkConfig;
     bool const sampleFromAnchor = dsparkConfig.value("sample_from_anchor", true);
-    int64_t const maxDraftQueryTokens = maxProposalTokens + (sampleFromAnchor ? 0 : 1);
     int64_t const optDraftQueryTokens = maxDraftQueryTokens;
+    int64_t const maxProposalTokens = maxDraftQueryTokens - (sampleFromAnchor ? 0 : 1);
+    ELLM_CHECK(maxProposalTokens > 0, "DSpark maxSpecDraftTokens must include at least one usable proposal row.");
     int64_t const maxPrefillTargetHiddenLen = std::max<int64_t>(1, mBuilderConfig.maxInputLen);
     int64_t const optPrefillTargetHiddenLen = std::max<int64_t>(1, maxPrefillTargetHiddenLen / 2);
     // DSpark verifies [anchor] + proposal tokens and can accept the base bonus token,
@@ -1528,8 +1669,8 @@ bool LLMBuilder::setupDSparkDraftProfiles(
         }
         ok &= setOptimizationProfile(&profile, binding_names::kQueryStartOffsets, createDims({2}),
             createDims({mBuilderConfig.maxBatchSize + 1}), createDims({mBuilderConfig.maxBatchSize + 1}));
-        ok &= setOptimizationProfile(
-            &profile, binding_names::kContextSequenceCountCarrier, createDims({0}), createDims({0}), createDims({0}));
+        ok &= setOptimizationProfile(&profile, binding_names::kContextSequenceCountCarrier, createDims({0}),
+            createDims({0}), createDims({emptyShapeInputProfileMax()}));
         ok &= setOptimizationProfile(
             &profile, binding_names::kExecutionPhaseMarker, createDims({1}), createDims({4}), createDims({8}));
         // kv_page_table: [batch, 2, maxPagesPerSeq] int32. Proposal self-attention's page
@@ -1563,57 +1704,41 @@ bool LLMBuilder::setupDSparkDraftProfiles(
     return result;
 }
 
-bool LLMBuilder::setupPleProfiles(nvinfer1::IOptimizationProfile& contextProfile,
-    nvinfer1::IOptimizationProfile& generationProfile, nvinfer1::INetworkDefinition const& network)
+bool LLMBuilder::setupPleProfiles(
+    nvinfer1::IOptimizationProfile& contextProfile, nvinfer1::IOptimizationProfile& generationProfile)
 {
     bool result = true;
-    bool foundPleInput = false;
-    std::string_view const prefix = binding_names::kPleTokenEmbedsTemplate;
     auto const [prefill, generation] = tokenAlignedProfileRanges();
-
-    for (int32_t idx = 0; idx < network.getNbInputs(); ++idx)
+    if (mModelConfig.contains("ple_pool"))
     {
-        auto const* input = network.getInput(idx);
-        char const* const inputName = input->getName();
-        std::string_view const inputNameView = inputName;
-        // Gemma4 ple_token_embeds_<layer>, or the Qwen4 hashed n-gram rows (one token-major input, same profile shape).
-        bool const isQwen4Ngram = inputNameView == "ngram_embeds";
-        if (!isQwen4Ngram
-            && (inputNameView.rfind(prefix, 0) != 0 || inputNameView.size() <= prefix.size()
-                || inputNameView[prefix.size()] != '_'))
+        auto const& metadata = mModelConfig.at("ple_pool");
+        if (!metadata.contains("source"))
         {
-            continue;
+            LOG_ERROR("PLE pool requires checkpoint source metadata; re-export and rebuild the engine.");
+            return false;
         }
-        foundPleInput = true;
-
-        auto const inputDims = input->getDimensions();
-        if (inputDims.nbDims != 2 || inputDims.d[1] <= 0)
+        int64_t const rows = metadata.at("row_count").get<int64_t>();
+        int64_t const width = metadata.at("row_width").get<int64_t>();
+        int64_t const heads = metadata.value("heads", int64_t{1});
+        if (rows <= 0 || rows >= std::numeric_limits<int32_t>::max() || width <= 0 || heads <= 0)
         {
-            LOG_ERROR(
-                "PLE input %s must be rank-2 [physical_tokens, hidden] with a static hidden dimension.", inputName);
-            result = false;
-            continue;
+            LOG_ERROR("Invalid PLE pool row count, row width or head count");
+            return false;
         }
-
-        int64_t const pleHiddenSize = inputDims.d[1];
-        result &= setOptimizationProfile(&contextProfile, inputName,
-            createDims({prefill.min.physicalTokens, pleHiddenSize}),
-            createDims({prefill.opt.physicalTokens, pleHiddenSize}),
-            createDims({prefill.max.physicalTokens, pleHiddenSize}));
-        result &= setOptimizationProfile(&generationProfile, inputName,
-            createDims({generation.min.physicalTokens, pleHiddenSize}),
-            createDims({generation.opt.physicalTokens, pleHiddenSize}),
-            createDims({generation.max.physicalTokens, pleHiddenSize}));
+        auto const minimum = createDims({1, width});
+        auto const optimum = createDims({std::min<int64_t>(rows + 1, 4096), width});
+        auto const maximum = createDims({rows + 1, width});
+        result &= setOptimizationProfile(&contextProfile, "ple_cache_pool", minimum, optimum, maximum);
+        result &= setOptimizationProfile(&generationProfile, "ple_cache_pool", minimum, optimum, maximum);
+        result
+            &= setOptimizationProfile(&contextProfile, "ple_row_map", createDims({prefill.min.physicalTokens, heads}),
+                createDims({prefill.opt.physicalTokens, heads}), createDims({prefill.max.physicalTokens, heads}));
+        result &= setOptimizationProfile(&generationProfile, "ple_row_map",
+            createDims({generation.min.physicalTokens, heads}), createDims({generation.opt.physicalTokens, heads}),
+            createDims({generation.max.physicalTokens, heads}));
+        return result;
     }
 
-    if (foundPleInput)
-    {
-        LOG_INFO("Configured optimization profiles for Gemma4 PLE inputs.");
-    }
-    if (!result)
-    {
-        LOG_ERROR("Failed to setup optimization profiles at setupPleProfiles().");
-    }
     return result;
 }
 
@@ -1689,17 +1814,15 @@ bool LLMBuilder::setupLmHeadWeightProfiles(nvinfer1::IOptimizationProfile& conte
         }
     }
 
-    // If no lm_head_weight input found, return early (not a CodePredictor model)
+    // If no lm_head_weight input found, return early
     if (!hasLmHeadWeight)
     {
         return true;
     }
 
-    LOG_INFO("Detected lm_head_weight input (CodePredictor model)");
+    LOG_INFO("Detected lm_head_weight input");
 
-    // lm_head_weight shape: [vocab_size, hidden_size]
-    // For CodePredictor: vocab_size=2048 (codebook size), hidden_size=1024
-    // This is a fixed-size weight tensor that gets bound at runtime
+    // lm_head_weight shape: [vocab_size, hidden_size], a fixed-size weight bound at runtime
     int64_t const vocabSize = mModelConfig["vocab_size"].get<int64_t>();
     int64_t const hiddenSize = mHiddenSize;
 
@@ -1863,7 +1986,7 @@ bool LLMBuilder::setupRecurrentStateProfiles(
 bool LLMBuilder::setupConvStateProfiles(
     nvinfer1::IOptimizationProfile* const contextProfile, nvinfer1::IOptimizationProfile* const generationProfile)
 {
-    if (mNumLinearAttnLayers == 0 || mConvDim == 0 || mConvKernel == 0)
+    if (mNumLinearAttnLayers + mNumConvOnlyLayers == 0 || mConvDim == 0 || mConvKernel == 0)
     {
         return true;
     }
@@ -1876,7 +1999,7 @@ bool LLMBuilder::setupConvStateProfiles(
     nvinfer1::Dims optConvShape = createDims({mBuilderConfig.maxBatchSize, mConvDim, mConvKernel});
     nvinfer1::Dims maxConvShape = createDims({mBuilderConfig.maxBatchSize, mConvDim, mConvKernel});
 
-    for (int32_t i = 0; i < mNumLinearAttnLayers; ++i)
+    for (int32_t i = 0; i < mNumLinearAttnLayers + mNumConvOnlyLayers; ++i)
     {
         std::string const convStateName = binding_names::formatConvStateName(i, /*isPast=*/true);
         result
@@ -1886,6 +2009,31 @@ bool LLMBuilder::setupConvStateProfiles(
     }
 
     LOG_DEBUG("Set up conv state optimization profiles for %d recurrent layers", mNumLinearAttnLayers);
+    return result;
+}
+
+bool LLMBuilder::setupNgramPleProfiles(
+    nvinfer1::IOptimizationProfile& contextProfile, nvinfer1::IOptimizationProfile& generationProfile)
+{
+    if (mNgramLayers.empty())
+    {
+        return true;
+    }
+
+    bool result = true;
+
+    // ngram_conv_state_%d shape: [resident_pool_rows, ngram_conv_dim, state_len], indexed over
+    // the injected layers rather than over the recurrent ones. The pool is addressed through the
+    // same state_indices as the recurrent states, so it has the same fixed row count.
+    nvinfer1::Dims const stateShape = createDims({mBuilderConfig.maxBatchSize, mNgramConvDim, mNgramConvStateLen});
+    for (int32_t idx = 0; idx < static_cast<int32_t>(mNgramLayers.size()); ++idx)
+    {
+        std::string const name = binding_names::formatNgramConvStateName(idx, /*isPast=*/true);
+        result &= setOptimizationProfile(&contextProfile, name.c_str(), stateShape, stateShape, stateShape);
+        result &= setOptimizationProfile(&generationProfile, name.c_str(), stateShape, stateShape, stateShape);
+    }
+
+    LOG_DEBUG("Set up n-gram injection optimization profiles for %zu layers", mNgramLayers.size());
     return result;
 }
 
@@ -1899,16 +2047,9 @@ bool LLMBuilder::setupIntermediateRecurrentStateProfiles(
 
     bool result = true;
 
-    int64_t const contextOptTokens
-        = mBuilderConfig.checkedPhysicalTokens(std::max<int64_t>(1, mBuilderConfig.maxInputLen / 2));
-    int64_t const contextMaxTokens = mBuilderConfig.checkedPhysicalTokens(mBuilderConfig.maxInputLen);
     int64_t const generationTokens = mBuilderConfig.checkedPhysicalTokens(mBuilderConfig.resolvedRoleQueryLength());
-    nvinfer1::Dims minCtxShape = createDims({1, mRecurrentStateNumHeads, mRecurrentStateHeadDim, mRecurrentStateSize});
-    nvinfer1::Dims optCtxShape
-        = createDims({contextOptTokens, mRecurrentStateNumHeads, mRecurrentStateHeadDim, mRecurrentStateSize});
-    nvinfer1::Dims maxCtxShape
-        = createDims({contextMaxTokens, mRecurrentStateNumHeads, mRecurrentStateHeadDim, mRecurrentStateSize});
-    nvinfer1::Dims minGenShape = minCtxShape;
+    nvinfer1::Dims contextShape = createDims({0, mRecurrentStateNumHeads, mRecurrentStateHeadDim, mRecurrentStateSize});
+    nvinfer1::Dims minGenShape = createDims({1, mRecurrentStateNumHeads, mRecurrentStateHeadDim, mRecurrentStateSize});
     nvinfer1::Dims optGenShape
         = createDims({generationTokens, mRecurrentStateNumHeads, mRecurrentStateHeadDim, mRecurrentStateSize});
     nvinfer1::Dims maxGenShape = optGenShape;
@@ -1916,7 +2057,7 @@ bool LLMBuilder::setupIntermediateRecurrentStateProfiles(
     for (int32_t i = 0; i < mNumLinearAttnLayers; ++i)
     {
         std::string const name = binding_names::formatIntermediateRecurrentStateName(i);
-        result &= setOptimizationProfile(&contextProfile, name.c_str(), minCtxShape, optCtxShape, maxCtxShape);
+        result &= setOptimizationProfile(&contextProfile, name.c_str(), contextShape, contextShape, contextShape);
         result &= setOptimizationProfile(&generationProfile, name.c_str(), minGenShape, optGenShape, maxGenShape);
     }
 
@@ -1934,21 +2075,16 @@ bool LLMBuilder::setupIntermediateConvStateProfiles(
 
     bool result = true;
 
-    int64_t const contextOptTokens
-        = mBuilderConfig.checkedPhysicalTokens(std::max<int64_t>(1, mBuilderConfig.maxInputLen / 2));
-    int64_t const contextMaxTokens = mBuilderConfig.checkedPhysicalTokens(mBuilderConfig.maxInputLen);
     int64_t const generationTokens = mBuilderConfig.checkedPhysicalTokens(mBuilderConfig.resolvedRoleQueryLength());
-    nvinfer1::Dims minCtxShape = createDims({1, mConvDim, mConvKernel});
-    nvinfer1::Dims optCtxShape = createDims({contextOptTokens, mConvDim, mConvKernel});
-    nvinfer1::Dims maxCtxShape = createDims({contextMaxTokens, mConvDim, mConvKernel});
-    nvinfer1::Dims minGenShape = minCtxShape;
+    nvinfer1::Dims contextShape = createDims({0, mConvDim, mConvKernel});
+    nvinfer1::Dims minGenShape = createDims({1, mConvDim, mConvKernel});
     nvinfer1::Dims optGenShape = createDims({generationTokens, mConvDim, mConvKernel});
     nvinfer1::Dims maxGenShape = optGenShape;
 
     for (int32_t i = 0; i < mNumLinearAttnLayers; ++i)
     {
         std::string const name = binding_names::formatIntermediateConvStateName(i);
-        result &= setOptimizationProfile(&contextProfile, name.c_str(), minCtxShape, optCtxShape, maxCtxShape);
+        result &= setOptimizationProfile(&contextProfile, name.c_str(), contextShape, contextShape, contextShape);
         result &= setOptimizationProfile(&generationProfile, name.c_str(), minGenShape, optGenShape, maxGenShape);
     }
 
@@ -1969,7 +2105,7 @@ bool LLMBuilder::setupLinearAttentionSpecVerifyProfiles(nvinfer1::IOptimizationP
 
     if (!hasInputBinding(network, binding_names::kExecutionPhaseMarker))
     {
-        LOG_ERROR("Hybrid MTP/DFlash/JetSpec base engine is missing input '%s'. Re-export the ONNX model.",
+        LOG_ERROR("Hybrid speculative base engine is missing input '%s'. Re-export the ONNX model.",
             binding_names::kExecutionPhaseMarker);
         return false;
     }
@@ -2004,6 +2140,10 @@ bool LLMBuilder::copyConfig()
     Json configWithBuilder = mSharedModelConfig;
     LLMBuilderConfig outputConfig = mBuilderConfig;
     configWithBuilder["builder_config"] = outputConfig.toJson();
+    if (mCompactExecution)
+    {
+        configWithBuilder["builder_config"]["compact_execution"] = true;
+    }
 
     if (configWithBuilder.contains("rank_configs"))
     {
@@ -2261,9 +2401,9 @@ bool LLMBuilder::copyTokenizerFiles()
 
 bool LLMBuilder::copyEagleFiles()
 {
-    // Copy d2t.safetensors for Eagle3 draft models only. MTP/DFlash/JetSpec drafts share vocab with base and have no
-    // d2t.
-    if (isSpecDecodeDraft(mModelConfig, "eagle3"))
+    // Copy d2t.safetensors for dense Eagle3 draft models only. MTP/DFlash/JetSpec drafts share vocab with base, and
+    // candidate-head Eagle drafts emit full-vocabulary IDs, so neither has a d2t.
+    if (isSpecDecodeDraft(mModelConfig, "eagle3") && !hasEagleCandidateHead(mModelConfig))
     {
         std::string const d2tPath = (mOnnxDir / "d2t.safetensors").string();
         std::string const targetD2tPath = (mEngineDir / "d2t.safetensors").string();
@@ -2308,12 +2448,29 @@ bool LLMBuilder::copyDSparkFiles()
             allSuccess = false;
         }
     }
+    auto const packedW2 = mOnnxDir / binding_names::kDSparkW2Nvfp4FileName;
+    auto const packedDestination = mEngineDir / binding_names::kDSparkW2Nvfp4FileName;
+    if (std::filesystem::exists(packedW2))
+    {
+        allSuccess = file_io::copyFile(packedW2.string(), packedDestination.string()) && allSuccess;
+    }
+    else
+    {
+        std::error_code error;
+        std::filesystem::remove(packedDestination, error);
+        if (error)
+        {
+            LOG_ERROR("Failed to remove stale DSpark packed W2 sidecar %s: %s", packedDestination.c_str(),
+                error.message().c_str());
+            allSuccess = false;
+        }
+    }
     return allSuccess;
 }
 
 bool LLMBuilder::copyDFlash2Files()
 {
-    if (!isDFlashV2DraftConfig(mModelConfig))
+    if (!isDFlashV2DraftConfig(mModelConfig) || isLiLiCorrDraftConfig(mModelConfig))
     {
         return true;
     }
@@ -2339,6 +2496,26 @@ bool LLMBuilder::copyDFlash2Files()
         }
     }
     return allSuccess;
+}
+
+bool LLMBuilder::copyDominoFiles()
+{
+    if (!isSpecDecodeDraft(mModelConfig, "domino"))
+    {
+        return true;
+    }
+
+    Json const& dflashConfig = mModelConfig.at("dflash_config");
+    std::string const filename = dflashConfig.value("heads_file", std::string(binding_names::kDominoHeadsFileName));
+    std::string const srcPath = (mOnnxDir / filename).string();
+    std::string const dstPath = (mEngineDir / filename).string();
+    if (!file_io::copyFile(srcPath, dstPath))
+    {
+        LOG_ERROR("Failed to copy Domino sidecar %s from %s to %s", filename.c_str(), srcPath.c_str(), dstPath.c_str());
+        return false;
+    }
+    LOG_INFO("Copied Domino sidecar %s to %s", filename.c_str(), dstPath.c_str());
+    return true;
 }
 
 bool LLMBuilder::copyVocabMappingFiles()
@@ -2475,22 +2652,6 @@ bool LLMBuilder::copyEmbeddingFile()
         LOG_ERROR(
             "Failed to copy embedding.safetensors from %s to %s", embeddingPath.c_str(), targetEmbeddingPath.c_str());
         return false;
-    }
-
-    if (mModelConfig.value("ple_enabled", false))
-    {
-        std::string const plePath = (mOnnxDir / binding_names::kPleEmbeddingFileName).string();
-        std::string const targetPlePath = (mEngineDir / binding_names::kPleEmbeddingFileName).string();
-        if (file_io::copyFile(plePath, targetPlePath))
-        {
-            LOG_INFO("Copied %s to %s", binding_names::kPleEmbeddingFileName, targetPlePath.c_str());
-        }
-        else
-        {
-            LOG_ERROR("Failed to copy %s from %s to %s", binding_names::kPleEmbeddingFileName, plePath.c_str(),
-                targetPlePath.c_str());
-            return false;
-        }
     }
 
     return true;

@@ -1,0 +1,65 @@
+diff --git a/cpp/runtime/state/contextCache/contextCacheDeployment.cpp b/cpp/runtime/state/contextCache/contextCacheDeployment.cpp
+index 6865a59..30d72a8 100644
+--- a/cpp/runtime/state/contextCache/contextCacheDeployment.cpp
++++ b/cpp/runtime/state/contextCache/contextCacheDeployment.cpp
+@@ -29,7 +29,7 @@ namespace trt_edgellm::rt
+ namespace
+ {
+ 
+-void validateStateContract(LLMEngineConfig const& config, char const* label)
++void validateStateContract(LLMEngineConfig const& config, char const* label, bool allowKvRing = false)
+ {
+     int32_t const attentionCount = static_cast<int32_t>(
+         std::count(config.layerTypes.begin(), config.layerTypes.end(), HybridCacheManager::LayerType::kAttention));
+@@ -48,14 +48,19 @@ void validateStateContract(LLMEngineConfig const& config, char const* label)
+ 
+     if (config.numAttentionLayers > 0)
+     {
+-        // Snapshot byte copies and page-table rebinds preserve both supported KV storage layouts.
+-        ELLM_CHECK(config.kvCacheDtype == nvinfer1::DataType::kHALF || config.kvCacheDtype == nvinfer1::DataType::kFP8,
+-            std::string(label) + " uses a KV dtype outside the supported context-reuse boundary (FP16 or FP8 KV).");
++        // Snapshot byte copies and page-table rebinds preserve every supported KV storage layout.
++        ELLM_CHECK(config.kvCacheDtype == nvinfer1::DataType::kHALF || config.kvCacheDtype == nvinfer1::DataType::kFP8
++                || config.kvCacheDtype == nvinfer1::DataType::kINT8,
++            std::string(label)
++                + " uses a KV dtype outside the supported context-reuse boundary (FP16, FP8 or INT8 KV).");
+         // SWA changes the kernel read mask, not physical retention: context reuse requires a full logical allocation
+         // for every attention layer so cached pages remain valid when rebound across requests.
+         int64_t const minimumActivePages
+             = computeMinimumKvPoolPages(config.maxSupportedBatchSize, config.maxKVCacheCapacity);
+-        ELLM_CHECK(config.kvPoolPages >= minimumActivePages && config.kvPoolPages <= kMAX_KV_POOL_PAGES,
++        // A ringed DFlash draft (see resolveSpecReuseContract) declares the 2,048-token window plus one prefill pass.
++        int64_t const ringFloorPages = 16 + (config.maxSupportedInputLength + 127) / 128 + 2;
++        int64_t const requiredPages = allowKvRing ? std::min(minimumActivePages, ringFloorPages) : minimumActivePages;
++        ELLM_CHECK(config.kvPoolPages >= requiredPages && config.kvPoolPages <= kMAX_KV_POOL_PAGES,
+             std::string(label) + " has invalid context-cache pool geometry.");
+     }
+ 
+@@ -107,7 +112,7 @@ void validateSpecDeploymentTuple(DeploymentConfig const& deployment)
+             && deployment.draft->specDecodeType == deployment.base.specDecodeType
+             && !deployment.draft->isSpecDecodeBase,
+         "Speculative context-cache deployment requires matching base-role/draft-role engines and configuration.");
+-    validateStateContract(*deployment.draft, "draft engine");
++    validateStateContract(*deployment.draft, "draft engine", deployment.base.specDecodeType == SpecDecodeMode::kDFlash);
+     ELLM_CHECK(deployment.specConfig->verifySize > 0 && deployment.specConfig->draftingStep > 0
+             && deployment.specConfig->draftingTopK > 0,
+         "Speculative context reuse has invalid execution geometry.");
+@@ -145,10 +150,15 @@ ContextCacheDeploymentProfile validateContextCacheDeployment(DeploymentConfig co
+ 
+     if (deployment.base.numLinearAttnLayers > 0)
+     {
+-        ELLM_CHECK(deployment.base.specDecodeType == SpecDecodeMode::kMTP && deployment.base.numAttentionLayers > 0,
+-            "MTP context reuse requires a hybrid base with both attention and recurrent layers.");
++        // Hybrid base: MTP, or a block drafter (DFlash) whose draft keeps its own paged KV. The block drafter has no
++        // successor dependency (futureDependencyTokens == 0), so a checkpoint needs no boundary hidden state.
++        ELLM_CHECK((deployment.base.specDecodeType == SpecDecodeMode::kMTP
++                       || deployment.base.specDecodeType == SpecDecodeMode::kDFlash)
++                && deployment.base.numAttentionLayers > 0,
++            "Hybrid context reuse with a draft requires MTP or DFlash over a base with both attention and recurrent "
++            "layers.");
+         ELLM_CHECK(deployment.draft->hasOwnKVCache && !deployment.draft->sharesTargetKV,
+-            "MTP context reuse requires a draft engine with its own independent KV cache.");
++            "Hybrid speculative context reuse requires a draft engine with its own independent KV cache.");
+         return ContextCacheDeploymentProfile{ContextCacheModelStateKind::kHybrid, *contract};
+     }
+ 

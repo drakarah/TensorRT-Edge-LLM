@@ -1,0 +1,23 @@
+diff --git a/cpp/runtime/state/boundedSwaKVPageManager.h b/cpp/runtime/state/boundedSwaKVPageManager.h
+index d9f4c07..c9f49d3 100644
+--- a/cpp/runtime/state/boundedSwaKVPageManager.h
++++ b/cpp/runtime/state/boundedSwaKVPageManager.h
+@@ -118,9 +118,16 @@ public:
+     BoundedSwaKVPageManager& operator=(BoundedSwaKVPageManager const&) = delete;
+ 
+     BeginRequestResult beginRequest(std::vector<ResidentRef> const& residents, cudaStream_t stream);
+-    SwaKVCacheStatus preparePrefill(RequestHandle& request, std::vector<int32_t> const& inputLengths);
++    //! `inputLengths` are absolute endpoints. A continuation pass extends the window bound by the previous pass of the
++    //! same chunked prefill instead of starting from an empty table.
++    SwaKVCacheStatus preparePrefill(
++        RequestHandle& request, std::vector<int32_t> const& inputLengths, bool continuation = false);
+     SwaKVCacheStatus completePrefill(RequestHandle& request);
+-    SwaKVCacheStatus prepareDecodeStep(RequestHandle& request);
++    //! Retires the pages a non-final chunked-prefill pass no longer needs; the caller has already waited for the pass.
++    SwaKVCacheStatus completePrefillChunk(RequestHandle& request);
++    //! `targetEndpoints` (one per sequence) are the mapping frontiers to bind before a step that writes several
++    //! positions (a speculative verify); empty selects one more token per sequence. Frontiers only move forward.
++    SwaKVCacheStatus prepareDecodeStep(RequestHandle& request, std::vector<int32_t> const& targetEndpoints = {});
+     SwaKVCacheStatus completeDecodeStep(RequestHandle& request);
+     SwaKVCacheStatus beginBatchCompaction(
+         RequestHandle& request, std::vector<int32_t> const& oldToNew, int32_t newBatchSize, Tensor& deviceBatchMapping);

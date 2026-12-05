@@ -1,0 +1,14 @@
+diff --git a/cpp/runtime/exec/engineExecutor.h b/cpp/runtime/exec/engineExecutor.h
+index 79b8d30..42672ce 100644
+--- a/cpp/runtime/exec/engineExecutor.h
++++ b/cpp/runtime/exec/engineExecutor.h
+@@ -115,6 +115,9 @@ public:
+      */
+     virtual bool captureGraph(cudaStream_t stream) = 0;
+ 
++    //! Destroy every captured graph; later executes enqueue normally until a graph is captured again.
++    virtual void dropGraphs() noexcept = 0;
++
+     /*!
+      * @brief Query required device memory for the execution context.
+      * @return Required memory size in bytes

@@ -1,0 +1,487 @@
+diff --git a/cpp/runtime/state/contextCache/contextCacheManager.cpp b/cpp/runtime/state/contextCache/contextCacheManager.cpp
+index c11c834..19c585f 100644
+--- a/cpp/runtime/state/contextCache/contextCacheManager.cpp
++++ b/cpp/runtime/state/contextCache/contextCacheManager.cpp
+@@ -18,6 +18,7 @@
+ #include "runtime/state/contextCache/contextCacheManager.h"
+ 
+ #include "common/checkMacros.h"
++#include "common/logger.h"
+ 
+ #include <algorithm>
+ #include <cstddef>
+@@ -401,6 +402,10 @@ AcquireResult ContextCacheManager::acquireHybrid(std::vector<HybridCheckpointCan
+     std::vector<BlockHash> const& inputFullBlockHashes, int32_t inputTokenCount, bool hasAttention,
+     ContextCacheLookupPolicy lookupPolicy)
+ {
++    if (mHost.has_value() && lookupPolicy == ContextCacheLookupPolicy::kUseCache)
++    {
++        restoreForRequest(candidates, inputFullBlockHashes, inputTokenCount);
++    }
+     return acquire(makeHybridReusePlan(
+         candidates, inputFullBlockHashes, inputTokenCount, mPageSize, hasAttention, mRecords, lookupPolicy));
+ }
+@@ -488,7 +493,7 @@ AcquireResult ContextCacheManager::acquire(ReusePlan plan)
+     std::vector<ResourceId> allocated(resourceDemandCount(plan.demand));
+     // Every host allocation has completed. A feasible plan makes the remaining eviction/allocation sequence a
+     // deterministic metadata commit; allocateInto() performs no dynamic allocation.
+-    applyEviction(eviction);
++    applyEviction(eviction, plan.demand);
+     ELLM_CHECK(
+         mPools.allocateInto(plan.demand, allocated), "Context cache allocation failed after a feasible eviction plan");
+     for (ResourceId const& resource : allocated)
+@@ -618,7 +623,7 @@ bool ContextCacheManager::growPages(CacheRequestLease& lease, ResourceDemand con
+     lease.mSpecPages.reserve(lease.mSpecPages.size() + static_cast<size_t>(demand.draftKvPages));
+     std::vector<ResourceId> allocated(growth);
+ 
+-    applyEviction(eviction);
++    applyEviction(eviction, demand);
+     ELLM_CHECK(mPools.allocateInto(demand, allocated),
+         "Context cache growth allocation failed after a feasible eviction plan");
+     for (ResourceId const& resource : allocated)
+@@ -666,11 +671,12 @@ PublishResult ContextCacheManager::commitPreparedPublication(PreparedPublication
+ 
+     if (mRecords.maxRecords() == 0)
+     {
+-        evictRecord(inserted.id);
++        dropRecord(inserted.id);
+     }
+     else if (publication.recordLimitVictim.has_value())
+     {
+-        evictRecord(*publication.recordLimitVictim);
++        LOG_INFO("Context cache: record limit of %d reached, evicting the least recently used record.", mRecords.maxRecords());
++        dropRecord(*publication.recordLimitVictim);
+     }
+     ELLM_CHECK(mRecords.size() <= static_cast<size_t>(mRecords.maxRecords()),
+         "Context cache publication did not enforce its record limit");
+@@ -679,6 +685,7 @@ PublishResult ContextCacheManager::commitPreparedPublication(PreparedPublication
+     if (mRecords.contains(inserted.id))
+     {
+         retainedRecord = inserted.id;
++        dropSupersededRecords(inserted.id);
+     }
+     return PublishResult{PublishStatus::kPublished, retainedRecord, std::move(publication.canonicalBasePages),
+         publication.publishedBaseFullBlockCount};
+@@ -936,6 +943,62 @@ PublishResult ContextCacheManager::publishHybridMtp(CacheRequestLease& lease, Hy
+     publication.publishedBaseFullBlockCount = static_cast<int32_t>(fullBlockCount);
+     return commitPreparedPublication(std::move(publication));
+ }
++void ContextCacheManager::limitBasePages(int32_t pages)
++{
++    if (!mBasePagesLowestFirst)
++    {
++        mPools.setLowestFirst(ResourceType::kBaseKvPage, pages);
++        mBasePagesLowestFirst = true;
++        return;
++    }
++    mPools.setUsableLimit(ResourceType::kBaseKvPage, pages);
++}
++
++int32_t ContextCacheManager::baseHighWater() const noexcept
++{
++    return mPools.highWater(ResourceType::kBaseKvPage);
++}
++
++void ContextCacheManager::limitDraftPages(int32_t pages)
++{
++    if (!mDraftPagesLowestFirst)
++    {
++        mPools.setLowestFirst(ResourceType::kDraftKvPage, pages);
++        mDraftPagesLowestFirst = true;
++        return;
++    }
++    mPools.setUsableLimit(ResourceType::kDraftKvPage, pages);
++}
++
++int32_t ContextCacheManager::draftHighWater() const noexcept
++{
++    return mPools.highWater(ResourceType::kDraftKvPage);
++}
++
++size_t ContextCacheManager::evictToBaseHighWater(int32_t pages, size_t protectMostRecent)
++{
++    size_t evicted = 0;
++    std::vector<RecordId> const order = mRecords.lruToMru();
++    size_t const evictable = order.size() > protectMostRecent ? order.size() - protectMostRecent : 0;
++    for (size_t i = 0; i < evictable; ++i)
++    {
++        if (baseHighWater() <= pages)
++        {
++            break;
++        }
++        RecordId const id = order[i];
++        CacheRecord const& record = mRecords.get(id);
++        bool const holdsHighPage = std::any_of(record.basePagePath.begin(), record.basePagePath.end(),
++            [pages](PageId page) { return page >= pages; });
++        if (holdsHighPage)
++        {
++            evictRecord(id);
++            ++evicted;
++        }
++    }
++    return evicted;
++}
++
+ ResourcePools const& ContextCacheManager::pools() const noexcept
+ {
+     return mPools;
+@@ -976,17 +1039,19 @@ void ContextCacheManager::releaseLease(CacheRequestLease& lease) noexcept
+     lease.mPartialKvSnapshotBinding.reset();
+ }
+ 
+-void ContextCacheManager::evictRecord(RecordId id)
++namespace
+ {
+-    ResourceDemand const freeBefore{mPools.freeCount(ResourceType::kBaseKvPage),
+-        mPools.freeCount(ResourceType::kDraftKvPage), mPools.freeCount(ResourceType::kRecurrentSnapshot),
+-        mPools.freeCount(ResourceType::kPartialKvSnapshot)};
+-    CacheRecord const record = mRecords.erase(id);
+-    if (record.specState.has_value())
+-    {
+-        mSpecIndex.paged().erase(record);
+-    }
+-    for (PageId const page : record.basePagePath)
++
++CacheRecordKey hostKeyOf(CacheRecord const& record)
++{
++    return CacheRecordKey{record.logicalBlockHashes.back(), static_cast<int32_t>(record.logicalBlockHashes.size())};
++}
++
++} // namespace
++
++void ContextCacheManager::releaseBasePages(std::vector<PageId> const& pages)
++{
++    for (PageId const page : pages)
+     {
+         ResourceId const resource{ResourceType::kBaseKvPage, page};
+         mPools.releaseCacheRef(resource);
+@@ -995,6 +1060,244 @@ void ContextCacheManager::evictRecord(RecordId id)
+             mBaseIndex.erasePage(page);
+         }
+     }
++}
++
++void ContextCacheManager::releaseHostUser(CacheRecordKey const& hostKey, RecordId id)
++{
++    auto const users = mHostUsers.find(hostKey);
++    ELLM_CHECK(users != mHostUsers.end(), "Demoted record has no host entry");
++    users->second.erase(std::remove(users->second.begin(), users->second.end(), id), users->second.end());
++    if (users->second.empty())
++    {
++        mHostUsers.erase(users);
++        bool const erased = mHost->erase(hostKey);
++        ELLM_CHECK(erased, "Host KV entry of a demoted record is missing or pinned");
++    }
++}
++
++void ContextCacheManager::evictRecord(RecordId id, bool allowDemote)
++{
++    if (allowDemote && tryDemoteRecord(id))
++    {
++        return;
++    }
++    dropRecord(id);
++}
++
++bool ContextCacheManager::tryDemoteRecord(RecordId id)
++{
++    if (!mHost.has_value())
++    {
++        return false;
++    }
++    CacheRecord const& record = mRecords.get(id);
++    size_t const blocks = record.basePagePath.size();
++    if (record.demoted() || record.specState.has_value() || !record.recurrentSnapshotSlot.has_value()
++        || !record.exactCheckpointLength.has_value() || blocks == 0 || blocks < static_cast<size_t>(mHostMinBlocks)
++        || record.logicalBlockHashes.size() != blocks)
++    {
++        return false;
++    }
++
++    HostKvDemotionPlan plan = mHost->planDemotion(record.logicalBlockHashes);
++    if (plan.status == HostKvPlanStatus::kInfeasible || plan.status == HostKvPlanStatus::kEmpty)
++    {
++        return false;
++    }
++    if (!plan.victims.empty())
++    {
++        // Dropping the victims' records erases their host entries, so plan again afterwards.
++        for (CacheRecordKey const& victim : plan.victims)
++        {
++            std::vector<RecordId> const users = mHostUsers.at(victim);
++            for (RecordId const user : users)
++            {
++                dropRecord(user);
++                ++mMetrics.hostEvictedRecords;
++            }
++        }
++        plan = mHost->planDemotion(record.logicalBlockHashes);
++        ELLM_CHECK(plan.victims.empty() && plan.status != HostKvPlanStatus::kInfeasible,
++            "Host KV tier could not make room after dropping its victims");
++    }
++
++    CacheRecordKey const hostKey = hostKeyOf(record);
++    if (plan.status == HostKvPlanStatus::kReady)
++    {
++        bool const committed = mHost->commitDemotion(record.logicalBlockHashes, plan);
++        ELLM_CHECK(committed, "Host KV demotion plan went stale");
++        for (HostKvBlock const& block : plan.newBlocks)
++        {
++            auto const position
++                = std::find(record.logicalBlockHashes.begin(), record.logicalBlockHashes.end(), block.hash);
++            mPendingTransfers.push_back({record.basePagePath[static_cast<size_t>(position - record.logicalBlockHashes.begin())],
++                block.slot, /*toHost=*/true});
++        }
++    }
++    else
++    {
++        mHost->touch(hostKey);
++    }
++
++    std::optional<HostKvHit> const hit = mHost->lookupPrefix(record.logicalBlockHashes);
++    ELLM_CHECK(hit.has_value() && hit->key == hostKey, "Host KV entry missing right after demotion");
++
++    int32_t const freeBefore = mPools.freeCount(ResourceType::kBaseKvPage);
++    std::vector<PageId> const pages = record.basePagePath;
++    mRecords.markDemoted(id, hit->slots);
++    releaseBasePages(pages);
++    mHostUsers[hostKey].push_back(id);
++    ++mMetrics.demotedRecords;
++    mMetrics.reclaimedBaseKvPages += static_cast<uint64_t>(mPools.freeCount(ResourceType::kBaseKvPage) - freeBefore);
++    return true;
++}
++
++void ContextCacheManager::restoreForRequest(std::vector<HybridCheckpointCandidate> const& candidates,
++    std::vector<BlockHash> const& inputFullBlockHashes, int32_t inputTokenCount)
++{
++    std::vector<HybridCheckpointCandidate> ordered = candidates;
++    std::sort(ordered.begin(), ordered.end(),
++        [](auto const& lhs, auto const& rhs) { return lhs.exactLength > rhs.exactLength; });
++    size_t named = 0;
++    for (HybridCheckpointCandidate const& candidate : ordered)
++    {
++        if (candidate.exactLength <= 0 || candidate.exactLength >= inputTokenCount)
++        {
++            continue;
++        }
++        std::optional<RecordId> const id
++            = mRecords.findHybrid(HybridCheckpointKey{candidate.exactPrefixDigest, candidate.exactLength});
++        if (!id.has_value())
++        {
++            continue;
++        }
++        ++named;
++        CacheRecord const& record = mRecords.get(*id);
++        size_t const fullBlockCount = static_cast<size_t>(candidate.exactLength / mPageSize);
++        bool const prefixMatches = record.logicalBlockHashes.size() == fullBlockCount
++            && fullBlockCount <= inputFullBlockHashes.size()
++            && std::equal(record.logicalBlockHashes.begin(), record.logicalBlockHashes.end(),
++                inputFullBlockHashes.begin());
++        if (!prefixMatches)
++        {
++            LOG_INFO("Host KV tier: the %d-token checkpoint record does not match the request's blocks.", candidate.exactLength);
++            continue;
++        }
++        if (!record.demoted())
++        {
++            return;
++        }
++        if (promoteRecord(*id))
++        {
++            return;
++        }
++        LOG_WARNING("Host KV tier: the %d-token record is on the host but its %zu pages could not be made room for.",
++            candidate.exactLength, record.hostSlots.size());
++    }
++    if (named == 0 && !ordered.empty())
++    {
++        LOG_INFO("Host KV tier: none of the %zu checkpoint candidates (longest %d tokens) names a retained record.",
++            ordered.size(), ordered.front().exactLength);
++    }
++}
++
++bool ContextCacheManager::promoteRecord(RecordId id)
++{
++    CacheRecord const& record = mRecords.get(id);
++    CacheRecordKey const hostKey = hostKeyOf(record);
++    size_t const blocks = record.logicalBlockHashes.size();
++
++    // Blocks another resident record still maps keep their page; only the others need a copy.
++    auto const findMissing = [&]()
++    {
++        std::vector<size_t> missing;
++        for (size_t i = 0; i < blocks; ++i)
++        {
++            if (!mBaseIndex.lookup(record.logicalBlockHashes[i]).has_value())
++            {
++                missing.push_back(i);
++            }
++        }
++        return missing;
++    };
++
++    std::vector<size_t> missing = findMissing();
++    if (!missing.empty())
++    {
++        ResourceDemand const demand{static_cast<int32_t>(missing.size()), 0, 0, 0};
++        EvictionPlan const eviction = EvictionPlanner::plan(demand, mPools, mRecords);
++        if (!eviction.feasible)
++        {
++            return false;
++        }
++        // The eviction may demote other records and so evict host entries; this one must survive it.
++        mHost->pin(hostKey);
++        applyEviction(eviction, demand);
++        mHost->unpin(hostKey);
++        // Evicting a record can unmap a shared ancestor block, which then needs a page too.
++        missing = findMissing();
++        if (!mPools.canAllocate(ResourceDemand{static_cast<int32_t>(missing.size()), 0, 0, 0}))
++        {
++            return false;
++        }
++    }
++
++    std::vector<PageId> path(blocks, 0);
++    for (size_t i = 0; i < blocks; ++i)
++    {
++        std::optional<PageId> const page = mBaseIndex.lookup(record.logicalBlockHashes[i]);
++        if (page.has_value())
++        {
++            path[i] = *page;
++        }
++    }
++    std::vector<ResourceId> allocated(missing.size());
++    ELLM_CHECK(mPools.allocateInto(ResourceDemand{static_cast<int32_t>(missing.size()), 0, 0, 0}, allocated),
++        "Host KV promotion allocation failed after a feasible check");
++    for (size_t k = 0; k < missing.size(); ++k)
++    {
++        PageId const page = allocated[k].index;
++        path[missing[k]] = page;
++        BaseInsertResult const inserted = mBaseIndex.insert(record.logicalBlockHashes[missing[k]], page);
++        ELLM_CHECK(inserted.inserted, "Host KV promotion found its block already mapped");
++        mPendingTransfers.push_back({page, record.hostSlots[missing[k]], /*toHost=*/false});
++    }
++    for (PageId const page : path)
++    {
++        mPools.addCacheRef(ResourceId{ResourceType::kBaseKvPage, page});
++    }
++    for (ResourceId const& resource : allocated)
++    {
++        mPools.releaseActiveRef(resource);
++    }
++    mRecords.markPromoted(id, std::move(path));
++    mRecords.touch(id);
++    releaseHostUser(hostKey, id);
++    ++mMetrics.promotedRecords;
++    mMetrics.restoredPages += missing.size();
++    return true;
++}
++
++void ContextCacheManager::dropRecord(RecordId id)
++{
++    ResourceDemand const freeBefore{mPools.freeCount(ResourceType::kBaseKvPage),
++        mPools.freeCount(ResourceType::kDraftKvPage), mPools.freeCount(ResourceType::kRecurrentSnapshot),
++        mPools.freeCount(ResourceType::kPartialKvSnapshot)};
++    CacheRecord const record = mRecords.erase(id);
++    if (mHost.has_value() && (record.demoted() || record.basePagePath.size() >= static_cast<size_t>(mHostMinBlocks)))
++    {
++        LOG_INFO("Context cache: dropped a %s record of %zu blocks.", record.demoted() ? "demoted" : "resident",
++            record.logicalBlockHashes.size());
++    }
++    if (record.demoted())
++    {
++        releaseHostUser(hostKeyOf(record), id);
++    }
++    if (record.specState.has_value())
++    {
++        mSpecIndex.paged().erase(record);
++    }
++    releaseBasePages(record.basePagePath);
+     if (record.specState.has_value())
+     {
+         for (PageId const page : record.specState->pagePath)
+@@ -1023,12 +1326,82 @@ void ContextCacheManager::evictRecord(RecordId id)
+         += static_cast<uint64_t>(freeAfter.partialKvSnapshotSlots - freeBefore.partialKvSnapshotSlots);
+ }
+ 
+-void ContextCacheManager::applyEviction(EvictionPlan const& plan)
++void ContextCacheManager::applyEviction(EvictionPlan const& plan, ResourceDemand const& demand)
+ {
++    if (!plan.victims.empty())
++    {
++        LOG_INFO("Context cache: %zu record(s) evicted under pressure, freeing %d base pages, %d recurrent snapshots, %d partial KV snapshots (%zu records kept).",
++            plan.victims.size(), plan.reclaimed.baseKvPages, plan.reclaimed.recurrentSnapshotSlots, plan.reclaimed.partialKvSnapshotSlots,
++            mRecords.size() - plan.victims.size());
++    }
++    // A demand for snapshot slots or draft pages needs the victims' own resources, which demotion keeps.
++    bool const allowDemote = demand.onlyBasePages();
+     for (RecordId const id : plan.victims)
+     {
+-        evictRecord(id);
++        evictRecord(id, allowDemote);
++    }
++}
++
++void ContextCacheManager::setSupersededRecordsKept(int32_t keep)
++{
++    mSupersededKept = keep;
++}
++
++void ContextCacheManager::dropSupersededRecords(RecordId published)
++{
++    if (mSupersededKept < 0)
++    {
++        return;
+     }
++    CacheRecord const& fresh = mRecords.get(published);
++    if (!fresh.recurrentSnapshotSlot.has_value() || fresh.specState.has_value()
++        || !fresh.exactCheckpointLength.has_value())
++    {
++        return;
++    }
++    std::vector<std::pair<int32_t, RecordId>> older;
++    for (RecordId const id : mRecords.lruToMru())
++    {
++        CacheRecord const& record = mRecords.get(id);
++        if (id == published || !record.recurrentSnapshotSlot.has_value() || record.specState.has_value()
++            || !record.exactCheckpointLength.has_value() || *record.exactCheckpointLength >= *fresh.exactCheckpointLength
++            || record.logicalBlockHashes.size() > fresh.logicalBlockHashes.size()
++            || !std::equal(record.logicalBlockHashes.begin(), record.logicalBlockHashes.end(),
++                fresh.logicalBlockHashes.begin()))
++        {
++            continue;
++        }
++        older.emplace_back(*record.exactCheckpointLength, id);
++    }
++    std::sort(older.begin(), older.end(), [](auto const& a, auto const& b) { return a.first > b.first; });
++    for (size_t i = static_cast<size_t>(mSupersededKept); i < older.size(); ++i)
++    {
++        dropRecord(older[i].second);
++        ++mMetrics.supersededRecords;
++    }
++}
++
++void ContextCacheManager::enableHostTier(int32_t slotCount, int32_t minBlocks)
++{
++    ELLM_CHECK(!mHost.has_value(), "The host KV tier is already enabled");
++    ELLM_CHECK(slotCount > 0 && minBlocks >= 1, "The host KV tier needs at least one slot and a positive minimum");
++    mHost.emplace(slotCount);
++    mHostMinBlocks = minBlocks;
++}
++
++bool ContextCacheManager::hostTierEnabled() const noexcept
++{
++    return mHost.has_value();
++}
++
++std::vector<HostKvTransfer> ContextCacheManager::takeHostTransfers()
++{
++    return std::exchange(mPendingTransfers, {});
++}
++
++HostKvIndex const* ContextCacheManager::hostIndex() const noexcept
++{
++    return mHost.has_value() ? &*mHost : nullptr;
+ }
+ 
+ void ContextCacheManager::releaseLeaseResource(CacheRequestLease& lease, ResourceId resource)

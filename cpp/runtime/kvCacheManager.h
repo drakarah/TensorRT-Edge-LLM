@@ -84,7 +84,7 @@ public:
         int32_t maxBatchSize{};                  //!< Maximum batch size
         int32_t maxSequenceLength{};             //!< Maximum sequence length
         std::vector<KVLayerConfig> layerConfigs; //!< Per-layer head config (size == numAttentionLayers)
-        nvinfer1::DataType kvCacheType{};        //!< Storage dtype for KV cache (kHALF or kFP8)
+        trt_edgellm::DataType kvCacheType{};     //!< Storage dtype for KV cache (kHALF or kFP8)
         //! Optional override of the pool's total page count. 0 (default) selects the minimum active pages
         //! (`maxBatchSize * ceil(maxSequenceLength / kTOKENS_PER_PAGE)`). A non-zero value must be at least
         //! that count; any extra pages are retained for cross-request reuse.
@@ -94,6 +94,8 @@ public:
         int32_t numSwaPages{0};
         //! Runtime policy. False keeps capability markers but allocates every layer from the full page budget.
         bool useBoundedSwaKVCache{true};
+        int32_t maxAppendTokens{1}; //!< Maximum physical target write span, including padded verification slots.
+        int32_t publicationLag{0};  //!< Maximum physical endpoint minus the common visible publication endpoint.
         //! Per attention layer: index of the donor layer whose KV it reads (cross-layer KV sharing,
         //! e.g. Gemma 4), or -1. Empty means no sharing. A recipient owns no pool: its accessors
         //! resolve to the donor's, which is what the attention plugins bind anyway.
@@ -106,9 +108,7 @@ public:
         //! nominal [2, numPages, kTOKENS_PER_PAGE, H, D] shape over a smaller allocation.
         bool packedV{false};
         //! When non-zero, the pool holds only this many pages and logical page j always lives in page j % ringPages
-        //! (the page table is a static ring, KVPageTable::setRingPages). For a layer stack whose attention reads only a
-        //! sliding window much shorter than the capacity (the DFlash2 draft), this replaces the full-capacity pool.
-        //! Single-slot engines only; nothing may rely on pages holding data older than the ring.
+        //! (the page table is a static ring, KVPageTable::setRingPages). Single-slot engines only.
         int32_t ringPages{0};
     };
     //! \endcond
@@ -157,6 +157,12 @@ public:
 
     rt::Tensor& getCombinedKVCache(int32_t attnLayerIdx) noexcept;
     rt::Tensor const& getCombinedKVCache(int32_t attnLayerIdx) const noexcept;
+
+    //! Zero every layer's page pool.
+    //! Discards K/V written by a simulated execution, such as a CUDA graph warmup, which resetting the
+    //! committed lengths alone leaves behind.
+    //! @param stream CUDA stream the clears are ordered on.
+    void clear(cudaStream_t stream);
 
     //! Get the K-half and V-half of the given attention layer's pool as separate tensor views.
     //! @param attnLayerIdx The index of the attention layer.

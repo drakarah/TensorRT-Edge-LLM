@@ -36,7 +36,7 @@ enum class ContextCacheLookupPolicy : uint8_t
 enum class ContextCacheCommitPolicy : uint8_t
 {
     kIncludingGeneratedTokens,
-    //! Publish only prefill state; every kDecodeEnd publication is suppressed. Hybrid+MTP reuse depends on this: its
+    //! Publish only prefill state; every kDecodeEnd publication is suppressed. Hybrid+spec reuse depends on this: its
     //! draft KV lags the base cache by the last accepted span (see MTPDecoder::decodeStep), so a decode-end
     //! publication would record a short draft cache. Widening this policy must flush that pending accept first.
     kPrefillStateOnly,
@@ -50,22 +50,7 @@ struct ContextCacheConfig
 {
     bool enabled{false};      //!< Leave the existing identity-page runtime path unchanged when false.
     int32_t maxRecords{1024}; //!< Maximum retained publication endpoints; zero keeps no reusable records.
-    //! Device-memory budget for preallocated recurrent/conv checkpoints.
-    int64_t recurrentSnapshotPoolBytes{};
-    //! Device-memory budget for preallocated partial attention-KV checkpoints.
-    int64_t partialKvSnapshotPoolBytes{};
-    //! Hold the recurrent and partial-KV checkpoints in pinned host memory: the two budgets above then count host bytes,
-    //! capture is a D2H and restore an H2D copy, and no device memory is spent on snapshots.
-    bool snapshotsInHostMemory{false};
-    //! Pinned host memory that keeps the KV pages of evicted hybrid records so a returning session is restored by a copy
-    //! instead of a prefill. Zero disables the tier. A demoted record still holds its snapshot slots, so the snapshot
-    //! pools bound how many sessions the tier can keep.
-    int64_t hostKvPoolBytes{};
-    //! Records shorter than this are dropped instead of demoted (recomputing them is cheaper than the bookkeeping).
-    int32_t hostKvMinTokens{4096};
-    //! Negative keeps every record. Otherwise a newly published hybrid record keeps at most this many older records whose
-    //! blocks are a prefix of its own (the longest ones) and drops the rest, which frees their snapshot slots.
-    int32_t supersededRecordsKept{-1};
+    int32_t maxSnapshots{};   //!< Total snapshots kept on a hybrid model; zero keeps four times the max batch size.
     //! Device-memory budget for encoder embedding cache (ViT/audio). Zero disables.
     int64_t encoderEmbeddingCacheBudgetBytes{256LL * 1024 * 1024};
 };

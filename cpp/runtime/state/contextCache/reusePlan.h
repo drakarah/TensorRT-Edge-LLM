@@ -31,7 +31,7 @@ namespace trt_edgellm
 namespace rt
 {
 
-class BaseBlockIndex;
+class BlockTree;
 //! Classification of a valid reuse plan; no value represents acquisition failure.
 enum class ReusePlanKind : uint8_t
 {
@@ -95,10 +95,10 @@ struct ReusePlan
     std::optional<RecordId> hybridRecord;
     std::optional<int32_t> recurrentSnapshotBinding;
     std::optional<int32_t> partialKvSnapshotBinding;
-    //! Hybrid plans: longest page-aligned prefix this input shares with any cached hybrid record's block path, whether
-    //! or not a checkpoint exists at that length. The runtime may split the prefill there and publish a checkpoint,
-    //! so later requests that share the prefix can restore from it.
-    int32_t hybridSharedPrefixTokens{};
+    //! SWA state at reuseTokenLength; present only for a bounded-SWA vanilla manager.
+    std::optional<SwaWindowState> swaWindowState{};
+    //! Exact record that owns swaWindowState and its coherent base prefix.
+    std::optional<RecordId> swaRecord{};
     ResourceDemand demand;
     ReusePlanKind kind{ReusePlanKind::kStandard};
     SpecReplayMode specReplayMode{SpecReplayMode::kNone};
@@ -108,7 +108,7 @@ struct ReusePlan
 //!
 //! An exact block-aligned full-input match rewinds one full page so the caller can recompute the final token boundary.
 ReusePlan makeVanillaReusePlan(std::vector<BlockHash> const& inputFullBlockHashes, int32_t inputTokenCount,
-    int32_t pageSize, BaseBlockIndex const& index,
+    int32_t pageSize, BlockTree const& index,
     ContextCacheLookupPolicy lookupPolicy = ContextCacheLookupPolicy::kUseCache);
 
 //! Build an exact hybrid/pure-recurrent reuse plan. Candidates may be unordered; the longest coherent checkpoint

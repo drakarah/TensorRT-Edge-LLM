@@ -38,6 +38,7 @@ namespace trt_edgellm
 {
 namespace plugins
 {
+using nvinfer1::DataType;
 
 namespace
 {
@@ -416,6 +417,10 @@ int32_t Int4GroupwiseGemmPluginV2::enqueue(PluginTensorDesc const* inputDesc, Pl
         {
             return -1;
         }
+        if (mGroupSize < 64 || mGroupSize % 64 != 0 || mGemmK % mGroupSize != 0)
+        {
+            return -1;
+        }
 
         // Gated input (mGatedSilu): the activation is SiLU(inputs[0]) * inputs[3], gathered by inputs[4]. The W4A8 path below
         // quantises it straight from the two operands; every other path reads the FP16 product from the workspace.
@@ -457,7 +462,8 @@ int32_t Int4GroupwiseGemmPluginV2::enqueue(PluginTensorDesc const* inputDesc, Pl
             {
                 return -1;
             }
-            return cuteDslInt4GemvLaunch(M, activation, inputs[1], inputs[2], outputs[0], mGemmN, mGemmK, stream);
+            return cuteDslInt4GemvLaunch(
+                M, activation, inputs[1], inputs[2], outputs[0], mGemmN, mGemmK, mGroupSize, stream);
         }
 #endif
 
@@ -491,7 +497,7 @@ int32_t Int4GroupwiseGemmPluginV2::enqueue(PluginTensorDesc const* inputDesc, Pl
             char const* value = std::getenv("EDGELLM_INT4_W4A8_SKIP_N");
             return value != nullptr ? std::atoi(value) : 0;
         }();
-        if (kW4A8MinM > 0 && M >= kW4A8MinM && mGemmK % 128 == 0 && mGemmK <= std::min(kW4A8MaxK, 20480)
+        if (kW4A8MinM > 0 && mGroupSize == 128 && M >= kW4A8MinM && mGemmK % 128 == 0 && mGemmK <= std::min(kW4A8MaxK, 20480)
             && mGemmN >= kW4A8MinN && mGemmN <= kW4A8MaxN && (kW4A8OnlyN == 0 || mGemmN == kW4A8OnlyN)
             && (kW4A8SkipN == 0 || mGemmN != kW4A8SkipN) && cuteDslInt4W4A8LoadModules())
         {
@@ -624,7 +630,7 @@ int32_t Int4GroupwiseGemmPluginV2::enqueue(PluginTensorDesc const* inputDesc, Pl
         // input[1] is the fragment-layout weight buffer (INT8 bytes of the uint32
         // words); pass it straight through as mQW -- no repack, no cache.
         return cuteDslInt4GemmLaunch(v, activation, inputs[1], inputs[2], outputs[0],
-            (v.splitK > 1) ? mLockWorkspace : nullptr, M, mGemmN, mGemmK, /*swizzle=*/1, stream);
+            (v.splitK > 1) ? mLockWorkspace : nullptr, M, mGemmN, mGemmK, mGroupSize, /*swizzle=*/1, stream);
 #else
         return -1;
 #endif

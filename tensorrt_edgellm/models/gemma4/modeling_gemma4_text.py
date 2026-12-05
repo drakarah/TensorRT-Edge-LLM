@@ -25,17 +25,20 @@ import torch
 import torch.nn as nn
 from transformers.activations import ACT2FN
 
+from ... import kv_cache_policy
 from ...checkpoint import checkpoint_utils
 from ...config import (QUANT_INT4_AWQ, QUANT_INT4_AWQ_MODELOPT,
-                       QUANT_INT4_GPTQ, QUANT_NVFP4, ModelConfig)
+                       QUANT_INT4_GPTQ, QUANT_NVFP4, QUANT_NVFP4_A16,
+                       ModelConfig)
+from .. import ops
 from ..default.modeling_default import (MLP, Attention, CausalLM, DecoderLayer,
                                         OnnxSpec, RMSNorm,
                                         _concat_hidden_in_provider_order)
 from ..int8_kv_cache import int8_kv_qkv_scales, kv_cache_torch_dtype
 from ..linear import TPMode, make_linear
-from ..ops import (KV_PAGE_SIZE, attention_plugin, gelu_tanh_mul, int4_moe_plugin,
-                   nvfp4_moe_plugin, nvfp4_moe_plugin_geforce,
-                   use_geforce_nvfp4_moe)
+from ..ops import (KV_PAGE_SIZE, attention_plugin, gelu_tanh_mul,
+                   int4_moe_plugin, nvfp4_a16_moe_plugin, nvfp4_moe_plugin,
+                   nvfp4_moe_plugin_geforce, use_geforce_nvfp4_moe)
 
 __all__ = [
     "Gemma4Attention",
@@ -114,8 +117,9 @@ def _gemma4_dense_moe_routing(
                                     dim=-1).gather(1, expert_ids)
     routing_weights = routing_weights / routing_weights.sum(dim=-1,
                                                             keepdim=True)
-    routing_weights = routing_weights * per_expert_scale.to(
-        dtype=routing_weights.dtype, device=routing_weights.device)[expert_ids]
+    expert_scale = per_expert_scale[expert_ids].to(
+        dtype=routing_weights.dtype, device=routing_weights.device)
+    routing_weights = routing_weights * expert_scale
     return routing_weights, expert_ids
 
 
@@ -129,41 +133,26 @@ def _kv_cache_dims_for_layer(config: ModelConfig,
 
 def _gemma4_uses_swa_kv_cache(config: ModelConfig) -> bool:
     """Return whether this Gemma4 export supports bounded SWA pools."""
-    if config.is_diffusion_gemma:
-        return False
-    if (int(getattr(config, "sliding_window_size", -1)) <= 0
-            or "sliding_attention" not in getattr(
-                config, "attention_layer_types", [])):
-        return False
-
-    quant = getattr(config, "quant", None)
-    if (getattr(quant, "kv_cache_quant", None) in ("fp8", "int8")
-            and os.environ.get("EDGELLM_GEMMA4_BOUNDED_KV_QUANT") != "1"):
-        return False
-
-    spec_flags = (
-        "eagle_base",
+    draft_flags = (
         "is_eagle3_draft",
-        "mtp_base",
         "is_mtp_draft",
-        "mtp_tree_base",
-        "dflash_base",
-        "dflash_tree_base",
         "is_dflash_draft",
-        "jetspec_base",
-        "jetspec_tree_base",
         "is_jetspec_draft",
-        "dspark_base",
         "is_dspark_draft",
-        "gemma4_mtp_base",
         "gemma4_mtp_draft",
-        "shares_target_kv",
     )
-    if os.environ.get("EDGELLM_GEMMA4_BOUNDED_KV_SPEC") == "1":
-        spec_flags = tuple(flag for flag in spec_flags
-                           if flag not in ("gemma4_mtp_base", "mtp_tree_base",
-                                           "gemma4_mtp_draft", "shares_target_kv"))
-    return not any(bool(getattr(config, flag, False)) for flag in spec_flags)
+    shares_target = bool(config.shares_target_kv)
+    draft = shares_target or any(
+        getattr(config, flag, False) for flag in draft_flags)
+    return any(
+        kv_cache_policy.layer_capacity(layer_type,
+                                       config.sliding_window_size,
+                                       "draft" if draft else "base",
+                                       shares_target=shares_target,
+                                       diffusion=config.is_diffusion_gemma,
+                                       kv_dtype=config.quant.kv_cache_quant
+                                       or "fp16")
+        for layer_type in config.attention_layer_types)
 
 
 def _gemma4_uses_swa_pool(config: ModelConfig, layer_idx: int) -> bool:
@@ -275,91 +264,6 @@ def _select_rope_for_layer(
     return rope_rotary_cos_sin_full
 
 
-def _make_gemma4_flat_wrapper(model: nn.Module,
-                              Na: int,
-                              num_ple_inputs: int,
-                              use_dual_rope: bool = False,
-                              use_swa_kv_cache: bool = False,
-                              eagle_base: bool = False,
-                              vision_block_attention: bool = False,
-                              emit_hidden_states: bool = False) -> nn.Module:
-    """Build a Gemma4 export wrapper with explicit PLE/RoPE tensor inputs."""
-    has_hidden_output = eagle_base or emit_hidden_states
-
-    param_names: List[str] = (
-        ["inputs_embeds"] +
-        [f"ple_token_embeds_{i}" for i in range(num_ple_inputs)] +
-        [f"past_key_values_{i}" for i in range(Na)])
-    if use_dual_rope:
-        param_names += [
-            "rope_rotary_cos_sin_sliding", "rope_rotary_cos_sin_full"
-        ]
-    else:
-        param_names += ["rope_rotary_cos_sin"]
-    param_names += ["context_lengths", "kvcache_start_index", "kv_page_table"]
-    if use_swa_kv_cache:
-        param_names += ["swa_kv_page_table", "swa_kv_cache_mode"]
-    param_names += ["last_token_ids"]
-    if vision_block_attention:
-        param_names += ["vision_block_ids"]
-    if eagle_base:
-        param_names += ["attention_pos_id", "attention_mask"]
-
-    past_kv_tuple = "({},)".format(", ".join(
-        f"past_key_values_{i}" for i in range(Na))) if Na else "()"
-    ple_tuple = "({},)".format(", ".join(
-        f"ple_token_embeds_{i}"
-        for i in range(num_ple_inputs))) if num_ple_inputs else "()"
-    ple_kwarg = f", ple_token_embeds={ple_tuple}" if num_ple_inputs > 0 else ""
-    eagle_kwargs = (", attention_mask=attention_mask"
-                    ", attention_pos_id=attention_pos_id"
-                    if eagle_base else "")
-    vision_kwargs = (", vision_block_ids=vision_block_ids"
-                     if vision_block_attention else "")
-    swa_kwargs = (", swa_kv_page_table=swa_kv_page_table"
-                  ", swa_kv_cache_mode=swa_kv_cache_mode"
-                  if use_swa_kv_cache else "")
-    if use_dual_rope:
-        rope_arg = "None"
-        rope_kwargs = (
-            ", rope_rotary_cos_sin_sliding=rope_rotary_cos_sin_sliding"
-            ", rope_rotary_cos_sin_full=rope_rotary_cos_sin_full")
-    else:
-        rope_arg = "rope_rotary_cos_sin"
-        rope_kwargs = ""
-
-    if has_hidden_output:
-        body = (
-            f"    logits, hidden_states, present_key_values = self._model(\n"
-            f"        inputs_embeds, {past_kv_tuple}, {rope_arg}, "
-            f"context_lengths, kvcache_start_index, kv_page_table, "
-            f"last_token_ids"
-            f"{eagle_kwargs}{vision_kwargs}{swa_kwargs}{ple_kwarg}{rope_kwargs})\n"
-            f"    return (logits, hidden_states) + tuple(present_key_values)\n"
-        )
-    else:
-        body = (
-            f"    logits, present_key_values = self._model(\n"
-            f"        inputs_embeds, {past_kv_tuple}, {rope_arg}, "
-            f"context_lengths, kvcache_start_index, kv_page_table, "
-            f"last_token_ids"
-            f"{eagle_kwargs}{vision_kwargs}{swa_kwargs}{ple_kwarg}{rope_kwargs})\n"
-            f"    return (logits,) + tuple(present_key_values)\n")
-
-    src = "def _forward(self, {}):\n{}".format(", ".join(param_names), body)
-    globs: dict = {}
-    exec(src, globs)  # noqa: S102
-
-    class _Wrapper(nn.Module):
-
-        def __init__(self, m: nn.Module) -> None:
-            super().__init__()
-            self._model = m
-
-    _Wrapper.forward = globs["_forward"]
-    return _Wrapper(model)
-
-
 def _make_gemma4_flat_wrapper_ragged(
         model: nn.Module,
         num_layers: int,
@@ -372,7 +276,7 @@ def _make_gemma4_flat_wrapper_ragged(
     """Build the vanilla Gemma4 wrapper for the token-major runtime ABI."""
     param_names: List[str] = (
         ["inputs_embeds"] +
-        [f"ple_token_embeds_{i}" for i in range(num_ple_inputs)] +
+        (["ple_cache_pool", "ple_row_map"] if num_ple_inputs else []) +
         [f"past_key_values_{i}" for i in range(num_layers)])
     if use_dual_rope:
         param_names += [
@@ -434,8 +338,22 @@ def _make_gemma4_flat_wrapper_ragged(
         f"    if hidden_states is None:\n"
         f"        return (logits,) + tuple(present_key_values)\n"
         f"    return (logits, hidden_states) + tuple(present_key_values)\n")
+    if num_ple_inputs:
+        ple_width = model.config.hidden_size_per_layer_input
+        ple_scale = getattr(model, "_ple_pool_scale", None)
+        lookup = ("ple_pool_gather(ple_cache_pool, ple_row_map, "
+                  "self._ple_scale).half()" if ple_scale is not None else
+                  "ple_pool_lookup(ple_cache_pool, ple_row_map)")
+        body = (
+            f"    rows = {lookup}\n"
+            f"    rows = rows.reshape(ple_row_map.shape[0], {num_layers}, {ple_width})\n"
+            + "".join(f"    ple_token_embeds_{i} = rows[:, {i}, :]\n"
+                      for i in range(num_ple_inputs)) + body)
     src = "def _forward(self, {}):\n{}".format(", ".join(param_names), body)
-    globs: dict = {}
+    globs: dict = {
+        "ple_pool_lookup": ops.ple_pool_lookup,
+        "ple_pool_gather": ops.ple_pool_gather
+    }
     exec(src, globs)  # noqa: S102
 
     class _Wrapper(nn.Module):
@@ -443,6 +361,10 @@ def _make_gemma4_flat_wrapper_ragged(
         def __init__(self, wrapped_model: nn.Module) -> None:
             super().__init__()
             self._model = wrapped_model
+            scale = getattr(wrapped_model, "_ple_pool_scale", None)
+            if scale is not None:
+                self.register_buffer("_ple_scale",
+                                     torch.tensor(scale, dtype=torch.float32))
 
     _Wrapper.forward = globs["_forward"]
     return _Wrapper(model)
@@ -554,7 +476,14 @@ class Gemma4Attention(Attention):
         if self.enable_fp8_kv_cache:
             self.q_proj.register_buffer("q_scale", torch.ones(1))
             self.k_proj.register_buffer("k_scale", torch.ones(1))
-            if self.v_proj is not None:
+            if self.v_proj is None:
+                # K=V values are v_norm(k_proj(x)), not K; load the calibrated
+                # v_proj.v_scale into a weightless holder. NaN marks "not
+                # loaded" so export falls back to the K scale.
+                self.v_proj = nn.Module()
+                self.v_proj.register_buffer("v_scale",
+                                            torch.full((1, ), float("nan")))
+            else:
                 self.v_proj.register_buffer("v_scale", torch.ones(1))
 
         self.o_proj = make_linear(config,
@@ -598,12 +527,11 @@ class Gemma4Attention(Attention):
                                     if self.attention_type
                                     == "sliding_attention" else -1)
         self.use_swa_pool = _gemma4_uses_swa_pool(config, layer_idx)
-        # Skip-softmax (BLASST) calibrated scale factor S (0.0 = disabled);
-        # mirrors modeling_default.py. Only meaningful on full-attention
-        # (d512 global) layers — sliding layers have no skippable tiles.
-        self.skip_softmax_scale_factor = (config.skip_softmax_scale_factor
-                                          if self.attention_type
-                                          != "sliding_attention" else 0.0)
+        # Skip-softmax (BLASST) only on full-attention (d512 global) layers:
+        # sliding layers have no skippable tiles.
+        self.skip_softmax_prefill_enabled = (
+            config.skip_softmax_prefill_enabled
+            and self.attention_type != "sliding_attention")
 
     def _tree_swa_kwargs(self) -> dict:
         """Sliding-window kwargs for the spec-decode (tree verify) plugin.
@@ -699,11 +627,9 @@ class Gemma4Attention(Attention):
             raise ValueError(
                 "Gemma4 vision block attention and tree attention are mutually exclusive."
             )
-        bounded_tree = (os.environ.get("EDGELLM_GEMMA4_BOUNDED_KV_SPEC") == "1")
-        uses_bounded_swa = self.use_swa_pool and (not enable_tree
-                                                  or bounded_tree)
+        uses_bounded_swa = self.use_swa_pool
         layer_page_table = kv_page_table
-        if uses_bounded_swa:
+        if self.use_swa_pool:
             if swa_kv_page_table is None:
                 raise ValueError(
                     "SWA-capable Gemma4 layers require swa_kv_page_table.")
@@ -719,7 +645,8 @@ class Gemma4Attention(Attention):
             "attention_scale": self.attention_scale,
             "enable_context_mask_selector": context_mask_selector is not None,
             "enable_vision_block_attention": enable_vision_block,
-            "skip_softmax_scale_factor": self.skip_softmax_scale_factor,
+            "skip_softmax_prefill_input":
+            int(self.skip_softmax_prefill_enabled),
         }
         if context_mask_selector is not None:
             kwargs["context_mask_selector"] = context_mask_selector
@@ -823,11 +750,8 @@ class Gemma4Attention(Attention):
                         -1, (self.num_kv_heads, self.head_dim))).flatten(-2)
 
         enable_tree = packed_attention_mask is not None
-        uses_bounded_swa = self.use_swa_pool and (
-            not enable_tree
-            or os.environ.get("EDGELLM_GEMMA4_BOUNDED_KV_SPEC") == "1")
         layer_page_table = kv_page_table
-        if uses_bounded_swa:
+        if self.use_swa_pool:
             if swa_kv_page_table is None:
                 raise ValueError(
                     "SWA-capable Gemma4 layers require swa_kv_page_table.")
@@ -843,7 +767,7 @@ class Gemma4Attention(Attention):
             "attention_scale": self.attention_scale,
             "enable_context_mask_selector": context_mask_selector is not None,
             "enable_vision_block_attention": vision_block_ids is not None,
-            "skip_softmax_scale_factor": 0.0,
+            "skip_softmax_prefill_input": 0,
             "qkv_scales": getattr(self, "_qkv_scales_float", [1.0, 1.0, 1.0]),
             "enable_int8_kv_cache": int(self.enable_int8_kv_cache),
             "query_start_offsets": query_start_offsets,
@@ -858,16 +782,16 @@ class Gemma4Attention(Attention):
         if enable_tree:
             kwargs.update(attention_mask=packed_attention_mask,
                           attention_pos_id=attention_position_ids)
-            kwargs.update(self._tree_swa_kwargs())
-        if uses_bounded_swa:
+        if self.use_swa_pool:
             if swa_kv_cache_mode is None:
                 raise ValueError(
                     "Bounded-capable Gemma4 SWA layers require swa_kv_cache_mode."
                 )
             kwargs["swa_kv_cache_mode"] = swa_kv_cache_mode
+        if self.is_kv_shared:
+            kwargs["enable_kv_shared"] = 1
         if key_states is None:
             qkv = query_states
-            kwargs["enable_kv_shared"] = 1
         else:
             qkv = torch.cat([query_states, key_states, value_states], dim=-1)
         attn_output, present_key_value = attention_plugin(
@@ -963,20 +887,33 @@ class Gemma4NvFP4MoEExperts(nn.Module):
     """Per-expert NVFP4 linear modules for Gemma4 MoE checkpoint loading.
 
     Mirrors :class:`Qwen3MoEExperts`: each expert has gate_proj, up_proj,
-    down_proj created via ``make_linear()`` which returns ``NVFP4Linear``
-    when ``config.quant.quant_type == QUANT_NVFP4``.
+    down_proj created via ``make_linear()`` using the selected W4A4 or W4A16
+    execution path.
     """
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(self, config: ModelConfig, module_prefix: str = "") -> None:
         super().__init__()
         hidden = config.hidden_size
         inter = config.moe_intermediate_size
         experts = []
-        for _ in range(config.num_experts):
+        for expert_idx in range(config.num_experts):
             expert = nn.Module()
-            expert.gate_proj = make_linear(config, hidden, inter)
-            expert.up_proj = make_linear(config, hidden, inter)
-            expert.down_proj = make_linear(config, inter, hidden)
+            prefix = (f"{module_prefix}.{expert_idx}" if module_prefix else "")
+            expert.gate_proj = make_linear(
+                config,
+                hidden,
+                inter,
+                module_name=f"{prefix}.gate_proj" if prefix else "")
+            expert.up_proj = make_linear(
+                config,
+                hidden,
+                inter,
+                module_name=f"{prefix}.up_proj" if prefix else "")
+            expert.down_proj = make_linear(
+                config,
+                inter,
+                hidden,
+                module_name=f"{prefix}.down_proj" if prefix else "")
             experts.append(expert)
         self._experts = nn.ModuleList(experts)
 
@@ -988,6 +925,27 @@ class Gemma4NvFP4MoEExperts(nn.Module):
 
     def __iter__(self):
         return iter(self._experts)
+
+
+def _stack_nvfp4_moe_input_scales(
+        experts: Gemma4NvFP4MoEExperts) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Collect calibrated FC1 and FC2 activation scales."""
+    fc1_scales = []
+    fc2_scales = []
+    for expert_idx, expert in enumerate(experts):
+        gate_scale = expert.gate_proj.input_scale.detach().float().reshape(-1)
+        up_scale = expert.up_proj.input_scale.detach().float().reshape(-1)
+        down_scale = expert.down_proj.input_scale.detach().float().reshape(-1)
+        if any(scale.numel() != 1
+               for scale in (gate_scale, up_scale, down_scale)):
+            raise ValueError("Nvfp4MoePlugin requires scalar input scales; "
+                             f"expert {expert_idx} has non-scalar values")
+        if not torch.equal(gate_scale, up_scale):
+            raise ValueError("Nvfp4MoePlugin requires matching gate/up input "
+                             f"scales for expert {expert_idx}")
+        fc1_scales.append(gate_scale[0])
+        fc2_scales.append(down_scale[0])
+    return torch.stack(fc1_scales), torch.stack(fc2_scales)
 
 
 class Gemma4DenseMoEBlock(nn.Module):
@@ -1048,26 +1006,42 @@ class Gemma4NvFP4MoEBlock(nn.Module):
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
         self.moe_intermediate_size = config.moe_intermediate_size
-        self._padded_moe_intermediate_size = self.moe_intermediate_size
         self.hidden_size = config.hidden_size
         self.group_size = config.quant.group_size
+        self._is_a16 = config.quant.quant_type == QUANT_NVFP4_A16
+        self._padded_moe_intermediate_size = (
+            ((self.moe_intermediate_size + 127) // 128) *
+            128 if self._is_a16 else self.moe_intermediate_size)
         self.activation_type = _NVFP4_ACTIVATION_GEGLU
         self.backend = _NVFP4_MOE_BACKEND_AUTO
         self.io_dtype = _NVFP4_MOE_IO_DTYPE_FP16
         self.max_routed_rows = _NVFP4_MOE_MAX_ROUTED_ROWS_AUTO
 
         self.router = Gemma4Router(config, layer_idx)
-        self.experts = Gemma4NvFP4MoEExperts(config)
+        self.experts = Gemma4NvFP4MoEExperts(
+            config, f"layers.{layer_idx}.moe_block.experts")
+        if self._is_a16:
+            for expert in self.experts:
+                expert.gate_proj._skip_dense_a16_repack = True
+                expert.up_proj._skip_dense_a16_repack = True
+                expert.down_proj._skip_dense_a16_repack = True
 
     def _prepare_moe_weights(self) -> None:
         """Repack NVFP4 experts for Nvfp4MoePlugin.
 
         Called by :func:`~checkpoint.repacking._stack_moe_experts`.
         """
+        if self._is_a16:
+            self._prepare_a16_moe_weights()
+            return
+
         from ...checkpoint.repacking import (
             NVFP4_MOE_INTERLEAVE_SIZE_ALIGNMENT,
             NVFP4_MOE_INTERMEDIATE_SIZE_ALIGNMENT,
             repack_nvfp4_gated_moe_experts)
+
+        input_global_scale, down_input_scale = \
+            _stack_nvfp4_moe_input_scales(self.experts)
 
         use_geforce_plugin = use_geforce_nvfp4_moe()
         fc1_layout = "concat" if use_geforce_plugin else "interleave"
@@ -1094,17 +1068,14 @@ class Gemma4NvFP4MoEBlock(nn.Module):
         self.register_buffer("fc2_blocks_scale",
                              fc2_blocks_scale.to(device).contiguous())
 
-        # Per-expert FP32 weight_scale_2, applied as alpha in the kernel
-        # epilogue; the FP4 weights and FP8 block scales above are the
-        # checkpoint bytes. No activation quantization → input scales are 1.0.
+        # Per-expert FP32 weight_scale_2 is applied as alpha in the kernel
+        # epilogue. Activation scales retain checkpoint calibration.
         self.register_buffer("fc1_alpha", fc1_alpha.to(device).contiguous())
         self.register_buffer("fc2_alpha", fc2_alpha.to(device).contiguous())
-        self.register_buffer(
-            "input_global_scale",
-            torch.ones(self.num_experts, dtype=torch.float32, device=device))
-        self.register_buffer(
-            "down_input_scale",
-            torch.ones(self.num_experts, dtype=torch.float32, device=device))
+        self.register_buffer("input_global_scale",
+                             input_global_scale.to(device).contiguous())
+        self.register_buffer("down_input_scale",
+                             down_input_scale.to(device).contiguous())
 
         # per_expert_scale → raw scale applied post-renorm by plugin
         # (routing_mode=2 triggers multiplicative post-topk application).
@@ -1113,6 +1084,41 @@ class Gemma4NvFP4MoEBlock(nn.Module):
             self.router.per_expert_scale.data.float().to(device))
 
         # Discard per-expert modules after repacking.
+        self.experts = nn.ModuleList()
+
+    def _prepare_a16_moe_weights(self) -> None:
+        from ...checkpoint.repacking import \
+            repack_nvfp4_a16_marlin_gated_moe_experts
+
+        gate_p, gate_s, gate_g = [], [], []
+        up_p, up_s, up_g = [], [], []
+        down_p, down_s, down_g = [], [], []
+        for expert in self.experts:
+            gate = expert.gate_proj._buffers
+            gate_p.append(gate["weight"])
+            gate_s.append(gate["weight_scale"])
+            gate_g.append(gate["weight_scale_2"])
+            up = expert.up_proj._buffers
+            up_p.append(up["weight"])
+            up_s.append(up["weight_scale"])
+            up_g.append(up["weight_scale_2"])
+            down = expert.down_proj._buffers
+            down_p.append(down["weight"])
+            down_s.append(down["weight_scale"])
+            down_g.append(down["weight_scale_2"])
+
+        buffers = repack_nvfp4_a16_marlin_gated_moe_experts(
+            gate_p, gate_s, gate_g, up_p, up_s, up_g, down_p, down_s, down_g,
+            self._padded_moe_intermediate_size)
+        device = self.router.proj.weight.device
+        for name, value in zip(
+            ("fc1_qweights", "fc1_block_scales", "fc1_global_scales",
+             "fc2_qweights", "fc2_block_scales", "fc2_global_scales"),
+                buffers):
+            self.register_buffer(name, value.to(device).contiguous())
+        self.register_buffer(
+            "e_score_correction_bias",
+            self.router.per_expert_scale.data.float().to(device))
         self.experts = nn.ModuleList()
 
     def forward(self, expert_input: torch.Tensor,
@@ -1129,6 +1135,30 @@ class Gemma4NvFP4MoEBlock(nn.Module):
         scaled = normed * (self.router.scale *
                            self.router.scalar_root_size).to(normed.dtype)
         router_logits = self.router.proj(scaled).float()
+
+        if self._is_a16:
+            return nvfp4_a16_moe_plugin(
+                router_logits,
+                expert_input,
+                self.fc1_qweights,
+                self.fc1_block_scales,
+                self.fc1_global_scales,
+                self.fc2_qweights,
+                self.fc2_block_scales,
+                self.fc2_global_scales,
+                self.e_score_correction_bias,
+                self.num_experts,
+                self.top_k,
+                self.hidden_size,
+                self._padded_moe_intermediate_size,
+                self.activation_type,
+                _NVFP4_MOE_N_GROUP_FLAT,
+                _NVFP4_MOE_TOPK_GROUP_FLAT,
+                1,
+                1.0,
+                _NVFP4_ROUTING_MODE_SOFTMAX_TOPK_POST_SCALE,
+                self.max_routed_rows,
+            )
 
         moe_op = (nvfp4_moe_plugin_geforce
                   if use_geforce_nvfp4_moe() else nvfp4_moe_plugin)
@@ -1454,7 +1484,7 @@ class Gemma4DecoderLayer(DecoderLayer):
         # fallback for export smoke tests and non-quantized checkpoints.
         self.enable_moe_block = config.enable_moe_block
         if self.enable_moe_block:
-            if config.quant.quant_type == QUANT_NVFP4:
+            if config.quant.quant_type in (QUANT_NVFP4, QUANT_NVFP4_A16):
                 self.moe_block = Gemma4NvFP4MoEBlock(config, layer_idx)
             elif (config.quant.quant_type in _INT4_QUANT_TYPES
                   or getattr(config, '_use_int4_moe_plugin', False)):
@@ -1698,13 +1728,6 @@ class Gemma4Transformer(nn.Module):
             if self.vocab_size_per_layer_input <= 0:
                 raise ValueError(
                     "Gemma4 PLE requires vocab_size_per_layer_input > 0.")
-            # Weight holder for the token-identity PLE table. This module is
-            # not called by the ONNX forward path; checkpoint export writes its
-            # weight to ple_embedding.safetensors for runtime-side gather.
-            self.embed_tokens_per_layer = nn.Embedding(
-                self.vocab_size_per_layer_input,
-                config.num_hidden_layers * self.hidden_size_per_layer_input,
-            )
             self.per_layer_model_projection = make_linear(
                 config,
                 config.hidden_size,
@@ -1717,17 +1740,9 @@ class Gemma4Transformer(nn.Module):
                 self.hidden_size_per_layer_input,
                 config.rms_norm_eps,
             )
-            self.register_buffer(
-                "per_layer_input_scale",
-                torch.rsqrt(torch.tensor(2.0, dtype=torch.float32)),
-                persistent=False,
-            )
-            self.register_buffer(
-                "per_layer_model_projection_scale",
-                torch.tensor(float(config.hidden_size)**-0.5,
-                             dtype=torch.float32),
-                persistent=False,
-            )
+            self.per_layer_input_scale = 2.0**-0.5
+            self.per_layer_model_projection_scale = float(
+                config.hidden_size)**-0.5
 
         self.last_pre_norm_hidden_states: torch.Tensor | None = None
         self.target_hidden_concat: torch.Tensor | None = None
@@ -1740,9 +1755,7 @@ class Gemma4Transformer(nn.Module):
             return None
 
         projected = self.per_layer_model_projection(inputs_embeds)
-        scale = self.per_layer_model_projection_scale.to(
-            dtype=projected.dtype, device=projected.device)
-        projected = projected * scale
+        projected = projected * self.per_layer_model_projection_scale
         projected = projected.reshape(
             *inputs_embeds.shape[:-1],
             len(self.layers),
@@ -1767,9 +1780,7 @@ class Gemma4Transformer(nn.Module):
         combined = (projected_per_layer_inputs[..., layer_index, :] +
                     ple_token_embeds[layer_index].to(
                         dtype=projected_per_layer_inputs.dtype))
-        scale = self.per_layer_input_scale.to(dtype=combined.dtype,
-                                              device=combined.device)
-        return combined * scale
+        return combined * self.per_layer_input_scale
 
     def _select_rope_for_layer(
         self,
@@ -2013,8 +2024,9 @@ class Gemma4ForCausalLM(CausalLM):
         """Return Gemma4-specific ONNX export parameters."""
         config = self.config
         dflash_base = getattr(config, "dflash_base", False)
+        jetspec_base = getattr(config, "jetspec_base", False)
         dspark_base = getattr(config, "dspark_base", False)
-        target_hidden_base = dflash_base or dspark_base
+        target_hidden_base = dflash_base or jetspec_base or dspark_base
         eagle_base = config.eagle_base
         tree_attention_base = (eagle_base or config.gemma4_mtp_base
                                or target_hidden_base)
@@ -2045,12 +2057,21 @@ class Gemma4ForCausalLM(CausalLM):
                                     config.hidden_size,
                                     dtype=torch.float16,
                                     device=device)
-        ple_token_embeds = [
-            torch.zeros(physical_tokens,
-                        config.hidden_size_per_layer_input,
-                        dtype=torch.float16,
-                        device=device) for _ in range(num_ple_inputs)
-        ]
+        ple_inputs = []
+        if num_ple_inputs:
+            ple_capacity = min(config.vocab_size_per_layer_input + 1, 64)
+            ple_dtype = (torch.float8_e4m3fn if getattr(
+                self, "_ple_pool_scale", None) is not None else torch.float16)
+            ple_inputs = [
+                torch.zeros(ple_capacity,
+                            num_layers * config.hidden_size_per_layer_input,
+                            dtype=ple_dtype,
+                            device=device),
+                torch.zeros(physical_tokens,
+                            1,
+                            dtype=torch.int32,
+                            device=device),
+            ]
         past_key_values = [
             torch.zeros(2,
                         2,
@@ -2130,14 +2151,14 @@ class Gemma4ForCausalLM(CausalLM):
             [0, 2, 3], dtype=torch.int64, device=device) if tree_attention else
                           query_start_offsets[1:].to(torch.int64) - 1)
 
-        args = (inputs_embeds, *ple_token_embeds, *past_key_values,
-                *rope_inputs, positions, query_start_offsets, query_lengths,
-                past_lengths, attention_sequence_lengths, state_indices,
+        args = (inputs_embeds, *ple_inputs, *past_key_values, *rope_inputs,
+                positions, query_start_offsets, query_lengths, past_lengths,
+                attention_sequence_lengths, state_indices,
                 execution_phase_marker, context_sequence_count_carrier,
                 kv_page_table)
         input_names = (
             ["inputs_embeds"] +
-            [f"ple_token_embeds_{i}" for i in range(num_ple_inputs)] +
+            (["ple_cache_pool", "ple_row_map"] if num_ple_inputs else []) +
             [f"past_key_values_{i}"
              for i in range(num_layers)] + rope_names + [
                  "positions", "query_start_offsets", "query_lengths",
@@ -2151,7 +2172,9 @@ class Gemma4ForCausalLM(CausalLM):
                                             1,
                                             dtype=torch.int32,
                                             device=device)
-            swa_kv_cache_mode = torch.zeros(1, dtype=torch.int8, device=device)
+            swa_kv_cache_mode = torch.zeros(1,
+                                            dtype=torch.int32,
+                                            device=device)
             args = args + (swa_kv_page_table, swa_kv_cache_mode)
             input_names = input_names + [
                 "swa_kv_page_table", "swa_kv_cache_mode"
@@ -2211,7 +2234,18 @@ class Gemma4ForCausalLM(CausalLM):
                                              min=1,
                                              max=64)
         all_shapes: list = [{0: tokens}]
-        all_shapes.extend({0: tokens} for _ in range(num_ple_inputs))
+        if num_ple_inputs:
+            all_shapes.extend([
+                {
+                    0:
+                    torch.export.Dim("ple_capacity",
+                                     min=1,
+                                     max=config.vocab_size_per_layer_input + 1)
+                },
+                {
+                    0: tokens
+                },
+            ])
         for layer_idx in range(num_layers):
             pool_pages = (num_swa_pages if use_swa_kv_cache
                           and _gemma4_uses_swa_pool(config, layer_idx) else
@@ -2312,6 +2346,8 @@ class Gemma4ForCausalLM(CausalLM):
         target_layer_ids = None
         for enabled, field in ((getattr(self.config, "dspark_base",
                                         False), "dspark_target_layer_ids"),
+                               (getattr(self.config, "jetspec_base",
+                                        False), "jetspec_target_layer_ids"),
                                (getattr(self.config, "dflash_base",
                                         False), "dflash_target_layer_ids"),
                                (self.config.eagle_base,
@@ -2389,14 +2425,18 @@ class Gemma4ForCausalLM(CausalLM):
         eagle_base = self.config.eagle_base
         gemma4_mtp_base = self.config.gemma4_mtp_base
         dflash_base = getattr(self.config, "dflash_base", False)
+        jetspec_base = getattr(self.config, "jetspec_base", False)
         dspark_base = getattr(self.config, "dspark_base", False)
-        target_hidden_base = dflash_base or dspark_base
+        target_hidden_base = dflash_base or jetspec_base or dspark_base
         eagle_target_layer_ids = getattr(self.config,
                                          "eagle3_target_layer_ids", [])
         eagle_target_hidden_base = eagle_base and bool(eagle_target_layer_ids)
         target_layer_ids = None
         if dspark_base:
             target_layer_ids = getattr(self.config, "dspark_target_layer_ids",
+                                       None)
+        elif jetspec_base:
+            target_layer_ids = getattr(self.config, "jetspec_target_layer_ids",
                                        None)
         elif dflash_base:
             target_layer_ids = getattr(self.config, "dflash_target_layer_ids",
@@ -2443,7 +2483,9 @@ class Gemma4ForCausalLM(CausalLM):
 
         if eagle_base and all_hidden_states is not None:
             n_layers = len(all_hidden_states) - 1
-            idx = [2, n_layers // 2, n_layers - 3]
+            idx = self.config.eagle3_target_layer_ids or [
+                2, n_layers // 2, n_layers - 3
+            ]
             eagle_hidden = torch.cat([
                 all_hidden_states[idx[0]],
                 all_hidden_states[idx[1]],

@@ -35,7 +35,6 @@
 #include <variant>
 #include <vector>
 
-using namespace nvinfer1;
 using namespace trt_edgellm;
 
 using XQADataType = xqa::kernels::Data_type;
@@ -51,24 +50,33 @@ constexpr uint32_t kSPLIT_HEAD_DIM_512_CTA_DIM_Z{2U};
 constexpr uint32_t kDEFAULT_XQA_CTA_DIM_Z{2U};
 constexpr uint32_t kDEFAULT_XQA_CTA_DIM_X{128U};
 constexpr uint32_t kHEAD_DIM_512_CTA_DIM_X{256U};
+constexpr uint32_t kMAX_KV_SPLITS{32U};
+constexpr uint32_t kTARGET_DECODE_CTAS{64U};
+constexpr uint32_t kKV_TILE_SIZE{256U};
+constexpr size_t kROW_STATS_BYTES{128U};
+
+size_t alignUp(size_t value, size_t alignment) noexcept
+{
+    return (value + alignment - 1U) / alignment * alignment;
+}
 // Max vanilla XQA kernel argument count. No-sliding kernels use one fewer argument.
 constexpr size_t kXQA_KERNEL_PARAM_COUNT{12U};
 // Max spec-decode XQA kernel argument count. No-sliding kernels use one fewer argument.
 constexpr size_t kSPEC_DECODE_XQA_KERNEL_PARAM_COUNT{17U};
 
 //! @throws std::runtime_error if datatype is unsupported
-XQADataType trtToXqaDataType(nvinfer1::DataType type)
+XQADataType trtToXqaDataType(trt_edgellm::DataType type)
 {
     XQADataType xqaType{XQADataType::DATA_TYPE_FP16};
     switch (type)
     {
-    case nvinfer1::DataType::kFLOAT: xqaType = XQADataType::DATA_TYPE_FP32; break;
-    case nvinfer1::DataType::kHALF: xqaType = XQADataType::DATA_TYPE_FP16; break;
-    case nvinfer1::DataType::kBF16: xqaType = XQADataType::DATA_TYPE_BF16; break;
-    case nvinfer1::DataType::kFP8: xqaType = XQADataType::DATA_TYPE_E4M3; break;
-    case nvinfer1::DataType::kINT8: xqaType = XQADataType::DATA_TYPE_INT8; break;
+    case trt_edgellm::DataType::kFLOAT: xqaType = XQADataType::DATA_TYPE_FP32; break;
+    case trt_edgellm::DataType::kHALF: xqaType = XQADataType::DATA_TYPE_FP16; break;
+    case trt_edgellm::DataType::kBF16: xqaType = XQADataType::DATA_TYPE_BF16; break;
+    case trt_edgellm::DataType::kFP8: xqaType = XQADataType::DATA_TYPE_E4M3; break;
+    case trt_edgellm::DataType::kINT8: xqaType = XQADataType::DATA_TYPE_INT8; break;
     // kINT4 is the key of the packed K8V4 cache: INT8 K, V rows packed to 4 bits (kvInt4Quant.h).
-    case nvinfer1::DataType::kINT4: xqaType = XQADataType::DATA_TYPE_INT4; break;
+    case trt_edgellm::DataType::kINT4: xqaType = XQADataType::DATA_TYPE_INT4; break;
     default: throw std::runtime_error("Unsupported datatype for XQA.");
     }
     return xqaType;
@@ -206,10 +214,6 @@ struct XQAKernelFuncInfo
     bool mRequiresClusterLaunch{false};
     bool mRequiresDistributedSharedMemory{false};
     bool mSlidingWindow{false};
-    //! Multi-block merge scratch geometry exported by the kernel (0 when the module predates it,
-    //! which disables multi-block launches for that kernel).
-    uint32_t mMultiBlockRowStatBytes{0};
-    uint32_t mMultiBlockScratchTileBytes{0};
 };
 
 struct XQADeviceCapability
@@ -232,7 +236,7 @@ struct KernelPagedKVCache
     int32_t const* pageList{nullptr};
     int32_t const* sequenceLengths{nullptr};
     uint32_t maxNbPagesPerSeq{0};
-    void const* vPool{nullptr}; //!< read by packed-V kernels only
+    void const* vPool{nullptr}; //!< read by packed-V (K8V4) kernels only
 };
 
 using KernelKVCacheArg = std::variant<KernelContiguousKVCache, KernelPagedKVCache>;
@@ -367,86 +371,9 @@ bool isJitKernelSupportedByBuild(XQAJitKey const& key) noexcept
 #endif // SUPPORTS_CLUSTER_LAUNCH
 }
 
-uint32_t getXQAKernelGridDimX(XQAKernelFuncInfo const& kernelInfo, uint32_t nbSubSeqPerSeq) noexcept
+uint32_t getXQAKernelGridDimX(XQAKernelFuncInfo const& kernelInfo) noexcept
 {
-    return kernelInfo.mRequiresClusterLaunch ? kSPLIT_HEAD_DIM_512_CLUSTER_SIZE : std::max(1U, nbSubSeqPerSeq);
-}
-
-//! Value of a `__device__ uint32_t` the module exports, or 0 when it does not export it.
-uint32_t readModuleU32(CUmodule module, char const* name)
-{
-    CUdeviceptr devicePtr{};
-    size_t dataSize{0};
-    if (cuModuleGetGlobal(&devicePtr, &dataSize, module, name) != CUDA_SUCCESS || dataSize != sizeof(uint32_t))
-    {
-        return 0;
-    }
-    uint32_t value{0};
-    CUDA_CHECK(cudaMemcpy(&value, reinterpret_cast<void const*>(devicePtr), sizeof(value), cudaMemcpyDeviceToHost));
-    return value;
-}
-
-//! Bytes of the multi-block merge scratch for @p nbSubSeq sub-sequences: the kernel lays out
-//! rowMax[nbSubSeq], rowSum[nbSubSeq] and the output tiles with MemSegmenter, each segment aligned to
-//! its element size.
-size_t computeMultiBlockScratchBytes(XQAKernelFuncInfo const& kernelInfo, size_t nbSubSeq) noexcept
-{
-    auto const roundUpTo = [](size_t value, size_t multiple) { return (value + multiple - 1) / multiple * multiple; };
-    size_t const rowStat = kernelInfo.mMultiBlockRowStatBytes;
-    size_t const tile = kernelInfo.mMultiBlockScratchTileBytes;
-    size_t offset = 0;
-    offset = roundUpTo(offset, rowStat) + rowStat * nbSubSeq; // rowMax
-    offset = roundUpTo(offset, rowStat) + rowStat * nbSubSeq; // rowSum
-    offset = roundUpTo(offset, tile) + tile * nbSubSeq;       // output tiles
-    return offset;
-}
-
-} // namespace
-
-size_t trt_edgellm::xqaMultiBlockScratchUpperBound(int32_t headSize, size_t nbSubSeq) noexcept
-{
-    constexpr size_t kXQA_MAX_ROWS_PER_CTA = 64;
-    size_t const rowStat = kXQA_MAX_ROWS_PER_CTA * sizeof(float);
-    size_t const tile = kXQA_MAX_ROWS_PER_CTA * static_cast<size_t>(headSize) * sizeof(uint16_t);
-    // Three segments, each rounded up to its element size before it starts.
-    return 2 * rowStat * (nbSubSeq + 1) + tile * (nbSubSeq + 1);
-}
-
-namespace
-{
-
-//! Validate and resolve the split count of one launch; returns gridDim.x.
-uint32_t resolveMultiBlock(XQAKernelFuncInfo const& kernelInfo, XQALaunchParams const& params, size_t nbSeq)
-{
-    uint32_t nbSubSeqPerSeq = params.nbSubSeqPerSeq;
-    if (nbSubSeqPerSeq == kXQA_MULTI_BLOCK_AUTO)
-    {
-        static int32_t const smCount = []() {
-            int32_t device{0};
-            int32_t count{0};
-            CUDA_CHECK(cudaGetDevice(&device));
-            CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
-            return count;
-        }();
-        uint32_t const maxPages = params.kvCache.tokensPerPage > 0
-            ? std::max(1U, params.kvCache.capacity / params.kvCache.tokensPerPage)
-            : 1U;
-        nbSubSeqPerSeq = std::min<uint32_t>(
-            std::max<uint32_t>(1U, static_cast<uint32_t>(smCount) / static_cast<uint32_t>(std::max<size_t>(nbSeq, 1))),
-            maxPages);
-    }
-    if (kernelInfo.mRequiresClusterLaunch || nbSubSeqPerSeq <= 1)
-    {
-        return getXQAKernelGridDimX(kernelInfo, 1U);
-    }
-    check::check(kernelInfo.mMultiBlockRowStatBytes > 0 && kernelInfo.mMultiBlockScratchTileBytes > 0,
-        "XQA multi-block launch requested but the kernel module does not export its scratch geometry.");
-    check::check(params.semaphores != nullptr && params.scratch != nullptr,
-        "XQA multi-block launch requires semaphores and scratch.");
-    size_t const required = computeMultiBlockScratchBytes(kernelInfo, nbSeq * nbSubSeqPerSeq);
-    check::check(required <= params.scratchBytes,
-        format::fmtstr("XQA multi-block scratch too small: need %zu bytes, have %zu.", required, params.scratchBytes));
-    return nbSubSeqPerSeq;
+    return kernelInfo.mRequiresClusterLaunch ? kSPLIT_HEAD_DIM_512_CLUSTER_SIZE : 1U;
 }
 
 dim3 getXQAKernelCtaDim(XQAKernelFuncInfo const& kernelInfo) noexcept
@@ -609,8 +536,6 @@ public:
         CUDA_DRIVER_CHECK(cuModuleGetGlobal(
             reinterpret_cast<CUdeviceptr*>(&deviceSmemSize), &dataSize, moduleGuard.get(), "smemSize"));
         CUDA_CHECK(cudaMemcpy(&funcInfo.mSharedMemBytes, deviceSmemSize, dataSize, cudaMemcpyDeviceToHost));
-        funcInfo.mMultiBlockRowStatBytes = readModuleU32(moduleGuard.get(), "multiBlockRowStatBytes");
-        funcInfo.mMultiBlockScratchTileBytes = readModuleU32(moduleGuard.get(), "multiBlockScratchTileBytes");
 
         XQADeviceCapability const deviceCapability = getDeviceCapability();
         if (!isKernelCompatibleWithDevice(funcInfo, deviceCapability))
@@ -702,7 +627,7 @@ inline XQAKernelList* getXQAKernels(
 
 } // namespace
 
-DecoderXQARunner::DecoderXQARunner(nvinfer1::DataType const dataType, nvinfer1::DataType const kvDataType,
+DecoderXQARunner::DecoderXQARunner(trt_edgellm::DataType const dataType, trt_edgellm::DataType const kvDataType,
     int32_t batchSize, int32_t numQHeads, int32_t numKvHeads, int32_t headSize, int32_t smVersion) noexcept
     : mDataType(dataType)
     , mKVDataType(kvDataType)
@@ -728,6 +653,31 @@ XQALaunchParams DecoderXQARunner::initXQAParams() noexcept
     return params;
 }
 
+uint32_t DecoderXQARunner::getSemaphoreCount() noexcept
+{
+    // The occupancy bound permits KV splitting only when batch * KV heads * head splits < this target.
+    return kTARGET_DECODE_CTAS;
+}
+
+size_t DecoderXQARunner::getWorkspaceSize(uint32_t kvCacheCapacity) const noexcept
+{
+    if ((mHeadSize != 64U && mHeadSize != 128U && mHeadSize != 256U && mHeadSize != 512U)
+        || mDataType != DataType::kHALF || (mKVDataType != DataType::kHALF && mKVDataType != DataType::kFP8)
+        || mBatchSize == 0U || mNumKVHeads == 0U || mNumHeads % mNumKVHeads != 0U || mNumHeads / mNumKVHeads == 0U
+        || mNumHeads / mNumKVHeads > 32U || kvCacheCapacity <= kKV_TILE_SIZE)
+    {
+        return 0U;
+    }
+    size_t const sequences = static_cast<size_t>(mBatchSize) * mNumKVHeads;
+    size_t const partialBytes = static_cast<size_t>(mNumHeads / mNumKVHeads) * mHeadSize * sizeof(uint16_t);
+    size_t const partials = sequences * kMAX_KV_SPLITS;
+    // D512 may use two CTAs per head, each with its own row statistics.
+    size_t const maxHeadSplits = mHeadSize == kHEAD_DIM_512 ? kSPLIT_HEAD_DIM_512_CLUSTER_SIZE : 1U;
+    // MemSegmenter aligns each array to its element size, including the full partial output tile.
+    return partialBytes - 1U + alignUp(2U * kROW_STATS_BYTES * partials * maxHeadSplits, partialBytes)
+        + partialBytes * partials;
+}
+
 bool DecoderXQARunner::loadDecodeXQAKernelFromCubin(XQAJitKey const& key, void const* cubinData, size_t cubinSize)
 {
     validateContiguousQuerySwaKey(key);
@@ -744,9 +694,6 @@ void DecoderXQARunner::dispatchXQAKernel(XQALaunchParams& params, cudaStream_t c
             && params.kvCache.sequence_lengths != nullptr
             && (!usePagedKVCache(params.kvCache) || params.kvCache.pageList != nullptr),
         "Invalid device pointer passed to kernel dispatch function");
-    check::check(mKVDataType != nvinfer1::DataType::kINT4 || !usePagedKVCache(params.kvCache)
-            || params.kvCache.vData != nullptr,
-        "A packed-V XQA launch needs the V plane pointer (kvCache.vData).");
 
     constexpr bool useSpecDecode = false;
     bool const usePagedKV = usePagedKVCache(params.kvCache);
@@ -762,11 +709,28 @@ void DecoderXQARunner::dispatchXQAKernel(XQALaunchParams& params, cudaStream_t c
 
     auto kernelParams = makeXQAKernelParams(params, kernelInfo.mSlidingWindow, kvCacheArg);
 
-    // The multi-block kernel launch is mainly for long sequence.
-    // TODO: Add multiple block launch logic. The launch configuration highly depends on usecase and performance
-    // context. Current measured workload doesn't get performance gain from multi-block launch.
-    uint32_t const gridX = resolveMultiBlock(kernelInfo, params, static_cast<size_t>(mNumKVHeads) * mBatchSize);
-    dim3 const dimGrid{gridX, static_cast<uint32_t>(mNumKVHeads), static_cast<uint32_t>(mBatchSize)};
+    uint32_t const headSplits = getXQAKernelGridDimX(kernelInfo);
+    uint32_t splits = 1U;
+    size_t const workspaceBytes = getWorkspaceSize(params.kvCache.capacity);
+    if (workspaceBytes > 0U && params.workspace != nullptr)
+    {
+        check::check(params.workspaceSize >= workspaceBytes, "Insufficient XQA multi-block workspace.");
+        size_t const sequences = static_cast<size_t>(mBatchSize) * mNumKVHeads * headSplits;
+        uint32_t const kvTileSize = kKV_TILE_SIZE * getCtaDimX(kernelInfo) / kDEFAULT_XQA_CTA_DIM_X;
+        uint32_t const kvLength = kernelInfo.mSlidingWindow ? std::min(params.kvCache.capacity, params.slidingWinSize)
+                                                            : params.kvCache.capacity;
+        splits = static_cast<uint32_t>(std::min(
+            {static_cast<size_t>(kMAX_KV_SPLITS), (static_cast<size_t>(kvLength) + kvTileSize - 1U) / kvTileSize,
+                (kTARGET_DECODE_CTAS + sequences - 1U) / sequences}));
+        if (splits > 1U)
+        {
+            size_t const partialBytes = static_cast<size_t>(mNumHeads / mNumKVHeads) * mHeadSize * sizeof(uint16_t);
+            check::check(params.semaphores != nullptr, "XQA multi-block counters must be initialized by the caller.");
+            params.scratch
+                = reinterpret_cast<void*>(alignUp(reinterpret_cast<uintptr_t>(params.workspace), partialBytes));
+        }
+    }
+    dim3 const dimGrid{splits * headSplits, mNumKVHeads, mBatchSize};
     dim3 const dimCta = getXQAKernelCtaDim(kernelInfo);
     launchXQAKernel(kernelInfo, dimGrid, dimCta, stream, kernelParams.data(), params.enablePdl, mSmVersion);
 }
@@ -780,9 +744,6 @@ void DecoderXQARunner::dispatchSpecDecodeXQAKernel(XQALaunchParams& params, cuda
             && params.kvCache.sequence_lengths != nullptr && params.treeAttnMask != nullptr
             && (!usePagedKVCache(params.kvCache) || params.kvCache.pageList != nullptr),
         "Invalid device pointer passed to kernel dispatch function");
-    check::check(mKVDataType != nvinfer1::DataType::kINT4 || !usePagedKVCache(params.kvCache)
-            || params.kvCache.vData != nullptr,
-        "A packed-V XQA launch needs the V plane pointer (kvCache.vData).");
 
     constexpr bool useSpecDecode = true;
     bool const usePagedKV = usePagedKVCache(params.kvCache);
@@ -800,9 +761,8 @@ void DecoderXQARunner::dispatchSpecDecodeXQAKernel(XQALaunchParams& params, cuda
     int32_t const ctaTileY = static_cast<int32_t>(kernelInfo.mMTileSize);
     check::check(ctaTileY > 0, format::fmtstr("Invalid spec-decode ctaTileY %d in XQA kernel metadata.", ctaTileY));
     int32_t const tokenBlockPerGroup = (params.qSeqLen * params.headGroupSize - 1) / ctaTileY + 1;
-    uint32_t const gridY = static_cast<uint32_t>(mNumKVHeads * tokenBlockPerGroup);
-    uint32_t const gridX = resolveMultiBlock(kernelInfo, params, static_cast<size_t>(gridY) * mBatchSize);
-    dim3 const dimGrid{gridX, gridY, static_cast<uint32_t>(mBatchSize)};
+    dim3 const dimGrid{getXQAKernelGridDimX(kernelInfo), static_cast<uint32_t>(mNumKVHeads * tokenBlockPerGroup),
+        static_cast<uint32_t>(mBatchSize)};
     dim3 const dimCta = getXQAKernelCtaDim(kernelInfo);
     launchXQAKernel(kernelInfo, dimGrid, dimCta, stream, kernelParams.data(), params.enablePdl, mSmVersion);
 }

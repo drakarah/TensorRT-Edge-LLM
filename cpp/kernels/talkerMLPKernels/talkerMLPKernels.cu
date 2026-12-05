@@ -228,8 +228,8 @@ __global__ void scatterKernelVectorized(half const* __restrict__ source, int32_t
 
 void invokeBiasAndSiLU(rt::Tensor& data, rt::Tensor const& bias, cudaStream_t stream)
 {
-    check::check(data.getDataType() == nvinfer1::DataType::kHALF, "Data tensor must be FP16");
-    check::check(bias.getDataType() == nvinfer1::DataType::kHALF, "Bias tensor must be FP16");
+    check::check(data.getDataType() == trt_edgellm::DataType::kHALF, "Data tensor must be FP16");
+    check::check(bias.getDataType() == trt_edgellm::DataType::kHALF, "Bias tensor must be FP16");
     check::check(data.getShape().getNumDims() == 2, "Data tensor must be 2D [numTokens, hiddenDim]");
     check::check(bias.getShape().getNumDims() == 1, "Bias tensor must be 1D [hiddenDim]");
     check::check(data.getShape()[1] == bias.getShape()[0], "Hidden dimension mismatch");
@@ -251,8 +251,8 @@ void invokeBiasAndSiLU(rt::Tensor& data, rt::Tensor const& bias, cudaStream_t st
 
 void invokeAddBias(rt::Tensor& data, rt::Tensor const& bias, cudaStream_t stream)
 {
-    check::check(data.getDataType() == nvinfer1::DataType::kHALF, "Data tensor must be FP16");
-    check::check(bias.getDataType() == nvinfer1::DataType::kHALF, "Bias tensor must be FP16");
+    check::check(data.getDataType() == trt_edgellm::DataType::kHALF, "Data tensor must be FP16");
+    check::check(bias.getDataType() == trt_edgellm::DataType::kHALF, "Bias tensor must be FP16");
     check::check(data.getShape().getNumDims() == 2, "Data tensor must be 2D [numTokens, hiddenDim]");
     check::check(bias.getShape().getNumDims() == 1, "Bias tensor must be 1D [hiddenDim]");
     check::check(data.getShape()[1] == bias.getShape()[0], "Hidden dimension mismatch");
@@ -287,10 +287,11 @@ void invokeTalkerMLP(rt::Tensor const& input, rt::Tensor const& fc1Weight, rt::T
     auto fc1WeightShape = fc1Weight.getShape();
     auto fc2WeightShape = fc2Weight.getShape();
 
-    if (input.getDataType() != nvinfer1::DataType::kHALF || fc1Weight.getDataType() != nvinfer1::DataType::kHALF
-        || fc1Bias.getDataType() != nvinfer1::DataType::kHALF || fc2Weight.getDataType() != nvinfer1::DataType::kHALF
-        || fc2Bias.getDataType() != nvinfer1::DataType::kHALF || output.getDataType() != nvinfer1::DataType::kHALF
-        || workspace.getDataType() != nvinfer1::DataType::kHALF)
+    if (input.getDataType() != trt_edgellm::DataType::kHALF || fc1Weight.getDataType() != trt_edgellm::DataType::kHALF
+        || fc1Bias.getDataType() != trt_edgellm::DataType::kHALF
+        || fc2Weight.getDataType() != trt_edgellm::DataType::kHALF
+        || fc2Bias.getDataType() != trt_edgellm::DataType::kHALF || output.getDataType() != trt_edgellm::DataType::kHALF
+        || workspace.getDataType() != trt_edgellm::DataType::kHALF)
     {
         LOG_ERROR("All tensors must be FP16");
         return;
@@ -350,8 +351,8 @@ void invokeLinearLayer(
     auto outputShape = output.getShape();
     auto weightShape = weight.getShape();
 
-    if (input.getDataType() != nvinfer1::DataType::kHALF || weight.getDataType() != nvinfer1::DataType::kHALF
-        || bias.getDataType() != nvinfer1::DataType::kHALF || output.getDataType() != nvinfer1::DataType::kHALF)
+    if (input.getDataType() != trt_edgellm::DataType::kHALF || weight.getDataType() != trt_edgellm::DataType::kHALF
+        || bias.getDataType() != trt_edgellm::DataType::kHALF || output.getDataType() != trt_edgellm::DataType::kHALF)
     {
         LOG_ERROR("All tensors must be FP16");
         return;
@@ -389,9 +390,9 @@ void invokeLinearLayer(
 
 void invokeGather(rt::Tensor const& source, rt::Tensor const& indices, rt::Tensor& output, cudaStream_t stream)
 {
-    check::check(source.getDataType() == nvinfer1::DataType::kHALF, "Source tensor must be FP16");
-    check::check(indices.getDataType() == nvinfer1::DataType::kINT32, "Indices tensor must be INT32");
-    check::check(output.getDataType() == nvinfer1::DataType::kHALF, "Output tensor must be FP16");
+    check::check(source.getDataType() == trt_edgellm::DataType::kHALF, "Source tensor must be FP16");
+    check::check(indices.getDataType() == trt_edgellm::DataType::kINT32, "Indices tensor must be INT32");
+    check::check(output.getDataType() == trt_edgellm::DataType::kHALF, "Output tensor must be FP16");
 
     auto const srcDims = source.getShape();
     int32_t const numIndices = static_cast<int32_t>(indices.getShape()[0]);
@@ -413,9 +414,9 @@ void invokeGather(rt::Tensor const& source, rt::Tensor const& indices, rt::Tenso
 
 void invokeScatter(rt::Tensor const& source, rt::Tensor const& indices, rt::Tensor& output, cudaStream_t stream)
 {
-    check::check(source.getDataType() == nvinfer1::DataType::kHALF, "Source tensor must be FP16");
-    check::check(indices.getDataType() == nvinfer1::DataType::kINT32, "Indices tensor must be INT32");
-    check::check(output.getDataType() == nvinfer1::DataType::kHALF, "Output tensor must be FP16");
+    check::check(source.getDataType() == trt_edgellm::DataType::kHALF, "Source tensor must be FP16");
+    check::check(indices.getDataType() == trt_edgellm::DataType::kINT32, "Indices tensor must be INT32");
+    check::check(output.getDataType() == trt_edgellm::DataType::kHALF, "Output tensor must be FP16");
 
     auto const srcDims = source.getShape();
     int32_t const numIndices = static_cast<int32_t>(indices.getShape()[0]);
@@ -712,28 +713,17 @@ void invokeGroupedHeadLinear(half const* hiddens, rt::Tensor const& heads, int32
 }
 
 __global__ void gatherCodecEmbedRowsKernel(int32_t const* __restrict__ codeIds,
-    half const* const* __restrict__ tablePtrs, int32_t const* __restrict__ tableIndices,
-    int32_t const* __restrict__ outputRowIndices, int32_t rows, int32_t codeStride, int32_t hiddenDim,
-    half* __restrict__ output)
+    half const* const* __restrict__ tablePtrs, int32_t const* __restrict__ tableIndices, int32_t rows,
+    int32_t codeStride, int32_t hiddenDim, half* __restrict__ output)
 {
     int32_t const batchIdx = blockIdx.y;
     int32_t const row = blockIdx.x;
     int64_t const slot = static_cast<int64_t>(batchIdx) * rows + row;
-    int64_t outputRow = slot;
-    if (outputRowIndices != nullptr)
-    {
-        int32_t const mapped = outputRowIndices[slot];
-        if (mapped < 0)
-        {
-            return;
-        }
-        outputRow = mapped;
-    }
 
     int32_t const code = codeIds[static_cast<int64_t>(batchIdx) * codeStride + row];
     half const* const table = tablePtrs[tableIndices[slot]];
     half const* const srcRow = table + static_cast<int64_t>(code) * hiddenDim;
-    half* const dstRow = output + outputRow * hiddenDim;
+    half* const dstRow = output + slot * hiddenDim;
 
     for (int32_t d = threadIdx.x; d < hiddenDim; d += blockDim.x)
     {
@@ -742,13 +732,62 @@ __global__ void gatherCodecEmbedRowsKernel(int32_t const* __restrict__ codeIds,
 }
 
 void invokeGatherCodecEmbedRows(rt::Tensor const& codeIds, half const* const* tablePtrs, int32_t const* tableIndices,
-    int32_t batchSize, int32_t rows, int32_t codeStride, int32_t hiddenDim, rt::Tensor& output, cudaStream_t stream,
-    int32_t const* outputRowIndices)
+    int32_t batchSize, int32_t rows, int32_t codeStride, int32_t hiddenDim, rt::Tensor& output, cudaStream_t stream)
 {
     dim3 const block(std::min(hiddenDim, 256));
     dim3 const grid(rows, batchSize);
     gatherCodecEmbedRowsKernel<<<grid, block, 0, stream>>>(codeIds.dataPointer<int32_t>(), tablePtrs, tableIndices,
-        outputRowIndices, rows, codeStride, hiddenDim, static_cast<half*>(output.rawPointer()));
+        rows, codeStride, hiddenDim, static_cast<half*>(output.rawPointer()));
+    CUDA_CHECK(cudaPeekAtLastError());
+}
+
+//! One block per cohort row.
+__global__ void codePredictorStepPrologueKernel(int32_t const* __restrict__ codes, half const* __restrict__ codecTable,
+    int32_t codebookSize, int32_t hiddenDim, int32_t position, int32_t lmHeadIndex, float const* __restrict__ ropeTable,
+    int32_t rotaryDim, CodePredictorStepOutputs outputs)
+{
+    int32_t const row = blockIdx.x;
+    int32_t const code = codes[row];
+    bool const inTable = code >= 0 && code < codebookSize;
+    half const* const source = codecTable + static_cast<int64_t>(inTable ? code : 0) * hiddenDim;
+    half* const embed = outputs.embeds + static_cast<int64_t>(row) * hiddenDim;
+    half* const copy
+        = outputs.codecHiddens == nullptr ? nullptr : outputs.codecHiddens + row * outputs.codecHiddenStride;
+    for (int32_t d = threadIdx.x; d < hiddenDim; d += blockDim.x)
+    {
+        half const value = inTable ? source[d] : __float2half(0.0F);
+        embed[d] = value;
+        if (copy != nullptr)
+        {
+            copy[d] = value;
+        }
+    }
+
+    float const* const ropeSource = ropeTable + static_cast<int64_t>(position) * rotaryDim;
+    float* const ropeRow = outputs.ropeRows + static_cast<int64_t>(row) * rotaryDim;
+    for (int32_t d = threadIdx.x; d < rotaryDim; d += blockDim.x)
+    {
+        ropeRow[d] = ropeSource[d];
+    }
+
+    if (threadIdx.x == 0)
+    {
+        outputs.positions[row] = position;
+        outputs.pastLengths[row] = position;
+        outputs.attentionLengths[row] = position + 1;
+        if (row == 0)
+        {
+            *outputs.lmHeadIdx = lmHeadIndex;
+        }
+    }
+}
+
+void invokeCodePredictorStepPrologue(int32_t const* codes, int32_t batchSize, half const* codecTable,
+    int32_t codebookSize, int32_t hiddenDim, int32_t position, int32_t lmHeadIndex, float const* ropeTable,
+    int32_t rotaryDim, CodePredictorStepOutputs const& outputs, cudaStream_t stream)
+{
+    codePredictorStepPrologueKernel<<<batchSize, 256, 0, stream>>>(
+        codes, codecTable, codebookSize, hiddenDim, position, lmHeadIndex, ropeTable, rotaryDim, outputs);
     CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -900,8 +939,8 @@ __global__ void talkerLogitAdjustKernel(float* logits, int32_t suppressStart, in
 void invokeTalkerLogitAdjust(rt::Tensor const& seenTokens, rt::Tensor& logits, int32_t suppressStart,
     int32_t suppressEnd, int32_t codecEosId, int32_t numSeenTokens, float repetitionPenalty, cudaStream_t stream)
 {
-    check::check(logits.getDataType() == nvinfer1::DataType::kFLOAT, "Logits tensor must be FP32");
-    check::check(seenTokens.getDataType() == nvinfer1::DataType::kINT32, "seenTokens tensor must be INT32");
+    check::check(logits.getDataType() == trt_edgellm::DataType::kFLOAT, "Logits tensor must be FP32");
+    check::check(seenTokens.getDataType() == trt_edgellm::DataType::kINT32, "seenTokens tensor must be INT32");
 
     int32_t const suppressCount = suppressEnd - suppressStart;
     int32_t const totalWork = suppressCount + numSeenTokens;
@@ -951,9 +990,9 @@ __global__ void speakerCodecSumKernel(int64_t const* __restrict__ codes, __half 
 void invokeSpeakerCodecSum(rt::Tensor const& codes, rt::Tensor const& embPtrTable, rt::Tensor const& embVocabSizes,
     rt::Tensor& output, cudaStream_t stream)
 {
-    check::check(codes.getDataType() == nvinfer1::DataType::kINT64, "codes must be INT64");
-    check::check(embVocabSizes.getDataType() == nvinfer1::DataType::kINT32, "embVocabSizes must be INT32");
-    check::check(output.getDataType() == nvinfer1::DataType::kHALF, "output must be FP16");
+    check::check(codes.getDataType() == trt_edgellm::DataType::kINT64, "codes must be INT64");
+    check::check(embVocabSizes.getDataType() == trt_edgellm::DataType::kINT32, "embVocabSizes must be INT32");
+    check::check(output.getDataType() == trt_edgellm::DataType::kHALF, "output must be FP16");
 
     int32_t const numCodeGroups = static_cast<int32_t>(codes.getShape()[0]);
     int32_t const hiddenSize = static_cast<int32_t>(output.getShape().volume());

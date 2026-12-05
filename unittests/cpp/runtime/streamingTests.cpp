@@ -26,7 +26,7 @@
 //                                           SlotStreamState, compactVector)
 //
 // The live-runtime integration scenarios (B*, S*, C*, L* from the plan) run
-// against real engines via examples/llm/llm_stream — see that binary.
+// against real engines via examples/cpp/llm_stream.cpp.
 //
 
 #include "common/utf8.h"
@@ -489,6 +489,37 @@ TEST_F(StreamChannelTest, FinishIsIdempotentFirstWriterWins)
     EXPECT_EQ(ch->getReason(), FinishReason::kError);
 }
 
+// Given an eight-token prompt whose stream the finalizer terminates, once before its prefill sampled a token and
+// once after a prefill that executed only three of its tokens
+// When the finalizer pushes the terminal chunk
+// Then the chunk reports -1 reused tokens before the prefill rather than the whole prompt, and five after it
+TEST_F(StreamChannelTest, FinalizerReportsReusedPromptTokensOnlyAfterThePrefill)
+{
+    auto const terminalChunkOf = [](int32_t generatedTokens, int32_t effectivePrefillLength) {
+        auto ch = StreamChannel::create();
+        rt::DecodingInferenceContext ctx;
+        ctx.slotStreams.resize(1);
+        ctx.slotStreams[0].channel = ch;
+        ctx.rawBatchedInputIds = {std::vector<int32_t>(8, 1)};
+        ctx.effectivePrefillLengths = {effectivePrefillLength};
+        ctx.currentGenerateLengths = {generatedTokens};
+        tokenizer::Tokenizer tok;
+        {
+            rt::StreamChannelFinalizer f(ctx, tok);
+        }
+        return ch->tryPop();
+    };
+
+    auto const beforePrefill = terminalChunkOf(/*generatedTokens=*/0, /*effectivePrefillLength=*/0);
+    ASSERT_TRUE(beforePrefill.has_value());
+    EXPECT_EQ(beforePrefill->promptTokenCount, 8);
+    EXPECT_EQ(beforePrefill->reusedPromptTokenCount, -1);
+
+    auto const afterPrefill = terminalChunkOf(/*generatedTokens=*/1, /*effectivePrefillLength=*/3);
+    ASSERT_TRUE(afterPrefill.has_value());
+    EXPECT_EQ(afterPrefill->reusedPromptTokenCount, 5);
+}
+
 TEST_F(StreamChannelTest, ConsumeDeliversAllChunksBeforeExit)
 {
     auto ch = StreamChannel::create();
@@ -669,55 +700,78 @@ TEST(StreamChunkTest, IsMovable)
     EXPECT_EQ(d.reason, FinishReason::kEndId);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Token callback emission
-// ─────────────────────────────────────────────────────────────────────────────
-
-TEST(TokenCallbackTest, EmitsAllNewTokensAndMarksOnlyLastFinished)
+TEST(StreamMetricsTest, PublishesRequestedMetricsOnCompletionCancellationAndAbort)
 {
-    rt::DecodingInferenceContext context;
-    context.activeBatchSize = 1;
-    context.generationRound = 7;
-    context.tokenIds = {{10, 20, 30, 40}};
-    context.finishedStates = {1};
-    context.callbackEmittedTokenCounts = {2};
-
-    std::vector<rt::TokenCallbackInfo> seen;
-    context.onTokenGenerated = [&](rt::TokenCallbackInfo const& info) { seen.push_back(info); };
-
-    rt::emitTokenCallbacks(context);
-
-    ASSERT_EQ(seen.size(), 2U);
-    EXPECT_EQ(seen[0].tokenId, 30);
-    EXPECT_EQ(seen[0].batchIdx, 0);
-    EXPECT_EQ(seen[0].generationStep, 7);
-    EXPECT_FALSE(seen[0].isFinished);
-    EXPECT_EQ(seen[1].tokenId, 40);
-    EXPECT_EQ(seen[1].batchIdx, 0);
-    EXPECT_EQ(seen[1].generationStep, 7);
-    EXPECT_TRUE(seen[1].isFinished);
-    EXPECT_EQ(context.callbackEmittedTokenCounts[0], 4);
+    // Given opt-in metrics, when a stream terminates, then its final chunk carries the snapshot.
+    for (bool const collectMetrics : {false, true})
+    {
+        for (auto const reason : {FinishReason::kLength, FinishReason::kCancelled, FinishReason::kError})
+        {
+            rt::DecodingInferenceContext context;
+            context.activeBatchSize = 1;
+            context.slotStreams.resize(1);
+            context.rawBatchedInputIds = {{10, 11, 12, 13, 14}};
+            context.effectivePrefillLengths = {2};
+            context.tokenIds = {{20, 21, 22}};
+            context.finishedStates = {1};
+            auto& slot = context.slotStreams[0];
+            slot.channel = StreamChannel::create(collectMetrics);
+            slot.profiler.beginPrefill(slot.channel->getCollectMetrics());
+            slot.profiler.finishPrefill(1);
+            slot.profiler.recordGeneration(3);
+            slot.sentTokenCount = 3;
+            slot.pendingEmitText = "answer";
+            slot.terminalReason = reason;
+            auto const expected = slot.profiler.snapshot(2);
+            tokenizer::Tokenizer tokenizer;
+            if (reason == FinishReason::kError)
+            {
+                rt::StreamChannelFinalizer finalizer(context, tokenizer);
+            }
+            else
+            {
+                rt::emitChunks(context, tokenizer);
+            }
+            auto chunk = slot.channel->tryPop();
+            ASSERT_TRUE(chunk.has_value());
+            EXPECT_TRUE(chunk->finished);
+            EXPECT_EQ(chunk->reason, reason);
+            EXPECT_EQ(chunk->metrics.generatedTokens, collectMetrics ? 3 : 0);
+            EXPECT_EQ(chunk->metrics.decodedTokens, collectMetrics ? 2 : 0);
+            EXPECT_EQ(chunk->metrics.processedPromptTokens, collectMetrics ? 2 : -1);
+            EXPECT_DOUBLE_EQ(chunk->metrics.promptSeconds, expected.promptSeconds);
+            EXPECT_DOUBLE_EQ(chunk->metrics.generationSeconds, expected.generationSeconds);
+            EXPECT_EQ(chunk->promptTokenCount, 5);
+        }
+    }
 }
 
-TEST(TokenCallbackTest, DoesNotReplayPreviouslyEmittedTokens)
+TEST_F(StreamChannelTest, FlushesStopHoldbackWhenEosOrLengthBecomesFinal)
 {
-    rt::DecodingInferenceContext context;
-    context.activeBatchSize = 1;
-    context.generationRound = 3;
-    context.tokenIds = {{11, 12}};
-    context.finishedStates = {0};
-    context.callbackEmittedTokenCounts = {0};
-
-    std::vector<rt::TokenCallbackInfo> seen;
-    context.onTokenGenerated = [&](rt::TokenCallbackInfo const& info) { seen.push_back(info); };
-
-    rt::emitTokenCallbacks(context);
-    rt::emitTokenCallbacks(context);
-
-    ASSERT_EQ(seen.size(), 2U);
-    EXPECT_EQ(seen[0].tokenId, 11);
-    EXPECT_EQ(seen[1].tokenId, 12);
-    EXPECT_EQ(context.callbackEmittedTokenCounts[0], 2);
+    for (auto const reason :
+        {FinishReason::kEndId, FinishReason::kLength, FinishReason::kCancelled, FinishReason::kError})
+    {
+        rt::DecodingInferenceContext context;
+        context.activeBatchSize = 1;
+        context.slotStreams.resize(1);
+        context.rawBatchedInputIds = {{10}};
+        context.tokenIds = {{1, 2, 3}};
+        context.finishedStates = {1};
+        auto& slot = context.slotStreams[0];
+        slot.channel = StreamChannel::create();
+        slot.sentTokenCount = 3;
+        slot.stopMatchBuffer = "123";
+        slot.terminalReason = reason;
+        tokenizer::Tokenizer tokenizer;
+        rt::emitChunks(context, tokenizer);
+        auto chunk = slot.channel->tryPop();
+        ASSERT_TRUE(chunk.has_value());
+        EXPECT_TRUE(chunk->finished);
+        EXPECT_EQ(chunk->reason, reason);
+        bool const flush = reason == FinishReason::kEndId || reason == FinishReason::kLength;
+        EXPECT_EQ(chunk->text, flush ? "123" : "");
+        EXPECT_EQ(slot.stopMatchBuffer, flush ? "" : "123");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

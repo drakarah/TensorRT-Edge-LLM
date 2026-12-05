@@ -23,10 +23,63 @@ Perf threshold:     50% (temporary default; selected metrics are tighter)
 """
 
 import csv
+import errno
 import io
 import os
 import re
+import time
+import uuid
+from contextlib import contextmanager
 from typing import AbstractSet, Dict, List, Optional, Tuple
+
+
+@contextmanager
+def _baseline_lock(path: str, timeout: float = 60):
+    """Serialize baseline writers using a persistent sidecar and OS locks."""
+    with open(path, 'a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+
+            # Windows byte-range locking needs a byte at offset zero.
+            if os.fstat(lock.fileno()).st_size == 0:
+                lock.write(b'\0')
+                lock.flush()
+
+            def acquire():
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+
+            def release():
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release():
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN,
+                                       errno.EDEADLK):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f'Baseline lock timed out: {path}') from error
+                time.sleep(min(0.05, remaining))
+        try:
+            yield
+        finally:
+            release()
+
 
 # TODO: Restore thresholds after baselines stabilize
 # Original values: CORRECTNESS=0.01, ROUGE=0.20, PERF=0.20
@@ -79,6 +132,35 @@ PERF_HIGHER_IS_BETTER = {
     'spec_decode_acceptance_rate',
     'spec_decode_avg_tokens_per_run',
     'spec_decode_overall_tokens_per_second (tokens/s)',
+}
+
+MODEL_TEST_METRICS = {
+    'accuracy': {
+        'overall_accuracy': 'accuracy_overall_accuracy',
+        'minade_3s': 'accuracy_minade_3s',
+        'minade_6s': 'accuracy_minade_6s',
+        'rouge1': 'accuracy_rouge_1',
+        'rouge2': 'accuracy_rouge_2',
+        'rouge_l': 'accuracy_rouge_l',
+        'rouge_lsum': 'accuracy_rouge_lsum',
+        'wer': 'accuracy_wer',
+    },
+    'performance': {
+        'generation_tokens_per_second':
+        'llm_generation_excluding_sampling_after_prefill_tokens_per_second (tokens/s)',
+        'multimodal_time_per_token_ms':
+        'multimodal_avg_time_per_token (ms)',
+        'peak_gpu_memory_mb':
+        'memory_usage_peak_gpu_memory (MB)',
+        'prefill_tokens_per_second':
+        'llm_prefill_tokens_per_second (tokens/s)',
+        'spec_decode_acceptance_rate':
+        'spec_decode_acceptance_rate',
+        'spec_decode_average_accept_length':
+        'spec_decode_avg_accept_length',
+        'spec_decode_tokens_per_second':
+        'spec_decode_overall_tokens_per_second (tokens/s)',
+    },
 }
 
 PEAK_GPU_MEMORY_COLUMN = 'memory_usage_peak_gpu_memory (MB)'
@@ -403,12 +485,59 @@ def _is_significantly_better(col: str, curr, base) -> bool:
     return False
 
 
-def promote_baseline_if_better(csv_path: str,
-                               model_type_value: str,
-                               test_func: str,
-                               param_str: str,
-                               result: Dict,
-                               logger=None) -> List[str]:
+def _atomic_write_baseline(csv_path: str, content: str) -> None:
+    """Publish a complete CSV while preserving the previous file on failure."""
+    directory = os.path.dirname(os.path.abspath(csv_path))
+    temporary_path = None
+    try:
+        temporary_path = os.path.join(directory,
+                                      '.baseline-' + uuid.uuid4().hex)
+        descriptor = os.open(temporary_path,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            if os.path.exists(csv_path):
+                os.chmod(temporary_path, os.stat(csv_path).st_mode & 0o777)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, csv_path)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
+def promote_baseline_if_better(
+        csv_path: str,
+        model_type_value: str,
+        test_func: str,
+        param_str: str,
+        result: Dict,
+        logger=None,
+        compute_capability: Optional[int] = None) -> List[str]:
+    """Serialize explicit promotion with seeding writes; a failed write only warns."""
+    if (not os.environ.get('PROMOTE_BASELINE')
+            or not os.path.isfile(csv_path)):
+        return []
+    try:
+        with _baseline_lock(os.path.abspath(csv_path) + '.lock', timeout=60):
+            return _promote_baseline_if_better(csv_path, model_type_value,
+                                               test_func, param_str, result,
+                                               logger, compute_capability)
+    except (OSError, csv.Error, UnicodeError) as error:
+        if logger:
+            logger.warning("Baseline promotion failed for [%s] at %s: %s",
+                           param_str, csv_path, error)
+        return []
+
+
+def _promote_baseline_if_better(
+        csv_path: str,
+        model_type_value: str,
+        test_func: str,
+        param_str: str,
+        result: Dict,
+        logger=None,
+        compute_capability: Optional[int] = None) -> List[str]:
     """Replace baseline cells where the current run is >1% better.
 
     Gated by the ``PROMOTE_BASELINE`` env var; no-op otherwise. Direction is
@@ -422,7 +551,8 @@ def promote_baseline_if_better(csv_path: str,
 
     metrics: Dict[str, float] = {}
     metrics.update(map_accuracy_result_to_csv(result))
-    metrics.update(parse_perf_from_output(result.get('output', '')))
+    metrics.update(
+        parse_perf_from_output(result.get('output', ''), compute_capability))
     if not metrics:
         return []
 
@@ -476,8 +606,7 @@ def promote_baseline_if_better(csv_path: str,
     if not promoted:
         return []
 
-    with open(csv_path, 'w', encoding='utf-8') as f:
-        f.write(content[:body_start] + ''.join(new_rows))
+    _atomic_write_baseline(csv_path, content[:body_start] + ''.join(new_rows))
 
     # Invalidate the singleton so subsequent reads see the updated CSV.
     global _baseline_csv_path
@@ -489,20 +618,45 @@ def promote_baseline_if_better(csv_path: str,
     return promoted
 
 
-def save_to_baseline(csv_path: str, model_type_value: str, test_func: str,
-                     param_str: str, result: Dict) -> None:
+def save_to_baseline(csv_path: str,
+                     model_type_value: str,
+                     test_func: str,
+                     param_str: str,
+                     result: Dict,
+                     compute_capability: Optional[int] = None) -> bool:
     """Append current result to baseline CSV when no prior baseline exists.
 
     All entries for the same section share a single column header (union of
     all columns ever seen).  Entries that lack a column simply leave it empty.
+    Writers are serialized by a sidecar lock and the file is replaced
+    atomically; I/O errors propagate to the caller, which treats them as a
+    failed (non-fatal) update. Returns True when an entry was written.
     """
     metrics: Dict[str, float] = {}
     metrics.update(map_accuracy_result_to_csv(result))
-    metrics.update(parse_perf_from_output(result.get('output', '')))
+    metrics.update(
+        parse_perf_from_output(result.get('output', ''), compute_capability))
 
     if not metrics:
-        return
+        return False
 
+    csv_path = os.path.abspath(csv_path)
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    with _baseline_lock(csv_path + '.lock', timeout=60):
+        _append_baseline_entry(csv_path, model_type_value, test_func,
+                               param_str, metrics)
+
+    # Invalidate the singleton so get_baseline() reloads the updated CSV on
+    # the next call (e.g. a later test in the same pytest session).
+    global _baseline_csv_path
+    _baseline_csv_path = None
+    return True
+
+
+def _append_baseline_entry(csv_path: str, model_type_value: str,
+                           test_func: str, param_str: str,
+                           metrics: Dict[str, float]) -> None:
+    """Append one case row to ``csv_path``; the caller holds the baseline lock."""
     case_name = _build_case_name(model_type_value, test_func, param_str)
     new_entry = {'Case Name': case_name, **metrics}
 
@@ -553,19 +707,12 @@ def save_to_baseline(csv_path: str, model_type_value: str, test_func: str,
             content = content + new_header + _serialise_row(
                 all_cols, new_entry)
 
-        with open(csv_path, 'w', encoding='utf-8') as f:
-            f.write(content)
+        _atomic_write_baseline(csv_path, content)
     else:
-        os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
         all_cols = ['Case Name'] + sorted(metrics.keys())
-        with open(csv_path, 'w', encoding='utf-8') as f:
-            f.write('#' + ','.join(all_cols) + '\n' +
-                    _serialise_row(all_cols, new_entry))
-
-    # Invalidate the singleton so get_baseline() reloads the updated CSV on
-    # the next call (e.g. a later test in the same pytest session).
-    global _baseline_csv_path
-    _baseline_csv_path = None
+        _atomic_write_baseline(
+            csv_path, '#' + ','.join(all_cols) + '\n' +
+            _serialise_row(all_cols, new_entry))
 
 
 _baseline_instance: Optional[BaselineData] = None

@@ -25,7 +25,7 @@ namespace trt_edgellm
 
 //! \cond INTERNAL
 //! Thread-local profiling control flag accessors (defined in timer.cpp)
-//! When false, no profiling data (metrics or timing) will be recorded
+//! Controls aggregate counters and GPU stage timing; per-request collection is opt-in.
 bool getProfilingEnabled() noexcept;
 void setProfilingEnabled(bool enabled) noexcept;
 //! \endcond
@@ -42,10 +42,10 @@ namespace StageNames
 {
 inline std::string const kLLM_PREFILL = "llm_prefill";                     //!< LLM prefill stage
 inline std::string const kLLM_GENERATION = "llm_generation";               //!< LLM generation stage
-inline std::string const kLLM_LAYER = "llm_layer";                         //!< LLM layer profiling
 inline std::string const kMULTIMODAL_PROCESSING = "multimodal_processing"; //!< Multimodal processing stage (legacy)
 inline std::string const kAUDIO_ENCODER = "audio_encoder";                 //!< Audio encoder stage
 inline std::string const kVISION_ENCODER = "vision_encoder";               //!< Vision encoder stage
+inline std::string const kVISION_GATHER = "vision_gather"; //!< Visual embedding and deepstack shard communication
 inline std::string const kSPEC_DECODE_DRAFT_PREFILL = "spec_decode_draft_prefill"; //!< Speculative decode draft prefill
 inline std::string const kSPEC_DECODE_DRAFT_PROPOSAL
     = "spec_decode_draft_proposal"; //!< Speculative decode draft proposal
@@ -59,15 +59,25 @@ inline std::string const kBLOCK_DIFFUSION_COMMIT
     = "block_diffusion_commit";                                    //!< DiffusionGemma causal commit backbone stage
 inline std::string const kCODE2WAV = "code2wav";                   //!< Code2Wav vocoder stage
 inline std::string const kTALKER_GENERATION = "talker_generation"; //!< Talker audio frame generation
-inline std::string const kCODE_PREDICTOR
-    = "code_predictor"; //!< CodePredictor RVQ code generation (legacy aggregate; superseded by
-                        //!< kCODEPREDICTOR_PREFILL/kCODEPREDICTOR_GENERATION)
 inline std::string const kCODEPREDICTOR_PREFILL = "codepredictor_prefill"; //!< CodePredictor prefill (per-frame)
 inline std::string const kCODEPREDICTOR_GENERATION
     = "codepredictor_generation";                                //!< CodePredictor generation loop (per-frame)
 inline std::string const kTALKER_PREFILL = "talker_prefill";     //!< Talker prefill stage (single-shot)
 inline std::string const kACTION_INFERENCE = "action_inference"; //!< Action head trajectory sampling stage
 } // namespace StageNames
+
+//! Cumulative metrics for one sequence, using the runtime's existing token counts.
+struct LLMRequestMetrics
+{
+    int32_t processedPromptTokens{-1}; //!< Executed prompt tokens, excluding cached prefixes; -1 if unavailable.
+    int32_t generatedTokens{0};        //!< All output tokens, including any sampled during prefill.
+    int32_t decodedTokens{0};          //!< Output tokens sampled after prefill.
+    double promptSeconds{0.0};         //!< Wall time through prefill and first-token sampling.
+    double generationSeconds{0.0};     //!< Wall time from prefill completion through the last generated token.
+    //! When the first prefill began, in nanoseconds since the steady clock's epoch; -1 if unavailable. On Linux the
+    //! steady clock is CLOCK_MONOTONIC, which Python's time.monotonic_ns() reads too.
+    int64_t prefillStartNs{-1};
+};
 
 /*!
  * @brief Base class for performance metrics
@@ -223,56 +233,6 @@ public:
         totalAcceptedDraftTokens += acceptedDraftTokens;
         totalProposedDraftTokens += proposedDraftTokens;
     }
-};
-
-/*!
- * @brief Omni Talker pipeline metrics
- *
- * Tracks audio frame generation, RVQ codes, prefill time, and exit reason.
- */
-class OmniTalkerMetrics : public BaseMetrics
-{
-public:
-    int64_t totalFrames{0};      //!< Total audio frames generated (each frame = numCodesPerFrame RVQ codes)
-    int64_t totalRvqCodes{0};    //!< Total RVQ codes generated (frames * codesPerFrame)
-    float prefillGpuTimeMs{0};   //!< Talker prefill GPU time in milliseconds
-    int32_t prefillSeqLength{0}; //!< Talker prefill input sequence length
-    std::string exitReason;      //!< "eos" or "max_length"
-    bool isStreaming{false};     //!< Whether streaming mode was used
-
-    void recordRun(int64_t frames, int64_t rvqCodes, float prefillMs, int32_t prefillSeqLen, std::string const& exit,
-        bool streaming) noexcept
-    {
-        if (!getProfilingEnabled())
-        {
-            return;
-        }
-        totalRuns++;
-        totalFrames += frames;
-        totalRvqCodes += rvqCodes;
-        prefillGpuTimeMs = prefillMs;
-        prefillSeqLength = prefillSeqLen;
-        exitReason = exit;
-        isStreaming = streaming;
-    }
-};
-
-/*!
- * @brief Omni audio latency metrics
- *
- * Tracks time to first audio code (TTFA), real-time factor (RTF), and audio output info.
- * Time to first playable audio (TTFPA) is derived at JSON output time from
- * talker_generation + code2wav stage times.
- */
-struct OmniLatencyMetrics
-{
-    float timeToFirstAudioCodeMs{0};     //!< Request start to first codec token sampled (includes Thinker)
-    float timeToFirstPlayableAudioMs{0}; //!< Request start to first playable audio chunk complete
-    float endToEndMs{0};                 //!< Request start to all audio output complete
-    float realTimeFactor{0};             //!< audio_duration / talker_generation_time (< 1.0 = faster than real-time)
-    float audioDurationSeconds{0};       //!< Total audio output duration in seconds
-    int64_t audioSamples{0};             //!< Total audio output samples
-    int32_t sampleRate{24000};           //!< Audio sample rate
 };
 
 } // namespace metrics

@@ -20,11 +20,8 @@
 #include "common/cudaMacros.h"
 #include "common/pagedKvTypes.h"
 #include "kernels/common/vectorizedTypes.cuh"
-#include "kvInt4Quant.h"
 
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <cuda_fp16.h>
 #include <type_traits>
 
@@ -286,21 +283,6 @@ __device__ __forceinline__ void storeVec(TCache* dst, int64_t base, DVec<half> c
     {
         vec.store(dst + base);
     }
-    else if constexpr (std::is_same_v<TCache, int8_t>)
-    {
-        // Symmetric INT8 with a per-layer scale (quant->orig): q = rn(x / scale), clamped to
-        // [-127, 127] so that negation stays representable, as in TensorRT-LLM's INT8 KV cache.
-        DVec<int8_t> out;
-        assert(scaleQuantOrig > 0.0f);
-        float const invScale = __frcp_rn(scaleQuantOrig);
-#pragma unroll
-        for (uint32_t i = 0; i < DVec<half>::vec_size; ++i)
-        {
-            float const scaled = __half2float(vec[i]) * invScale;
-            out[i] = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(scaled, -127.0f), 127.0f)));
-        }
-        out.store(dst + base);
-    }
 #if SUPPORTS_FP8
     else if constexpr (std::is_same_v<TCache, __nv_fp8_e4m3>)
     {
@@ -319,400 +301,7 @@ __device__ __forceinline__ void storeVec(TCache* dst, int64_t base, DVec<half> c
 #endif
 }
 
-//! In-place Hadamard transform of the 128 channels held by 16 consecutive lanes (8 channels per lane), orthonormal:
-//! applying it twice restores the input up to float rounding. Stage order is the same as the host reference of the tests:
-//! the three in-register index bits first, then the four lane bits; the lower element of a pair gets a + b, the upper a - b.
-__device__ __forceinline__ void hadamard128InPlace(float (&x)[8])
-{
-#pragma unroll
-    for (uint32_t bit = 0; bit < 3; ++bit)
-    {
-#pragma unroll
-        for (uint32_t i = 0; i < 8; ++i)
-        {
-            if (((i >> bit) & 1u) == 0u)
-            {
-                float const a = x[i];
-                float const b = x[i | (1u << bit)];
-                x[i] = vInt4Add(a, b);
-                x[i | (1u << bit)] = vInt4Sub(a, b);
-            }
-        }
-    }
-    uint32_t const lane = threadIdx.x & 31u;
-#pragma unroll
-    for (uint32_t bit = 0; bit < 4; ++bit)
-    {
-        bool const upper = ((lane >> bit) & 1u) != 0u;
-#pragma unroll
-        for (uint32_t i = 0; i < 8; ++i)
-        {
-            float const partner = __shfl_xor_sync(0xffffffffu, x[i], 1u << bit);
-            x[i] = upper ? vInt4Sub(partner, x[i]) : vInt4Add(x[i], partner);
-        }
-    }
-#pragma unroll
-    for (uint32_t i = 0; i < 8; ++i)
-    {
-        x[i] = vInt4Mul(x[i], kVInt4HadamardScale);
-    }
-}
-
-//! Stores V into the int8 pool as the K8V4 emulation: 4-bit codes, dequantised and re-expressed on the int8 grid.
-//! Group and row scales come from a warp-shuffle reduction, so every lane of a (token, kv head) row must reach this
-//! call together; the launchers only enable it when a warp is exactly one row of 256 channels.
-template <int32_t kMode>
-__device__ __forceinline__ void storeVecVInt4Emulated(
-    int8_t* dst, int64_t base, DVec<half> const& vec, float vScaleQuantOrig)
-{
-    constexpr uint32_t kVec = DVec<half>::vec_size;
-    constexpr bool kAsym = kMode == static_cast<int32_t>(VInt4Mode::kGroup32Asym)
-        || kMode == static_cast<int32_t>(VInt4Mode::kHadamard128Asym);
-    constexpr bool kRotate = kMode == static_cast<int32_t>(VInt4Mode::kHadamard128)
-        || kMode == static_cast<int32_t>(VInt4Mode::kHadamard128Asym);
-    static_assert(kMode >= static_cast<int32_t>(VInt4Mode::kStatic) && kMode <= static_cast<int32_t>(VInt4Mode::kHadamard128Asym));
-    assert(vScaleQuantOrig > 0.0f);
-    float x[kVec];
-#pragma unroll
-    for (uint32_t i = 0; i < kVec; ++i)
-    {
-        x[i] = __half2float(vec[i]);
-    }
-    DVec<int8_t> out;
-    if constexpr (kMode <= static_cast<int32_t>(VInt4Mode::kGroup32))
-    {
-        float absMax = 0.0f;
-#pragma unroll
-        for (uint32_t i = 0; i < kVec; ++i)
-        {
-            absMax = fmaxf(absMax, fabsf(x[i]));
-        }
-        float scale4;
-        if constexpr (kMode == static_cast<int32_t>(VInt4Mode::kStatic))
-        {
-            scale4 = vInt4StaticScale(vScaleQuantOrig);
-        }
-        else
-        {
-            constexpr uint32_t kLanes
-                = kMode == static_cast<int32_t>(VInt4Mode::kPerToken) ? 32u : kVInt4GroupSize / kVec;
-#pragma unroll
-            for (uint32_t offset = 1; offset < kLanes; offset <<= 1)
-            {
-                absMax = fmaxf(absMax, __shfl_xor_sync(0xffffffffu, absMax, offset));
-            }
-            scale4 = vInt4ScaleFromAbsMax(absMax);
-        }
-#pragma unroll
-        for (uint32_t i = 0; i < kVec; ++i)
-        {
-            out[i] = vInt4EmulatedInt8(x[i], scale4, vScaleQuantOrig);
-        }
-    }
-    else
-    {
-        if constexpr (kRotate)
-        {
-            hadamard128InPlace(x);
-        }
-        constexpr uint32_t kLanes = kRotate ? kVInt4HadamardBlock / kVec : kVInt4GroupSize / kVec;
-        float y[kVec];
-        if constexpr (kAsym)
-        {
-            float groupMin = INFINITY;
-            float groupMax = -INFINITY;
-#pragma unroll
-            for (uint32_t i = 0; i < kVec; ++i)
-            {
-                groupMin = fminf(groupMin, x[i]);
-                groupMax = fmaxf(groupMax, x[i]);
-            }
-#pragma unroll
-            for (uint32_t offset = 1; offset < kLanes; offset <<= 1)
-            {
-                groupMin = fminf(groupMin, __shfl_xor_sync(0xffffffffu, groupMin, offset));
-                groupMax = fmaxf(groupMax, __shfl_xor_sync(0xffffffffu, groupMax, offset));
-            }
-            VInt4Asym const params = vInt4AsymParams(groupMin, groupMax);
-#pragma unroll
-            for (uint32_t i = 0; i < kVec; ++i)
-            {
-                y[i] = vInt4AsymDequant(vInt4AsymCode(x[i], params), params);
-            }
-        }
-        else
-        {
-            float absMax = 0.0f;
-#pragma unroll
-            for (uint32_t i = 0; i < kVec; ++i)
-            {
-                absMax = fmaxf(absMax, fabsf(x[i]));
-            }
-#pragma unroll
-            for (uint32_t offset = 1; offset < kLanes; offset <<= 1)
-            {
-                absMax = fmaxf(absMax, __shfl_xor_sync(0xffffffffu, absMax, offset));
-            }
-            float const scale4 = vInt4ScaleFromAbsMax(absMax);
-#pragma unroll
-            for (uint32_t i = 0; i < kVec; ++i)
-            {
-                y[i] = scale4 > 0.0f ? vInt4SymDequant(vInt4Code(x[i], scale4), scale4) : 0.0f;
-            }
-        }
-        if constexpr (kRotate)
-        {
-            hadamard128InPlace(y);
-        }
-#pragma unroll
-        for (uint32_t i = 0; i < kVec; ++i)
-        {
-            out[i] = vInt4Int8FromValue(y[i], vScaleQuantOrig);
-        }
-    }
-    out.store(dst + base);
-}
-
-//! Stores V as the packed K8V4 row (see kvInt4Quant.h). One warp is one (token, kv head) row, eight channels per lane; a
-//! group of 32 channels is four consecutive lanes. @p base is the element offset of this lane's first channel in the row.
-//! Bytes 160..255 of the row are not touched.
-__device__ __forceinline__ void storeVecVPacked(int8_t* dst, int64_t base, DVec<half> const& vec)
-{
-    constexpr uint32_t kVec = DVec<half>::vec_size;
-    static_assert(kVec == 8, "The packed row needs eight channels per lane");
-    uint32_t const lane = threadIdx.x & 31u;
-    float x[kVec];
-    float groupMin = INFINITY;
-    float groupMax = -INFINITY;
-#pragma unroll
-    for (uint32_t i = 0; i < kVec; ++i)
-    {
-        x[i] = __half2float(vec[i]);
-        groupMin = fminf(groupMin, x[i]);
-        groupMax = fmaxf(groupMax, x[i]);
-    }
-#pragma unroll
-    for (uint32_t offset = 1; offset < kVInt4GroupSize / kVec; offset <<= 1)
-    {
-        groupMin = fminf(groupMin, __shfl_xor_sync(0xffffffffu, groupMin, offset));
-        groupMax = fmaxf(groupMax, __shfl_xor_sync(0xffffffffu, groupMax, offset));
-    }
-    VInt4Asym const params = vInt4AsymParams(groupMin, groupMax);
-    uint32_t word = 0;
-#pragma unroll
-    for (uint32_t i = 0; i < kVec; ++i)
-    {
-        word |= static_cast<uint32_t>(vInt4AsymCode(x[i], params)) << (4u * i);
-    }
-    int8_t* const rowStart = dst + base - static_cast<int64_t>(lane) * kVec;
-    *reinterpret_cast<uint32_t*>(rowStart + lane * 4u) = word;
-    if ((lane & 3u) == 0)
-    {
-        uint32_t const group = lane >> 2;
-        uint32_t const pair = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(params.scale)))
-            | (static_cast<uint32_t>(__half_as_ushort(__float2half_rn(params.zero))) << 16);
-        *reinterpret_cast<uint32_t*>(rowStart + vInt4PackedScaleByte(static_cast<int32_t>(group))) = pair;
-    }
-}
-
-template <typename TCache, int32_t kModeBits>
-__device__ __forceinline__ void storeVecV(TCache* dst, int64_t base, DVec<half> const& vec, float vScaleQuantOrig)
-{
-    constexpr int32_t kVInt4Mode = kModeBits & 15; // bit 4 (16) selects the K emulation, see storeVecK
-    if constexpr (kVInt4Mode != 0)
-    {
-        static_assert(std::is_same_v<TCache, int8_t>, "The K8V4 emulation needs an int8 pool");
-        if constexpr (kVInt4Mode == static_cast<int32_t>(VInt4Mode::kPackedGroup32Asym))
-        {
-            storeVecVPacked(dst, base, vec);
-        }
-        else
-        {
-            storeVecVInt4Emulated<kVInt4Mode>(dst, base, vec, vScaleQuantOrig);
-        }
-    }
-    else
-    {
-        storeVec(dst, base, vec, vScaleQuantOrig);
-    }
-}
-
-//! EDGELLM_KV_K_INT4_EMULATION=group32asym (debug): K is rounded to 4-bit codes with a scale and zero point per 32 channels and stored back on the
-//! int8 grid, like the V emulation. Selected by bit 4 of the mode template argument.
-template <typename TCache, int32_t kModeBits>
-__device__ __forceinline__ void storeVecK(TCache* dst, int64_t base, DVec<half> const& vec, float kScaleQuantOrig)
-{
-    if constexpr (kModeBits >= 16)
-    {
-        static_assert(std::is_same_v<TCache, int8_t>, "The K emulation needs an int8 pool");
-        storeVecVInt4Emulated<static_cast<int32_t>(VInt4Mode::kGroup32Asym)>(dst, base, vec, kScaleQuantOrig);
-    }
-    else
-    {
-        storeVec(dst, base, vec, kScaleQuantOrig);
-    }
-}
-
-template <int32_t kModeBits>
-__device__ __forceinline__ int64_t vRowOffset(int64_t vPage, int64_t inPage, int64_t numKVHead, int64_t kvHead,
-    int64_t numPages, int64_t rowElems)
-{
-    constexpr int32_t kVInt4Mode = kModeBits & 15;
-    if constexpr (kVInt4Mode == static_cast<int32_t>(VInt4Mode::kPackedGroup32Asym))
-    {
-        return vPackedCompactRowOffset(vPage, inPage, numKVHead, kvHead, numPages, rowElems, rt::kTOKENS_PER_PAGE);
-    }
-    else
-    {
-        return (vPage * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * rowElems + kvHead * rowElems;
-    }
-}
-
-namespace
-{
-constexpr int32_t kNO_FORCED_MODE = -1;
-constexpr int32_t kPACKED_NOT_ALLOWED = -2;
-thread_local int32_t sForcedVInt4Mode = kNO_FORCED_MODE;
-} // namespace
-
-ScopedVInt4WriteMode::ScopedVInt4WriteMode(bool packed)
-    : mPrevious(sForcedVInt4Mode)
-{
-    if (packed)
-    {
-        sForcedVInt4Mode = static_cast<int32_t>(VInt4Mode::kPackedGroup32Asym);
-    }
-    else if (sForcedVInt4Mode == kNO_FORCED_MODE)
-    {
-        sForcedVInt4Mode = kPACKED_NOT_ALLOWED;
-    }
-}
-
-ScopedVInt4WriteMode::~ScopedVInt4WriteMode()
-{
-    sForcedVInt4Mode = mPrevious;
-}
-
-static VInt4Mode vInt4ModeFromEnvironment()
-{
-    if (sForcedVInt4Mode >= 0)
-    {
-        return static_cast<VInt4Mode>(sForcedVInt4Mode);
-    }
-    char const* const env = std::getenv("EDGELLM_KV_V_INT4_EMULATION");
-    if (env == nullptr || *env == '\0' || std::strcmp(env, "off") == 0)
-    {
-        return VInt4Mode::kOff;
-    }
-    if (std::strcmp(env, "static") == 0)
-    {
-        return VInt4Mode::kStatic;
-    }
-    if (std::strcmp(env, "token") == 0)
-    {
-        return VInt4Mode::kPerToken;
-    }
-    if (std::strcmp(env, "group32") == 0)
-    {
-        return VInt4Mode::kGroup32;
-    }
-    if (std::strcmp(env, "group32asym") == 0)
-    {
-        return VInt4Mode::kGroup32Asym;
-    }
-    if (std::strcmp(env, "had128") == 0)
-    {
-        return VInt4Mode::kHadamard128;
-    }
-    if (std::strcmp(env, "had128asym") == 0)
-    {
-        return VInt4Mode::kHadamard128Asym;
-    }
-    if (std::strcmp(env, "packed") == 0)
-    {
-        check::check(sForcedVInt4Mode != kPACKED_NOT_ALLOWED,
-            "EDGELLM_KV_V_INT4_EMULATION=packed conflicts with a KV cache that is not packed.");
-        return VInt4Mode::kPackedGroup32Asym;
-    }
-    check::check(false,
-        "EDGELLM_KV_V_INT4_EMULATION must be off, static, token, group32, group32asym, had128, had128asym or packed.");
-    return VInt4Mode::kOff;
-}
-
-static void checkVInt4EmulationShape(VInt4Mode mode, uint32_t headDim, uint32_t threadsPerRow)
-{
-    if (mode != VInt4Mode::kOff)
-    {
-        check::check(headDim == 256 && threadsPerRow == 32,
-            "The K8V4 emulation needs head_dim 256 with one warp per (token, kv head) row.");
-    }
-}
-
-static bool kInt4EmulationFromEnvironment()
-{
-    char const* const env = std::getenv("EDGELLM_KV_K_INT4_EMULATION");
-    if (env == nullptr || *env == '\0' || std::strcmp(env, "off") == 0)
-    {
-        return false;
-    }
-    check::check(std::strcmp(env, "group32asym") == 0, "EDGELLM_KV_K_INT4_EMULATION must be off or group32asym.");
-    return true;
-}
-
-//! EDGELLM_KV_EMU_LAUNCHERS=<bitmask> (debug, default all): which write launchers emulate the 4-bit K/V: 1 launchApplyRopeWriteKV, 2 TreeDecoding,
-//! 4 SplitQKV, 8 FromPackedToSplit. Finds out which phase (prefill rows or decode rows) carries the error.
-static bool kvEmulationLauncherEnabled(int32_t bit)
-{
-    static int32_t const mask = []
-    {
-        char const* const env = std::getenv("EDGELLM_KV_EMU_LAUNCHERS");
-        return env == nullptr || *env == '\0' ? 0xFF : static_cast<int32_t>(std::strtol(env, nullptr, 0));
-    }();
-    return (mask & bit) != 0;
-}
-
-//! EDGELLM_KV_EMU_PHASE=prefill|decode (debug): emulate only for launches that carry more than one token per sequence (prefill chunks) or exactly one (decode steps).
-static int32_t kvEmulationPhaseBit(int64_t runtimeSeqLen, int32_t bit)
-{
-    static char const* const env = std::getenv("EDGELLM_KV_EMU_PHASE");
-    if (env == nullptr || *env == '\0')
-    {
-        return bit;
-    }
-    bool const decode = runtimeSeqLen == 1;
-    if ((std::strcmp(env, "decode") == 0 && !decode) || (std::strcmp(env, "prefill") == 0 && decode))
-    {
-        return 0;
-    }
-    return bit;
-}
-
-template <typename Fn>
-static void dispatchVInt4Mode(VInt4Mode mode, Fn&& launch, int32_t launcherBit = 0xFF)
-{
-    if (!kvEmulationLauncherEnabled(launcherBit))
-    {
-        launch(std::integral_constant<int32_t, 0>{});
-        return;
-    }
-    // bit 4 of the integer selects the K emulation (EDGELLM_KV_K_INT4_EMULATION)
-    static bool const kEmulation = kInt4EmulationFromEnvironment();
-    constexpr int32_t kK = 16;
-    switch (mode)
-    {
-    case VInt4Mode::kStatic: kEmulation ? launch(std::integral_constant<int32_t, 1 + kK>{}) : launch(std::integral_constant<int32_t, 1>{}); break;
-    case VInt4Mode::kPerToken: kEmulation ? launch(std::integral_constant<int32_t, 2 + kK>{}) : launch(std::integral_constant<int32_t, 2>{}); break;
-    case VInt4Mode::kGroup32: kEmulation ? launch(std::integral_constant<int32_t, 3 + kK>{}) : launch(std::integral_constant<int32_t, 3>{}); break;
-    case VInt4Mode::kGroup32Asym: kEmulation ? launch(std::integral_constant<int32_t, 4 + kK>{}) : launch(std::integral_constant<int32_t, 4>{}); break;
-    case VInt4Mode::kHadamard128: kEmulation ? launch(std::integral_constant<int32_t, 5 + kK>{}) : launch(std::integral_constant<int32_t, 5>{}); break;
-    case VInt4Mode::kHadamard128Asym: kEmulation ? launch(std::integral_constant<int32_t, 6 + kK>{}) : launch(std::integral_constant<int32_t, 6>{}); break;
-    case VInt4Mode::kPackedGroup32Asym: launch(std::integral_constant<int32_t, 7>{}); break;
-    case VInt4Mode::kOff:
-    default: kEmulation ? launch(std::integral_constant<int32_t, kK>{}) : launch(std::integral_constant<int32_t, 0>{}); break;
-    }
-}
-
-template <typename T, typename TCache, int32_t kVInt4Mode = 0>
+template <typename T, typename TCache>
 __global__ void applyRopeWriteKV(T* q, T* k, T const* v, TCache* kvCache, float const* cosSinCache,
     int32_t const* kvCacheEndLens, int32_t const* tokenPosIds, float kScaleQuantOrig, float vScaleQuantOrig,
     int32_t qSeqLen, int32_t totalNumTokens, int32_t numPages, uint32_t numQHead, uint32_t numKVHead, uint32_t headDim,
@@ -849,13 +438,14 @@ __global__ void applyRopeWriteKV(T* q, T* k, T const* v, TCache* kvCache, float 
                 int64_t const kOffset
                     = (static_cast<int64_t>(kPage) * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * headDim
                     + static_cast<int64_t>(kvHeadIdx) * headDim + vecBase;
-                storeVecK<TCache, kVInt4Mode>(kvCache, kOffset, kRoped, kScaleQuantOrig);
+                storeVec(kvCache, kOffset, kRoped, kScaleQuantOrig);
             }
             if (vPage >= numPages && static_cast<int64_t>(vPage) < 2 * static_cast<int64_t>(numPages))
             {
                 int64_t const vOffset
-                    = vRowOffset<kVInt4Mode>(vPage, inPage, numKVHead, kvHeadIdx, numPages, headDim) + vecBase;
-                storeVecV<TCache, kVInt4Mode>(kvCache, vOffset, vSrc, vScaleQuantOrig);
+                    = (static_cast<int64_t>(vPage) * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * headDim
+                    + static_cast<int64_t>(kvHeadIdx) * headDim + vecBase;
+                storeVec(kvCache, vOffset, vSrc, vScaleQuantOrig);
             }
         }
     }
@@ -901,7 +491,7 @@ static void launchApplyRopeWriteKVKernel(rt::Tensor& q, rt::Tensor& k, rt::Tenso
     dim3 grid(gDimX, gDimY);
     dim3 block(bDimX, bDimY);
 
-    if (dt == nvinfer1::DataType::kHALF)
+    if (dt == trt_edgellm::DataType::kHALF)
     {
         half* kvCachePtr = kvCache.dataPointer<half>();
         applyRopeWriteKV<half, half><<<grid, block, 0, stream>>>(qPtr, kPtr, vPtr, kvCachePtr, cosSinCachePtr,
@@ -909,23 +499,8 @@ static void launchApplyRopeWriteKVKernel(rt::Tensor& q, rt::Tensor& k, rt::Tenso
             numKVHeads, headDim, rotaryDim, cosSinCacheBatchSize, cosSinCacheSeqLen, writeKInPlace, pageTable,
             maxPagesPerSeq);
     }
-    else if (dt == nvinfer1::DataType::kINT8)
-    {
-        int8_t* kvCachePtr = kvCache.dataPointer<int8_t>();
-        VInt4Mode const vInt4Mode = vInt4ModeFromEnvironment();
-        checkVInt4EmulationShape(vInt4Mode, headDim, bDimX);
-        dispatchVInt4Mode(vInt4Mode,
-            [&](auto modeTag)
-            {
-                applyRopeWriteKV<half, int8_t, decltype(modeTag)::value><<<grid, block, 0, stream>>>(qPtr, kPtr, vPtr,
-                    kvCachePtr, cosSinCachePtr, kvCacheEndLensPtr, tokenPosIdsPtr, kScale, vScale, runtimeSeqLen,
-                    totalNumTokens, numPages, numQHeads, numKVHeads, headDim, rotaryDim, cosSinCacheBatchSize,
-                    cosSinCacheSeqLen, writeKInPlace, pageTable, maxPagesPerSeq);
-            },
-            1);
-    }
 #if SUPPORTS_FP8
-    else if (dt == nvinfer1::DataType::kFP8)
+    else if (dt == trt_edgellm::DataType::kFP8 || dt == trt_edgellm::DataType::kINT8)
     {
         __nv_fp8_e4m3* kvCachePtr = kvCache.dataPointer<__nv_fp8_e4m3>();
         applyRopeWriteKV<half, __nv_fp8_e4m3><<<grid, block, 0, stream>>>(qPtr, kPtr, vPtr, kvCachePtr, cosSinCachePtr,
@@ -1021,7 +596,7 @@ void launchApplyRopeWriteKVTreeDecoding(rt::Tensor const& cosSinCache, rt::Tenso
 // Optimized kernel for CuTe DSL FMHA path: RoPE Q in-place + write K/V to cache
 // =============================================================================
 
-template <typename T, typename TCache, int32_t kVInt4Mode = 0>
+template <typename T, typename TCache>
 __global__ void applyRopeWriteKVSplitQKVKernel(T* __restrict__ q, T const* __restrict__ k, T const* __restrict__ v,
     TCache* __restrict__ kvCache, void* __restrict__ fp8QOut, float const* __restrict__ cosSinCache,
     int32_t const* __restrict__ kvCacheEndLens, float qScaleQuantOrig, float kScaleQuantOrig, float vScaleQuantOrig,
@@ -1105,13 +680,13 @@ __global__ void applyRopeWriteKVSplitQKVKernel(T* __restrict__ q, T const* __res
         {
             int64_t const kOffset = (static_cast<int64_t>(kPage) * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * headDim
                 + static_cast<int64_t>(kvHeadIdx) * headDim + vecBase;
-            storeVecK<TCache, kVInt4Mode>(kvCache, kOffset, kRoped, kScaleQuantOrig);
+            storeVec(kvCache, kOffset, kRoped, kScaleQuantOrig);
         }
         if (vPage >= numPages && static_cast<int64_t>(vPage) < 2 * static_cast<int64_t>(numPages))
         {
-            int64_t const vOffset
-                = vRowOffset<kVInt4Mode>(vPage, inPage, numKVHead, kvHeadIdx, numPages, headDim) + vecBase;
-            storeVecV<TCache, kVInt4Mode>(kvCache, vOffset, vSrc, vScaleQuantOrig);
+            int64_t const vOffset = (static_cast<int64_t>(vPage) * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * headDim
+                + static_cast<int64_t>(kvHeadIdx) * headDim + vecBase;
+            storeVec(kvCache, vOffset, vSrc, vScaleQuantOrig);
         }
     }
 }
@@ -1161,32 +736,15 @@ void launchApplyRopeWriteKVSplitQKV(rt::Tensor const& cosSinCache, rt::Tensor co
     dim3 grid(gDimX, gDimY);
     dim3 block(bDimX, bDimY);
 
-    if (dt == nvinfer1::DataType::kHALF)
+    if (dt == trt_edgellm::DataType::kHALF)
     {
         half* kvCachePtr = kvCache.dataPointer<half>();
         applyRopeWriteKVSplitQKVKernel<half, half><<<grid, block, 0, stream>>>(qPtr, kPtr, vPtr, kvCachePtr, nullptr,
             cosSinCachePtr, kvCacheEndLensPtr, 1.0f, kScale, vScale, runtimeSeqLen, totalNumTokens, numPages, numQHeads,
             numKVHeads, headDim, rotaryDim, cosSinCacheBatchSize, cosSinCacheSeqLen, pageTable, maxPagesPerSeq);
     }
-    else if (dt == nvinfer1::DataType::kINT8)
-    {
-        // INT8 KV keeps Q in FP16: the FP8-Q buffer belongs to the FP8 FMHA route only.
-        check::check(fp8QOut == nullptr, "INT8 KV cache does not support an FP8 Q output.");
-        int8_t* kvCachePtr = kvCache.dataPointer<int8_t>();
-        VInt4Mode const vInt4Mode = vInt4ModeFromEnvironment();
-        checkVInt4EmulationShape(vInt4Mode, headDim, bDimX);
-        dispatchVInt4Mode(vInt4Mode,
-            [&](auto modeTag)
-            {
-                applyRopeWriteKVSplitQKVKernel<half, int8_t, decltype(modeTag)::value><<<grid, block, 0, stream>>>(qPtr,
-                    kPtr, vPtr, kvCachePtr, fp8QOut, cosSinCachePtr, kvCacheEndLensPtr, qScale, kScale, vScale,
-                    runtimeSeqLen, totalNumTokens, numPages, numQHeads, numKVHeads, headDim, rotaryDim,
-                    cosSinCacheBatchSize, cosSinCacheSeqLen, pageTable, maxPagesPerSeq);
-            },
-            4);
-    }
 #if SUPPORTS_FP8
-    else if (dt == nvinfer1::DataType::kFP8)
+    else if (dt == trt_edgellm::DataType::kFP8 || dt == trt_edgellm::DataType::kINT8)
     {
         __nv_fp8_e4m3* kvCachePtr = kvCache.dataPointer<__nv_fp8_e4m3>();
         applyRopeWriteKVSplitQKVKernel<half, __nv_fp8_e4m3><<<grid, block, 0, stream>>>(qPtr, kPtr, vPtr, kvCachePtr,
@@ -1209,7 +767,30 @@ void launchApplyRopeWriteKVSplitQKV(rt::Tensor const& cosSinCache, rt::Tensor co
 // Tree decoding via optional tokenPosIds (-1 = padding token).
 // =============================================================================
 
-template <typename T, typename TCache, bool kEnablePdl, int32_t kVInt4Mode = 0>
+//! Largest sequence index s with offsets[s] <= token; compact layouts have no empty sequences.
+__device__ __forceinline__ int32_t findCompactSequence(
+    int32_t const* __restrict__ offsets, int32_t numSequences, int32_t token)
+{
+    int32_t low = 0;
+    int32_t high = numSequences - 1;
+    while (low < high)
+    {
+        int32_t const mid = (low + high + 1) / 2;
+        if (offsets[mid] <= token)
+        {
+            low = mid;
+        }
+        else
+        {
+            high = mid - 1;
+        }
+    }
+    return low;
+}
+
+//! kCompactLayout: packedQKV is one [T] token run without padding; cuQSeqLens holds the [N + 1] query offsets,
+//! kvCacheEndLens the [N] KV lengths after this step, and cosSinCache one row per token.
+template <typename T, typename TCache, bool kEnablePdl, bool kCompactLayout>
 __global__ void applyRopeFromPackedToSplitKernel(T const* __restrict__ packedQKV, T* __restrict__ qScratch,
     T* __restrict__ kScratch, T* __restrict__ vScratch, TCache* __restrict__ kvCache, void* __restrict__ fp8QOut,
     float const* __restrict__ cosSinCache, int32_t const* __restrict__ kvCacheEndLens,
@@ -1218,7 +799,7 @@ __global__ void applyRopeFromPackedToSplitKernel(T const* __restrict__ packedQKV
     float kScaleQuantOrig, float vScaleQuantOrig, int32_t qSeqLen, int32_t totalNumTokens, int32_t numPages,
     uint32_t numQHead, uint32_t numKVHead, uint32_t headDim, uint32_t poolHeadDim, uint32_t rotaryDim,
     int32_t cosSinCacheBatchSize, int32_t cosSinCacheSeqLen, int32_t const* __restrict__ pageTable,
-    int32_t maxPagesPerSeq, bool writeKVCache, bool tokenAlignedRope)
+    int32_t maxPagesPerSeq, bool writeKVCache, bool tokenAlignedRope, int32_t numSequences)
 {
     // Thread mapping (same as existing kernels for proven memory coalescing):
     //   blockDim.x = headDim / vec_size  (threads per token, cover head vector)
@@ -1239,7 +820,7 @@ __global__ void applyRopeFromPackedToSplitKernel(T const* __restrict__ packedQKV
     bool const isTailToken = (tokenIdx >= static_cast<uint32_t>(totalNumTokens));
     uint32_t const clampedTokenIdx = isTailToken ? static_cast<uint32_t>(totalNumTokens - 1) : tokenIdx;
 
-    int32_t const batchIdx = clampedTokenIdx / qSeqLen;
+    int32_t batchIdx = clampedTokenIdx / qSeqLen;
     int64_t const combinedHeads = static_cast<int64_t>(numQHead) + 2 * static_cast<int64_t>(numKVHead);
 
     // RoPE position: prefill (kvCacheEndLens - qSeqLen + offset), decode
@@ -1247,7 +828,7 @@ __global__ void applyRopeFromPackedToSplitKernel(T const* __restrict__ packedQKV
     // -1 remains the padding marker).
     // Ragged prefill padding must be identified before page-table or RoPE-cache
     // indexing. It cannot early-return because fused qk_norm uses warp collectives.
-    int32_t const rowInBatch = static_cast<int32_t>(clampedTokenIdx % qSeqLen);
+    int32_t rowInBatch = static_cast<int32_t>(clampedTokenIdx % qSeqLen);
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     if constexpr (kEnablePdl)
@@ -1258,11 +839,19 @@ __global__ void applyRopeFromPackedToSplitKernel(T const* __restrict__ packedQKV
     }
 #endif
 
+    if constexpr (kCompactLayout)
+    {
+        batchIdx = findCompactSequence(cuQSeqLens, numSequences, static_cast<int32_t>(clampedTokenIdx));
+        rowInBatch = static_cast<int32_t>(clampedTokenIdx) - cuQSeqLens[batchIdx];
+    }
+
     int32_t actualQSeqLen = qSeqLen;
     if (cuQSeqLens != nullptr)
     {
         actualQSeqLen = cuQSeqLens[batchIdx + 1] - cuQSeqLens[batchIdx];
     }
+    // KV rows of this step end at kvCacheEndLens; padded launches span qSeqLen rows per sequence.
+    int32_t const kvWriteSpan = kCompactLayout ? actualQSeqLen : qSeqLen;
     int32_t sinCosCachePos{};
     bool const isPaddingToken = (tokenPosIds != nullptr && tokenPosIds[clampedTokenIdx] == -1)
         || (cuQSeqLens != nullptr && rowInBatch >= actualQSeqLen);
@@ -1273,6 +862,10 @@ __global__ void applyRopeFromPackedToSplitKernel(T const* __restrict__ packedQKV
         {
             sinCosCachePos = 0;
         }
+    }
+    else if constexpr (kCompactLayout)
+    {
+        sinCosCachePos = static_cast<int32_t>(clampedTokenIdx);
     }
     else
     {
@@ -1411,8 +1004,8 @@ __global__ void applyRopeFromPackedToSplitKernel(T const* __restrict__ packedQKV
 
             if (writeKVCache && !isPaddingToken)
             {
-                int32_t const kvCacheStartIdx = kvCacheEndLens != nullptr ? kvCacheEndLens[batchIdx] - qSeqLen : 0;
-                int32_t const tokenIdxInCache = kvCacheStartIdx + clampedTokenIdx % qSeqLen;
+                int32_t const kvCacheStartIdx = kvCacheEndLens != nullptr ? kvCacheEndLens[batchIdx] - kvWriteSpan : 0;
+                int32_t const tokenIdxInCache = kvCacheStartIdx + rowInBatch;
                 int32_t const pageRow = tokenIdxInCache / rt::kTOKENS_PER_PAGE;
                 int32_t const inPage = tokenIdxInCache % rt::kTOKENS_PER_PAGE;
                 int32_t const kPage = pageTable[(batchIdx * 2 + 0) * maxPagesPerSeq + pageRow];
@@ -1423,13 +1016,14 @@ __global__ void applyRopeFromPackedToSplitKernel(T const* __restrict__ packedQKV
                     int64_t const kOffset
                         = (static_cast<int64_t>(kPage) * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * poolHeadDim
                         + static_cast<int64_t>(kvHeadIdx) * poolHeadDim + vecBase;
-                    storeVecK<TCache, kVInt4Mode>(kvCache, kOffset, kRoped, kScaleQuantOrig);
+                    storeVec(kvCache, kOffset, kRoped, kScaleQuantOrig);
                 }
                 if (vPage >= numPages && static_cast<int64_t>(vPage) < 2 * static_cast<int64_t>(numPages))
                 {
                     int64_t const vOffset
-                        = vRowOffset<kVInt4Mode>(vPage, inPage, numKVHead, kvHeadIdx, numPages, poolHeadDim) + vecBase;
-                    storeVecV<TCache, kVInt4Mode>(kvCache, vOffset, vSrc, vScaleQuantOrig);
+                        = (static_cast<int64_t>(vPage) * rt::kTOKENS_PER_PAGE + inPage) * numKVHead * poolHeadDim
+                        + static_cast<int64_t>(kvHeadIdx) * poolHeadDim + vecBase;
+                    storeVec(kvCache, vOffset, vSrc, vScaleQuantOrig);
                 }
             }
         }
@@ -1452,7 +1046,7 @@ void launchApplyRopeFromPackedToSplit(rt::Tensor const& cosSinCache, rt::Optiona
     float kScale, float vScale, cudaStream_t stream, int32_t const* pageTable, int32_t maxPagesPerSeq,
     void* kScratchOut, void* vScratchOut, void* fp8QOut, float qScale, half const* qNormGamma, half const* kNormGamma,
     float rmsNormEps, bool qkNormPostRope, rt::OptionalInputTensor cuQSeqLens, bool writeKVCache, bool enablePdl,
-    bool tokenAlignedRope)
+    bool tokenAlignedRope, bool compactLayout, int32_t numSequences)
 {
     auto const dt = kvCache.getDataType();
     constexpr uint32_t kVEC_SIZE = DVec<half>::vec_size;
@@ -1481,22 +1075,38 @@ void launchApplyRopeFromPackedToSplit(rt::Tensor const& cosSinCache, rt::Optiona
     check::check(cosSinCacheBatchSize == 1 || cosSinCacheBatchSize == batchSize,
         "CosSinCache shall have batch size 1 or equal to runtime batch size");
 
-    if (kvCacheEndLens.has_value())
+    if (compactLayout)
     {
-        check::check(kvCacheEndLens.value().get().getShape()[0] == batchSize,
-            "kvCacheEndLens shall have consistent batch size.");
+        check::check(dt == trt_edgellm::DataType::kFP8 || fp8QOut == nullptr,
+            "Compact layout writes FP8 Q only together with an FP8 KV cache.");
+        check::check(batchSize == 1 && cosSinCacheBatchSize == 1 && cosSinCacheSeqLen >= runtimeSeqLen
+                && tokenAlignedRope && !tokenPosIds.has_value(),
+            "Compact layout requires packed QKV [1, T, H, D] with token-aligned RoPE rows [1, T, rot].");
+        check::check(numSequences > 0 && numSequences <= runtimeSeqLen && kvCacheEndLens.has_value()
+                && cuQSeqLens.has_value() && kvCacheEndLens.value().get().getShape()[0] == numSequences
+                && cuQSeqLens.value().get().getShape()[0] == numSequences + 1
+                && cuQSeqLens.value().get().getDataType() == trt_edgellm::DataType::kINT32,
+            "Compact layout requires query offsets [N + 1] and KV end lengths [N].");
     }
-    if (tokenPosIds.has_value())
+    else
     {
-        check::check(tokenPosIds.value().get().getShape()[0] == batchSize
-                && tokenPosIds.value().get().getShape()[1] == runtimeSeqLen,
-            "tokenPosIds shape shall be [B, S].");
-    }
-    if (cuQSeqLens.has_value())
-    {
-        check::check(cuQSeqLens.value().get().getShape()[0] == batchSize + 1, "cuQSeqLens shape shall be [B + 1].");
-        check::check(cuQSeqLens.value().get().getDataType() == nvinfer1::DataType::kINT32,
-            "cuQSeqLens shall have INT32 data type.");
+        if (kvCacheEndLens.has_value())
+        {
+            check::check(kvCacheEndLens.value().get().getShape()[0] == batchSize,
+                "kvCacheEndLens shall have consistent batch size.");
+        }
+        if (tokenPosIds.has_value())
+        {
+            check::check(tokenPosIds.value().get().getShape()[0] == batchSize
+                    && tokenPosIds.value().get().getShape()[1] == runtimeSeqLen,
+                "tokenPosIds shape shall be [B, S].");
+        }
+        if (cuQSeqLens.has_value())
+        {
+            check::check(cuQSeqLens.value().get().getShape()[0] == batchSize + 1, "cuQSeqLens shape shall be [B + 1].");
+            check::check(cuQSeqLens.value().get().getDataType() == trt_edgellm::DataType::kINT32,
+                "cuQSeqLens shall have INT32 data type.");
+        }
     }
 
     half const* packedPtr = packedQKV.dataPointer<half>();
@@ -1532,11 +1142,10 @@ void launchApplyRopeFromPackedToSplit(rt::Tensor const& cosSinCache, rt::Optiona
     dim3 grid(gDimX, gDimY);
     dim3 block(bDimX, bDimY);
 
-    auto const launchKernel = [&](auto* kvCachePtr, void* fp8QOutput, float qScaleOrig, auto pdlTag,
-                                  auto vModeTag) {
+    auto const launchKernel = [&](auto* kvCachePtr, void* fp8QOutput, float qScaleOrig, auto pdlTag, auto layoutTag) {
         using TCache = std::remove_pointer_t<decltype(kvCachePtr)>;
         constexpr bool kEnablePdl = decltype(pdlTag)::value;
-        constexpr int32_t kVMode = decltype(vModeTag)::value;
+        constexpr bool kCompactLayout = decltype(layoutTag)::value;
 #if SUPPORTS_PROGRAMMATIC_DEPENDENT_LAUNCH
         cudaLaunchAttribute pdlAttribute{};
         cudaLaunchConfig_t launchConfig{};
@@ -1553,70 +1162,70 @@ void launchApplyRopeFromPackedToSplit(rt::Tensor const& cosSinCache, rt::Optiona
             pdlAttribute.val.programmaticStreamSerializationAllowed = 1;
         }
 
-        CUDA_CHECK(cudaLaunchKernelEx(&launchConfig, applyRopeFromPackedToSplitKernel<half, TCache, kEnablePdl, kVMode>,
-            packedPtr, qScratchPtr, kScratchPtr, vScratchPtr, kvCachePtr, fp8QOutput, cosSinCachePtr, kvCacheEndLensPtr,
-            tokenPosIdsPtr, cuQSeqLensPtr, qNormGamma, kNormGamma, rmsNormEps, qkNormPostRope, qScaleOrig, kScale,
-            vScale, static_cast<int32_t>(runtimeSeqLen), static_cast<int32_t>(totalNumTokens),
-            static_cast<int32_t>(numPages), static_cast<uint32_t>(numQHeads), static_cast<uint32_t>(numKVHeads),
-            static_cast<uint32_t>(headDim), static_cast<uint32_t>(poolHeadDim), static_cast<uint32_t>(rotaryDim),
-            static_cast<int32_t>(cosSinCacheBatchSize), static_cast<int32_t>(cosSinCacheSeqLen), pageTable,
-            maxPagesPerSeq, writeKVCache, tokenAlignedRope));
-#else
-        applyRopeFromPackedToSplitKernel<half, TCache, kEnablePdl, kVMode><<<grid, block, 0, stream>>>(packedPtr, qScratchPtr,
+        CUDA_CHECK(cudaLaunchKernelEx(&launchConfig,
+            applyRopeFromPackedToSplitKernel<half, TCache, kEnablePdl, kCompactLayout>, packedPtr, qScratchPtr,
             kScratchPtr, vScratchPtr, kvCachePtr, fp8QOutput, cosSinCachePtr, kvCacheEndLensPtr, tokenPosIdsPtr,
             cuQSeqLensPtr, qNormGamma, kNormGamma, rmsNormEps, qkNormPostRope, qScaleOrig, kScale, vScale,
             static_cast<int32_t>(runtimeSeqLen), static_cast<int32_t>(totalNumTokens), static_cast<int32_t>(numPages),
             static_cast<uint32_t>(numQHeads), static_cast<uint32_t>(numKVHeads), static_cast<uint32_t>(headDim),
             static_cast<uint32_t>(poolHeadDim), static_cast<uint32_t>(rotaryDim),
             static_cast<int32_t>(cosSinCacheBatchSize), static_cast<int32_t>(cosSinCacheSeqLen), pageTable,
-            maxPagesPerSeq, writeKVCache, tokenAlignedRope);
+            maxPagesPerSeq, writeKVCache, tokenAlignedRope, numSequences));
+#else
+        applyRopeFromPackedToSplitKernel<half, TCache, kEnablePdl, kCompactLayout><<<grid, block, 0, stream>>>(
+            packedPtr, qScratchPtr, kScratchPtr, vScratchPtr, kvCachePtr, fp8QOutput, cosSinCachePtr, kvCacheEndLensPtr,
+            tokenPosIdsPtr, cuQSeqLensPtr, qNormGamma, kNormGamma, rmsNormEps, qkNormPostRope, qScaleOrig, kScale,
+            vScale, static_cast<int32_t>(runtimeSeqLen), static_cast<int32_t>(totalNumTokens),
+            static_cast<int32_t>(numPages), static_cast<uint32_t>(numQHeads), static_cast<uint32_t>(numKVHeads),
+            static_cast<uint32_t>(headDim), static_cast<uint32_t>(poolHeadDim), static_cast<uint32_t>(rotaryDim),
+            static_cast<int32_t>(cosSinCacheBatchSize), static_cast<int32_t>(cosSinCacheSeqLen), pageTable,
+            maxPagesPerSeq, writeKVCache, tokenAlignedRope, numSequences);
 #endif // SUPPORTS_PROGRAMMATIC_DEPENDENT_LAUNCH
     };
 
-    if (dt == nvinfer1::DataType::kHALF)
+    if (dt == trt_edgellm::DataType::kHALF)
     {
         half* kvCachePtr = kvCache.dataPointer<half>();
-        if (enablePdl)
+        if (compactLayout && enablePdl)
         {
-            launchKernel(kvCachePtr, nullptr /* fp8QOut */, 1.0f /* qScaleQuantOrig */, std::true_type{}, std::integral_constant<int32_t, 0>{});
+            launchKernel(
+                kvCachePtr, nullptr /* fp8QOut */, 1.0f /* qScaleQuantOrig */, std::true_type{}, std::true_type{});
+        }
+        else if (compactLayout)
+        {
+            launchKernel(
+                kvCachePtr, nullptr /* fp8QOut */, 1.0f /* qScaleQuantOrig */, std::false_type{}, std::true_type{});
+        }
+        else if (enablePdl)
+        {
+            launchKernel(
+                kvCachePtr, nullptr /* fp8QOut */, 1.0f /* qScaleQuantOrig */, std::true_type{}, std::false_type{});
         }
         else
         {
-            launchKernel(kvCachePtr, nullptr /* fp8QOut */, 1.0f /* qScaleQuantOrig */, std::false_type{}, std::integral_constant<int32_t, 0>{});
+            launchKernel(
+                kvCachePtr, nullptr /* fp8QOut */, 1.0f /* qScaleQuantOrig */, std::false_type{}, std::false_type{});
         }
-    }
-    else if (dt == nvinfer1::DataType::kINT8)
-    {
-        // INT8 KV keeps Q in FP16: the FP8-Q buffer belongs to the FP8 FMHA route only.
-        check::check(fp8QOut == nullptr, "INT8 KV cache does not support an FP8 Q output.");
-        int8_t* kvCachePtr = kvCache.dataPointer<int8_t>();
-        VInt4Mode const vInt4Mode = vInt4ModeFromEnvironment();
-        checkVInt4EmulationShape(vInt4Mode, headDim, bDimX);
-        dispatchVInt4Mode(vInt4Mode,
-            [&](auto modeTag)
-            {
-                if (enablePdl)
-                {
-                    launchKernel(kvCachePtr, fp8QOut, qScale, std::true_type{}, modeTag);
-                }
-                else
-                {
-                    launchKernel(kvCachePtr, fp8QOut, qScale, std::false_type{}, modeTag);
-                }
-            },
-            kvEmulationPhaseBit(runtimeSeqLen, 8));
     }
 #if SUPPORTS_FP8
-    else if (dt == nvinfer1::DataType::kFP8)
+    else if (dt == trt_edgellm::DataType::kFP8 || dt == trt_edgellm::DataType::kINT8)
     {
         __nv_fp8_e4m3* kvCachePtr = kvCache.dataPointer<__nv_fp8_e4m3>();
-        if (enablePdl)
+        if (compactLayout && enablePdl)
         {
-            launchKernel(kvCachePtr, fp8QOut, qScale, std::true_type{}, std::integral_constant<int32_t, 0>{});
+            launchKernel(kvCachePtr, fp8QOut, qScale, std::true_type{}, std::true_type{});
+        }
+        else if (compactLayout)
+        {
+            launchKernel(kvCachePtr, fp8QOut, qScale, std::false_type{}, std::true_type{});
+        }
+        else if (enablePdl)
+        {
+            launchKernel(kvCachePtr, fp8QOut, qScale, std::true_type{}, std::false_type{});
         }
         else
         {
-            launchKernel(kvCachePtr, fp8QOut, qScale, std::false_type{}, std::integral_constant<int32_t, 0>{});
+            launchKernel(kvCachePtr, fp8QOut, qScale, std::false_type{}, std::false_type{});
         }
     }
 #endif

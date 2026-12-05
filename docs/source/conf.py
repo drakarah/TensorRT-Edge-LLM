@@ -32,9 +32,6 @@ from sphinx.ext.autodoc.mock import mock as _mock
 sys.path.insert(0, str(Path(__file__).parent))  # For importing helper module
 sys.path.insert(0, str(
     Path(__file__).parent.parent.parent))  # For importing tensorrt_edgellm
-sys.path.insert(
-    0, str(Path(__file__).parent.parent.parent /
-           "experimental"))  # For importing the experimental server package
 
 # Import helper functions for auto-generating API documentation
 from helper import generate_module_rst_files, generate_python_api_rst
@@ -255,8 +252,20 @@ def tag_role(name, rawtext, text, lineno, inliner, options=None, content=None):
     return [node], []
 
 
+def build_performance_data(app):
+    """Regenerate _static/perf/perf-data.js from docs/perf/data so the performance page never ships stale data."""
+    tool = Path(__file__).resolve(
+    ).parents[1] / 'perf' / 'tools' / 'build_site_data.py'
+    sys.path.insert(0, str(tool.parent))
+    spec = importlib.util.spec_from_file_location('build_site_data', tool)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.main([])
+
+
 def setup(app):
     app.add_role('tag', tag_role)
+    app.connect('builder-inited', build_performance_data)
 
 
 # -- Auto-generate API documentation at build time --------------------------

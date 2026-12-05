@@ -1,0 +1,25 @@
+diff --git a/cpp/runtime/state/contextCache/evictionPlanner.cpp b/cpp/runtime/state/contextCache/evictionPlanner.cpp
+index 40a3c4e..01c3216 100644
+--- a/cpp/runtime/state/contextCache/evictionPlanner.cpp
++++ b/cpp/runtime/state/contextCache/evictionPlanner.cpp
+@@ -73,6 +73,11 @@ EvictionPlan EvictionPlanner::plan(ResourceDemand const& demand, ResourcePools c
+     }
+     for (RecordId const recordId : evictionOrder)
+     {
++        // A demoted record holds only snapshot slots; evicting it cannot help a demand for pages.
++        if (demand.onlyBasePages() && records.get(recordId).demoted())
++        {
++            continue;
++        }
+         plan.victims.push_back(recordId);
+         for (ResourceId const& resource : records.get(recordId).resources())
+         {
+@@ -85,7 +90,7 @@ EvictionPlan EvictionPlanner::plan(ResourceDemand const& demand, ResourcePools c
+                 simulatedRef->second > 0, "Context cache eviction record releases a resource with no cache reference");
+ 
+             --simulatedRef->second;
+-            if (simulatedRef->second == 0 && pools.activeRefCount(resource) == 0)
++            if (simulatedRef->second == 0 && pools.activeRefCount(resource) == 0 && pools.isUsable(resource))
+             {
+                 ++plan.reclaimed.get(resource.type);
+             }

@@ -1,0 +1,88 @@
+diff --git a/cpp/runtime/state/contextCache/hybridSnapshotStorage.h b/cpp/runtime/state/contextCache/hybridSnapshotStorage.h
+index cfec8cb..cd1ff2c 100644
+--- a/cpp/runtime/state/contextCache/hybridSnapshotStorage.h
++++ b/cpp/runtime/state/contextCache/hybridSnapshotStorage.h
+@@ -17,6 +17,7 @@
+ 
+ #pragma once
+ 
++#include "common/hostMemoryAccounting.h"
+ #include "common/tensor.h"
+ #include "runtime/hybridCacheManager.h"
+ #include "runtime/state/contextCache/contextCacheTypes.h"
+@@ -30,10 +31,17 @@ namespace trt_edgellm
+ namespace rt
+ {
+ 
+-//! Preallocated device storage for exact hybrid checkpoints.
++//! Where the snapshot slabs live.
++enum class SnapshotMemory : uint8_t
++{
++    kDevice,     //!< Snapshots stay on the GPU: capture and restore are D2D copies.
++    kPinnedHost, //!< Snapshots live in pinned host memory: capture is a D2H and restore an H2D copy.
++};
++
++//! Preallocated storage for exact hybrid checkpoints.
+ //!
+-//! ResourcePools owns snapshot slot IDs and refcounts. This class owns only the corresponding device slabs and
+-//! performs stream-ordered D2D copies between one immutable snapshot slot and one live batch/page slot. Deployment
++//! ResourcePools owns snapshot slot IDs and refcounts. This class owns only the corresponding slabs and
++//! performs stream-ordered copies between one immutable snapshot slot and one live batch/page slot. Deployment
+ //! compatibility is fixed by the owning runtime; this physical storage has no lookup or schema policy.
+ class HybridSnapshotStorage
+ {
+@@ -42,9 +50,13 @@ public:
+     //! successor-dependent boundary MTP draft slot is recomputed at restore from this saved hidden state instead of
+     //! being matched by the lookup key, which lets a checkpoint be reused regardless of the token that follows it. A
+     //! non-null draftCacheManager additionally captures the paired draft KV pool page alongside every base page.
++    //! With draftKvRing the draft KV is a static ring (a block drafter's sliding window): no pages are paired, and
++    //! every recurrent slot instead holds a copy of the whole draft KV pool, written by captureRecurrent and read back
++    //! by restoreRecurrent.
+     HybridSnapshotStorage(HybridCacheManager& cacheManager, int32_t recurrentSlotCount, int32_t partialKvSlotCount,
+         HybridCacheManager* draftCacheManager = nullptr, int32_t boundaryHiddenDim = 0,
+-        nvinfer1::DataType boundaryHiddenType = nvinfer1::DataType::kHALF);
++        nvinfer1::DataType boundaryHiddenType = nvinfer1::DataType::kHALF,
++        SnapshotMemory memory = SnapshotMemory::kDevice, bool draftKvRing = false);
+     HybridSnapshotStorage(HybridSnapshotStorage const&) = delete;
+     HybridSnapshotStorage& operator=(HybridSnapshotStorage const&) = delete;
+ 
+@@ -54,6 +66,8 @@ public:
+     static size_t recurrentBytesPerSlot(MambaCacheManager::Config const& config);
+     static size_t partialKvBytesPerSlot(KVCacheManager::Config const& config);
+     static size_t boundaryHiddenBytesPerSlot(int32_t boundaryHiddenDim, nvinfer1::DataType boundaryHiddenType);
++    //! Per-recurrent-slot bytes of the draft KV ring copy.
++    static size_t draftRingBytesPerSlot(KVCacheManager const& draftKv);
+ 
+     void zeroRecurrent(int32_t batchSlot, cudaStream_t stream);
+     void captureRecurrent(int32_t snapshotSlot, int32_t batchSlot, cudaStream_t stream);
+@@ -77,8 +91,12 @@ public:
+     int32_t recurrentSlotCount() const noexcept;
+     int32_t partialKvSlotCount() const noexcept;
+     int32_t boundaryHiddenDim() const noexcept;
++    SnapshotMemory memory() const noexcept;
+ 
+ private:
++    cudaMemcpyKind captureKind() const noexcept;
++    cudaMemcpyKind restoreKind() const noexcept;
++
+     void validateBatchSlot(int32_t batchSlot) const;
+     void validateRecurrentSlots(int32_t snapshotSlot, int32_t batchSlot) const;
+     void validatePartialSlots(
+@@ -93,12 +111,17 @@ private:
+     int32_t mRecurrentSlotCount{};
+     int32_t mPartialKvSlotCount{};
+     int32_t mBoundaryHiddenDim{};
++    SnapshotMemory mMemory{SnapshotMemory::kDevice};
+     std::vector<Tensor> mRecurrentSnapshots;
+     std::vector<Tensor> mConvSnapshots;
+     std::vector<Tensor> mPartialKvSnapshots;
+     std::vector<Tensor> mDraftPartialKvSnapshots;
++    //! Per draft layer, [recurrentSlotCount, poolElements]: one copy of the draft KV ring per checkpoint.
++    std::vector<Tensor> mDraftRingSnapshots;
+     //! One [recurrentSlotCount, boundaryHiddenDim] slab holding each checkpoint's saved boundary hidden state.
+     Tensor mBoundaryHiddenSnapshot;
++    //! Pinned host bytes of the slabs above (empty when they live on the device).
++    HostMemoryReservation mHostReservation;
+ };
+ 
+ } // namespace rt

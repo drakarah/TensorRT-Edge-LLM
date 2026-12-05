@@ -1,0 +1,629 @@
+diff --git a/cpp/kernels/contextAttentionKernels/cuteDslFMHAV2Runner.cpp b/cpp/kernels/contextAttentionKernels/cuteDslFMHAV2Runner.cpp
+index c6a58fb..00f12c5 100644
+--- a/cpp/kernels/contextAttentionKernels/cuteDslFMHAV2Runner.cpp
++++ b/cpp/kernels/contextAttentionKernels/cuteDslFMHAV2Runner.cpp
+@@ -25,8 +25,11 @@
+ #include "common/logger.h"
+ #include "cuteDslFmhaParams.h"
+ #include "cuteDslTensorDescriptors.h"
++#include "int8QKQuantKernels.h"
+ 
+ #include <cmath>
++#include <cstdlib>
++#include <cstring>
+ 
+ namespace trt_edgellm
+ {
+@@ -36,6 +39,9 @@ detail::LazyKernelModule<fmha_v2_d64_small_Kernel_Module_t> CuteDslFMHAV2Runner:
+ detail::LazyKernelModule<fmha_v2_d128_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d128{};
+ detail::LazyKernelModule<fmha_v2_d256_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d256{};
+ detail::LazyKernelModule<fmha_v2_d512_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d512{};
++detail::LazyKernelModule<fmha_v2_d512_i8_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d512I8{};
++detail::LazyKernelModule<fmha_v2_d256_paged_i8_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d256PagedI8{};
++detail::LazyKernelModule<fmha_v2_d256_paged_i8qk_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d256PagedI8Qk{};
+ detail::LazyKernelModule<fmha_v2_d256_padding_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d256Padding{};
+ detail::LazyKernelModule<fmha_v2_d64_sw_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d64Sw{};
+ detail::LazyKernelModule<fmha_v2_d128_sw_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d128Sw{};
+@@ -52,6 +58,8 @@ detail::LazyKernelModule<fmha_v2_d64_sw_paged_Kernel_Module_t> CuteDslFMHAV2Runn
+ detail::LazyKernelModule<fmha_v2_d128_sw_paged_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d128SwPaged{};
+ detail::LazyKernelModule<fmha_v2_d256_sw_paged_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d256SwPaged{};
+ detail::LazyKernelModule<fmha_v2_d512_sw_paged_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d512SwPaged{};
++detail::LazyKernelModule<fmha_v2_d128_sink_paged_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d128SinkPaged{};
++detail::LazyKernelModule<fmha_v2_d128_sw_sink_paged_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d128SwSinkPaged{};
+ #if CUDA_VERSION >= 12000
+ detail::LazyKernelModule<fmha_v2_d64_paged_ragged_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d64PagedRagged{};
+ detail::LazyKernelModule<fmha_v2_d128_paged_ragged_Kernel_Module_t> CuteDslFMHAV2Runner::sLLM_d128PagedRagged{};
+@@ -137,6 +145,13 @@ bool CuteDslFMHAV2Runner::canImplementPaged(int32_t numQHeads, int32_t numKVHead
+     return false;
+ }
+ 
++bool CuteDslFMHAV2Runner::canImplementPagedSink(int32_t numQHeads, int32_t numKVHeads, int32_t headSize,
++    int32_t smVersion, nvinfer1::DataType dataType, CuteDslFMHAV2MaskType maskType)
++{
++    // Learned-sink variants are built for head_dim 128 only.
++    return headSize == 128 && canImplementPaged(numQHeads, numKVHeads, headSize, smVersion, dataType, maskType);
++}
++
+ bool CuteDslFMHAV2Runner::canImplementPagedRagged(int32_t numQHeads, int32_t numKVHeads, int32_t headSize,
+     int32_t smVersion, nvinfer1::DataType dataType, CuteDslFMHAV2MaskType maskType)
+ {
+@@ -200,10 +215,25 @@ bool CuteDslFMHAV2Runner::preflightLlm(cudaStream_t stream, int32_t slidingWindo
+     }
+ }
+ 
+-bool CuteDslFMHAV2Runner::preflightPaged(cudaStream_t stream, int32_t slidingWindowSize)
++bool CuteDslFMHAV2Runner::preflightPaged(cudaStream_t stream, int32_t slidingWindowSize, bool useAttentionSinks)
+ {
+     bool const useSlidingWindow = slidingWindowSize < INT_MAX;
+ 
++    if (useAttentionSinks)
++    {
++        if (mHeadDim != 128)
++        {
++            LOG_ERROR("FMHA-v2 native paged FMHA with attention sinks: unsupported head_dim=%d.", mHeadDim);
++            return false;
++        }
++        return useSlidingWindow
++            ? preflightVariant<fmha_v2_d128_sw_sink_paged_Kernel_Module_Load,
++                  fmha_v2_d128_sw_sink_paged_Kernel_Module_Unload>(
++                  sLLM_d128SwSinkPaged, "fmha_v2_d128_sw_sink_paged", stream)
++            : preflightVariant<fmha_v2_d128_sink_paged_Kernel_Module_Load, fmha_v2_d128_sink_paged_Kernel_Module_Unload>(
++                  sLLM_d128SinkPaged, "fmha_v2_d128_sink_paged", stream);
++    }
++
+     switch (mHeadDim)
+     {
+     case 64:
+@@ -502,6 +532,130 @@ int32_t callFmhaV2Paged(detail::LazyKernelModule<WrapperArgT<0, decltype(cuteDsl
+         params.windowSizeLeft, params.attentionScale, getDeviceMultiProcessorCount(), params.stream);
+ }
+ 
++//! Launch the INT8-pool paged LLM variant: callFmhaV2Paged plus the pool's K and V dequantisation scales.
++template <auto cuteDslKernelWrapper, auto moduleLoader, auto moduleUnloader>
++int32_t callFmhaV2PagedInt8(detail::LazyKernelModule<WrapperArgT<0, decltype(cuteDslKernelWrapper)>>& state,
++    char const* moduleName, LlmFmhaPagedParams const& params, float kScale, float vScale)
++{
++    static_assert(WrapperArity<decltype(cuteDslKernelWrapper)>::value == 13,
++        "callFmhaV2PagedInt8: not an FMHA-v2 INT8 paged wrapper (module, q_tensor, kv_cache_pool, "
++        "kv_cache_page_list, o_tensor, cum_seqlen_q, cum_seqlen_k, window_size_left, attention_scale, k_scale, "
++        "v_scale, sm_count, stream).");
++
++    if (!detail::ensureModuleLoaded<moduleLoader, moduleUnloader>(state, moduleName, params.stream))
++    {
++        return -1;
++    }
++    auto& module = state.module;
++
++    auto qTensor = makeBsndTensor<WrapperArgT<1, decltype(cuteDslKernelWrapper)>>(
++        params.qPtr, params.batchSize, params.seqLenQ, params.numQHeads, params.headDim);
++    // Same logical [2P, Hkv, T, D] view over the physical NHD pool; the elements are INT8 here.
++    auto kvPoolTensor = makeStridedTensor<WrapperArgT<2, decltype(cuteDslKernelWrapper)>>(params.pagedKVPoolPtr,
++        {params.numPages, params.numKVHeads, params.tokensPerPage, params.headDim},
++        {static_cast<int64_t>(params.tokensPerPage) * params.numKVHeads * params.headDim,
++            static_cast<int64_t>(params.headDim), static_cast<int64_t>(params.numKVHeads) * params.headDim});
++    auto pageListTensor = makePackedTensor<WrapperArgT<3, decltype(cuteDslKernelWrapper)>>(
++        params.kvCachePageList, {params.batchSize, 2, params.maxPagesPerSeq});
++    auto oTensor = makeBsndTensor<WrapperArgT<4, decltype(cuteDslKernelWrapper)>>(
++        params.oPtr, params.batchSize, params.seqLenQ, params.numQHeads, params.headDim);
++    auto cumSeqlenQ
++        = makeCuSeqLenTensor<WrapperArgT<5, decltype(cuteDslKernelWrapper)>>(params.cuQSeqLens, params.batchSize + 1);
++    auto cumSeqlenK
++        = makeCuSeqLenTensor<WrapperArgT<6, decltype(cuteDslKernelWrapper)>>(params.cuKVSeqLens, params.batchSize + 1);
++
++    return cuteDslKernelWrapper(&module, &qTensor, &kvPoolTensor, &pageListTensor, &oTensor, &cumSeqlenQ, &cumSeqlenK,
++        params.windowSizeLeft, params.attentionScale, kScale, vScale, getDeviceMultiProcessorCount(), params.stream);
++}
++
++//! Launch the INT8-QK paged variant: Q is INT8 data seen as 16-bit pairs with per-row scales, the pool is passed
++//! twice (bytes for V, 16-bit pairs for K).
++template <auto cuteDslKernelWrapper, auto moduleLoader, auto moduleUnloader>
++int32_t callFmhaV2PagedInt8Qk(detail::LazyKernelModule<WrapperArgT<0, decltype(cuteDslKernelWrapper)>>& state,
++    char const* moduleName, LlmFmhaPagedParams const& params, void const* qInt8, float const* qScale, float kScale,
++    float vScale)
++{
++    static_assert(WrapperArity<decltype(cuteDslKernelWrapper)>::value == 15,
++        "callFmhaV2PagedInt8Qk: not an FMHA-v2 INT8-QK paged wrapper (module, q_tensor, q_scale, kv_cache_pool, "
++        "k_pool16, kv_cache_page_list, o_tensor, cum_seqlen_q, cum_seqlen_k, window_size_left, attention_scale, "
++        "k_scale, v_scale, sm_count, stream).");
++
++    if (!detail::ensureModuleLoaded<moduleLoader, moduleUnloader>(state, moduleName, params.stream))
++    {
++        return -1;
++    }
++    auto& module = state.module;
++
++    int64_t const halfDim = params.headDim / 2;
++    auto qTensor = makeBsndTensor<WrapperArgT<1, decltype(cuteDslKernelWrapper)>>(
++        qInt8, params.batchSize, params.seqLenQ, params.numQHeads, static_cast<int32_t>(halfDim));
++    auto qScaleTensor = makePackedTensor<WrapperArgT<2, decltype(cuteDslKernelWrapper)>>(
++        qScale, {params.batchSize, params.numQHeads, params.seqLenQ});
++    auto kvPoolTensor = makeStridedTensor<WrapperArgT<3, decltype(cuteDslKernelWrapper)>>(params.pagedKVPoolPtr,
++        {params.numPages, params.numKVHeads, params.tokensPerPage, params.headDim},
++        {static_cast<int64_t>(params.tokensPerPage) * params.numKVHeads * params.headDim,
++            static_cast<int64_t>(params.headDim), static_cast<int64_t>(params.numKVHeads) * params.headDim});
++    // The same bytes as 16-bit pairs: strides count 2-byte elements.
++    auto kPool16Tensor = makeStridedTensor<WrapperArgT<4, decltype(cuteDslKernelWrapper)>>(params.pagedKVPoolPtr,
++        {params.numPages, params.numKVHeads, params.tokensPerPage, static_cast<int32_t>(halfDim)},
++        {static_cast<int64_t>(params.tokensPerPage) * params.numKVHeads * halfDim, halfDim,
++            static_cast<int64_t>(params.numKVHeads) * halfDim});
++    auto pageListTensor = makePackedTensor<WrapperArgT<5, decltype(cuteDslKernelWrapper)>>(
++        params.kvCachePageList, {params.batchSize, 2, params.maxPagesPerSeq});
++    auto oTensor = makeBsndTensor<WrapperArgT<6, decltype(cuteDslKernelWrapper)>>(
++        params.oPtr, params.batchSize, params.seqLenQ, params.numQHeads, params.headDim);
++    auto cumSeqlenQ
++        = makeCuSeqLenTensor<WrapperArgT<7, decltype(cuteDslKernelWrapper)>>(params.cuQSeqLens, params.batchSize + 1);
++    auto cumSeqlenK
++        = makeCuSeqLenTensor<WrapperArgT<8, decltype(cuteDslKernelWrapper)>>(params.cuKVSeqLens, params.batchSize + 1);
++
++    return cuteDslKernelWrapper(&module, &qTensor, &qScaleTensor, &kvPoolTensor, &kPool16Tensor, &pageListTensor,
++        &oTensor, &cumSeqlenQ, &cumSeqlenK, params.windowSizeLeft, params.attentionScale, kScale, vScale,
++        getDeviceMultiProcessorCount(), params.stream);
++}
++
++//! Launch an FMHA-v2 *_sink_paged LLM variant: callFmhaV2Paged plus the per-query-head FP32 sink logits.
++template <auto cuteDslKernelWrapper, auto moduleLoader, auto moduleUnloader>
++int32_t callFmhaV2PagedSink(detail::LazyKernelModule<WrapperArgT<0, decltype(cuteDslKernelWrapper)>>& state,
++    char const* moduleName, LlmFmhaPagedParams const& params)
++{
++    static_assert(WrapperArity<decltype(cuteDslKernelWrapper)>::value == 12,
++        "callFmhaV2PagedSink: not an FMHA-v2 paged sink wrapper (module, q_tensor, kv_cache_pool, "
++        "kv_cache_page_list, o_tensor, cum_seqlen_q, cum_seqlen_k, sink_tensor, window_size_left, attention_scale, "
++        "sm_count, stream).");
++
++    if (!detail::ensureModuleLoaded<moduleLoader, moduleUnloader>(state, moduleName, params.stream))
++    {
++        return -1;
++    }
++    auto& module = state.module;
++
++    auto qTensor = makeBsndTensor<WrapperArgT<1, decltype(cuteDslKernelWrapper)>>(
++        params.qPtr, params.batchSize, params.seqLenQ, params.numQHeads, params.headDim);
++    auto kvPoolTensor = makeStridedTensor<WrapperArgT<2, decltype(cuteDslKernelWrapper)>>(params.pagedKVPoolPtr,
++        {params.numPages, params.numKVHeads, params.tokensPerPage, params.headDim},
++        {static_cast<int64_t>(params.tokensPerPage) * params.numKVHeads * params.headDim,
++            static_cast<int64_t>(params.headDim), static_cast<int64_t>(params.numKVHeads) * params.headDim});
++    auto pageListTensor = makePackedTensor<WrapperArgT<3, decltype(cuteDslKernelWrapper)>>(
++        params.kvCachePageList, {params.batchSize, 2, params.maxPagesPerSeq});
++    auto oTensor = makeBsndTensor<WrapperArgT<4, decltype(cuteDslKernelWrapper)>>(
++        params.oPtr, params.batchSize, params.seqLenQ, params.numQHeads, params.headDim);
++    auto cumSeqlenQ
++        = makeCuSeqLenTensor<WrapperArgT<5, decltype(cuteDslKernelWrapper)>>(params.cuQSeqLens, params.batchSize + 1);
++    auto cumSeqlenK
++        = makeCuSeqLenTensor<WrapperArgT<6, decltype(cuteDslKernelWrapper)>>(params.cuKVSeqLens, params.batchSize + 1);
++
++    // Rank-1 FP32 descriptor (data pointer + one dynamic extent), like the cumulative-length tensors.
++    using SinkTensorT = WrapperArgT<7, decltype(cuteDslKernelWrapper)>;
++    static_assert(kShapeRank<SinkTensorT> == 1, "The attention-sink descriptor must be rank 1.");
++    SinkTensorT sinkTensor{};
++    sinkTensor.data = const_cast<float*>(params.attentionSinks);
++    sinkTensor.dynamic_shapes[0] = params.numQHeads;
++
++    return cuteDslKernelWrapper(&module, &qTensor, &kvPoolTensor, &pageListTensor, &oTensor, &cumSeqlenQ, &cumSeqlenK,
++        &sinkTensor, params.windowSizeLeft, params.attentionScale, getDeviceMultiProcessorCount(), params.stream);
++}
++
+ //! Launch a packed-Q/O FMHA-v2 LLM variant directly against the Edge-LLM NHD paged KV pool.
+ template <auto cuteDslKernelWrapper, auto moduleLoader, auto moduleUnloader>
+ int32_t callFmhaV2PagedRagged(detail::LazyKernelModule<WrapperArgT<0, decltype(cuteDslKernelWrapper)>>& state,
+@@ -572,6 +726,164 @@ int32_t callFmhaV2Vit(detail::LazyKernelModule<WrapperArgT<0, decltype(cuteDslKe
+ 
+ } // namespace
+ 
++namespace
++{
++
++//! EDGELLM_FMHA_INT8_QK: causal D512 context attention with INT8 Q·Kᵀ (SageAttention-style).
++//! 1 = on, K straight from an INT8 KV cache where the caller gathers it; 2 = on, K always requantised (A/B).
++int32_t int8QKMode()
++{
++    static int32_t const mode = [] {
++        char const* v = std::getenv("EDGELLM_FMHA_INT8_QK");
++        return v == nullptr ? 0 : (std::strcmp(v, "1") == 0 ? 1 : (std::strcmp(v, "2") == 0 ? 2 : 0));
++    }();
++    return mode;
++}
++
++bool int8QKEnabled()
++{
++    return int8QKMode() != 0;
++}
++
++//! Device scratch for the INT8 Q/K copies and their scales; grows on demand, never shrinks.
++struct Int8QKScratch
++{
++    void* ptr{nullptr};
++    size_t bytes{0};
++};
++
++size_t alignUp(size_t n)
++{
++    return (n + 255) & ~size_t{255};
++}
++
++} // namespace
++
++int32_t CuteDslFMHAV2Runner::runD512Int8(void const* paramsPtr, void const* kInt8, float kScaleValue)
++{
++    auto const& params = *static_cast<FmhaV2LlmParams const*>(paramsPtr);
++    // Growing the scratch allocates, which is not allowed while a CUDA graph is being captured.
++    cudaStreamCaptureStatus captureStatus{};
++    if (cudaStreamIsCapturing(params.stream, &captureStatus) != cudaSuccess
++        || captureStatus != cudaStreamCaptureStatusNone)
++    {
++        return kINT8_QK_FALLBACK;
++    }
++    int32_t const numKTiles = (params.kvSeqLen + kernel::kINT8_QK_KEY_TILE - 1) / kernel::kINT8_QK_KEY_TILE;
++    size_t const qBytes = alignUp(static_cast<size_t>(params.batchSize) * params.seqLenQ * params.numQHeads * 512);
++    size_t const kBytes = kInt8 != nullptr
++        ? 0
++        : alignUp(static_cast<size_t>(params.batchSize) * params.kvSeqLen * params.numKVHeads * 512);
++    size_t const qsBytes = alignUp(static_cast<size_t>(params.batchSize) * params.numQHeads * params.seqLenQ * 4);
++    size_t const ksBytes = alignUp(static_cast<size_t>(params.batchSize) * params.numKVHeads * numKTiles * 4);
++    static Int8QKScratch scratch;
++    size_t const needed = qBytes + kBytes + qsBytes + ksBytes;
++    if (scratch.bytes < needed)
++    {
++        if (scratch.ptr != nullptr)
++        {
++            CUDA_CHECK(cudaFree(scratch.ptr));
++        }
++        CUDA_CHECK(cudaMalloc(&scratch.ptr, needed));
++        scratch.bytes = needed;
++    }
++    auto* base = static_cast<char*>(scratch.ptr);
++    auto* qI8 = reinterpret_cast<int8_t*>(base);
++    auto* kI8 = kInt8 != nullptr ? static_cast<int8_t*>(const_cast<void*>(kInt8))
++                                 : reinterpret_cast<int8_t*>(base + qBytes);
++    auto* qScale = reinterpret_cast<float*>(base + qBytes + kBytes);
++    auto* kScale = reinterpret_cast<float*>(base + qBytes + kBytes + qsBytes);
++
++    static bool logged = false;
++    if (!logged)
++    {
++        LOG_INFO("FMHA-v2: causal D512 context attention with INT8 Q·Kᵀ (EDGELLM_FMHA_INT8_QK=1)");
++        logged = true;
++    }
++    kernel::quantizeQPerRowInt8(static_cast<half const*>(params.qPtr), qI8, qScale, params.batchSize, params.seqLenQ,
++        params.numQHeads, 512, params.stream);
++    if (kInt8 != nullptr)
++    {
++        kernel::fillFloat(kScale, kScaleValue,
++            static_cast<int64_t>(params.batchSize) * params.numKVHeads * numKTiles, params.stream);
++    }
++    else
++    {
++        kernel::quantizeKPerTileInt8(static_cast<half const*>(params.kPtr), kI8, kScale, params.batchSize,
++            params.kvSeqLen, params.numKVHeads, 512, params.stream);
++    }
++
++    if (!detail::ensureModuleLoaded<fmha_v2_d512_i8_Kernel_Module_Load, fmha_v2_d512_i8_Kernel_Module_Unload>(
++            sLLM_d512I8, "fmha_v2_d512_i8", params.stream))
++    {
++        return -1;
++    }
++    using WrapperT = decltype(&cute_dsl_fmha_v2_d512_i8_wrapper);
++    // INT8 Q/K are passed as a 16-bit view with D = 256.
++    auto qTensor = makeBshTensor<WrapperArgT<1, WrapperT>>(
++        qI8, params.batchSize, params.seqLenQ, params.numQHeads, 256);
++    auto kTensor = makeBshTensor<WrapperArgT<2, WrapperT>>(
++        kI8, params.batchSize, params.kvSeqLen, params.numKVHeads, 256);
++    auto vTensor = makeBshTensor<WrapperArgT<3, WrapperT>>(
++        params.vPtr, params.batchSize, params.kvSeqLen, params.numKVHeads, 512);
++    auto oTensor = makeBshTensor<WrapperArgT<4, WrapperT>>(
++        params.oPtr, params.batchSize, params.seqLenQ, params.numQHeads, 512);
++    auto qScaleTensor = makeStridedTensor<WrapperArgT<5, WrapperT>>(qScale,
++        {params.batchSize, params.numQHeads, params.seqLenQ},
++        {static_cast<int64_t>(params.numQHeads) * params.seqLenQ, static_cast<int64_t>(params.seqLenQ)});
++    auto kScaleTensor = makeStridedTensor<WrapperArgT<6, WrapperT>>(kScale,
++        {params.batchSize, params.numKVHeads, numKTiles},
++        {static_cast<int64_t>(params.numKVHeads) * numKTiles, static_cast<int64_t>(numKTiles)});
++    auto cumSeqlenK
++        = makeCuSeqLenTensor<WrapperArgT<7, WrapperT>>(params.cuKVSeqLens, params.batchSize + 1);
++    return cute_dsl_fmha_v2_d512_i8_wrapper(&sLLM_d512I8.module, &qTensor, &kTensor, &vTensor, &oTensor, &qScaleTensor, &kScaleTensor,
++        &cumSeqlenK, params.windowSizeLeft, params.attentionScale, params.scaleQ, params.scaleK, params.scaleV,
++        params.invScaleO, getDeviceMultiProcessorCount(), params.stream);
++}
++
++bool CuteDslFMHAV2Runner::int8QKUsable(int32_t headDim, cudaStream_t stream)
++{
++    if (headDim != 512 || int8QKMode() != 1)
++    {
++        return false;
++    }
++    cudaStreamCaptureStatus captureStatus{};
++    return cudaStreamIsCapturing(stream, &captureStatus) == cudaSuccess
++        && captureStatus == cudaStreamCaptureStatusNone;
++}
++
++bool CuteDslFMHAV2Runner::runInt8KCache(void const* qPtr, void const* kInt8Ptr, float kScale, void const* vPtr,
++    void* oPtr, int32_t const* cuKVSeqLens, cudaStream_t stream, float attentionScale)
++{
++    validateAttentionScale(attentionScale);
++    check::check(mHeadDim == 512, "runInt8KCache: head dim must be 512");
++    FmhaV2LlmParams params{};
++    params.qPtr = qPtr;
++    params.kPtr = nullptr;
++    params.vPtr = vPtr;
++    params.oPtr = oPtr;
++    params.cuKVSeqLens = cuKVSeqLens;
++    params.batchSize = mBatchSize;
++    params.seqLenQ = mSeqLenQ;
++    params.kvSeqLen = mKVSeqLen;
++    params.numQHeads = mNumHeadsQ;
++    params.numKVHeads = mNumHeadsKV;
++    params.headDim = mHeadDim;
++    params.windowSizeLeft = 1 << 30;
++    params.attentionScale = attentionScale;
++    params.scaleQ = 1.0F;
++    params.scaleK = 1.0F;
++    params.scaleV = 1.0F;
++    params.invScaleO = 1.0F;
++    params.stream = stream;
++    int32_t const ret = runD512Int8(&params, kInt8Ptr, kScale);
++    if (ret != 0)
++    {
++        LOG_ERROR("FMHA-v2 INT8 Q·Kᵀ D512 kernel (K from INT8 cache) failed with error code: %d", ret);
++    }
++    return ret == 0;
++}
++
+ bool CuteDslFMHAV2Runner::run(void const* qPtr, void const* kPtr, void const* vPtr, void* oPtr,
+     int32_t const* cuKVSeqLens, cudaStream_t stream, float attentionScale, int32_t slidingWindowSize)
+ {
+@@ -633,6 +945,14 @@ bool CuteDslFMHAV2Runner::run(void const* qPtr, void const* kPtr, void const* vP
+                                      fmha_v2_d256_Kernel_Module_Unload>(sLLM_d256, "fmha_v2_d256", params);
+         break;
+     case 512:
++        if (!useSlidingWindow && int8QKEnabled())
++        {
++            ret = runD512Int8(&params);
++            if (ret != kINT8_QK_FALLBACK)
++            {
++                break;
++            }
++        }
+         ret = useSlidingWindow ? callFmhaV2Llm<cute_dsl_fmha_v2_d512_sw_wrapper, fmha_v2_d512_sw_Kernel_Module_Load,
+                                      fmha_v2_d512_sw_Kernel_Module_Unload>(sLLM_d512Sw, "fmha_v2_d512_sw", params)
+                                : callFmhaV2Llm<cute_dsl_fmha_v2_d512_wrapper, fmha_v2_d512_Kernel_Module_Load,
+@@ -649,9 +969,154 @@ bool CuteDslFMHAV2Runner::run(void const* qPtr, void const* kPtr, void const* vP
+     return ret == 0;
+ }
+ 
++bool CuteDslFMHAV2Runner::canImplementPagedInt8(int32_t headSize, int32_t smVersion, bool slidingWindow)
++{
++    // Head 256, full causal attention, Ampere GA10B / GA100 (the variant needs 147 KB of shared memory).
++    return headSize == 256 && !slidingWindow && (smVersion == 80 || smVersion == 87);
++}
++
++bool CuteDslFMHAV2Runner::runPagedInt8(void const* qPtr, void const* pagedKVPoolPtr, int32_t const* kvCachePageList,
++    void* oPtr, int32_t const* cuQSeqLens, int32_t const* cuKVSeqLens, int32_t numFlatPages, int32_t maxPagesPerSeq,
++    int32_t tokensPerPage, cudaStream_t stream, float attentionScale, float kScale, float vScale)
++{
++    check::check(qPtr != nullptr && pagedKVPoolPtr != nullptr && kvCachePageList != nullptr && oPtr != nullptr
++            && cuQSeqLens != nullptr && cuKVSeqLens != nullptr,
++        "FMHA-v2 INT8 paged FMHA requires non-null pointers.");
++    check::check(mHeadDim == 256, "FMHA-v2 INT8 paged FMHA is implemented for head_dim 256 only.");
++    check::check(mBatchSize > 0 && mSeqLenQ > 0 && mKVSeqLen > 0 && mNumHeadsQ > 0 && mNumHeadsKV > 0,
++        "FMHA-v2 INT8 paged FMHA requires positive tensor extents.");
++    check::check(mNumHeadsQ >= mNumHeadsKV && mNumHeadsQ % mNumHeadsKV == 0,
++        "FMHA-v2 INT8 paged FMHA requires Q heads to be divisible by KV heads.");
++    check::check(numFlatPages > 0 && numFlatPages % 2 == 0 && maxPagesPerSeq > 0,
++        "FMHA-v2 INT8 paged FMHA requires an even positive flattened page count and maxPagesPerSeq.");
++    check::check(tokensPerPage == 128, "FMHA-v2 INT8 paged FMHA requires tokensPerPage == 128.");
++    check::check(mKVSeqLen == maxPagesPerSeq * tokensPerPage,
++        "FMHA-v2 INT8 paged FMHA runner capacity must equal maxPagesPerSeq * tokensPerPage.");
++    check::check(std::isfinite(kScale) && kScale > 0.F && std::isfinite(vScale) && vScale > 0.F,
++        "FMHA-v2 INT8 paged FMHA requires finite positive K and V scales.");
++    validateAttentionScale(attentionScale);
++
++    LlmFmhaPagedParams params{};
++    params.qPtr = qPtr;
++    params.pagedKVPoolPtr = pagedKVPoolPtr;
++    params.kvCachePageList = kvCachePageList;
++    params.oPtr = oPtr;
++    params.cuQSeqLens = cuQSeqLens;
++    params.cuKVSeqLens = cuKVSeqLens;
++    params.batchSize = mBatchSize;
++    params.seqLenQ = mSeqLenQ;
++    params.numQHeads = mNumHeadsQ;
++    params.numKVHeads = mNumHeadsKV;
++    params.headDim = mHeadDim;
++    params.numPages = numFlatPages;
++    params.maxPagesPerSeq = maxPagesPerSeq;
++    params.tokensPerPage = tokensPerPage;
++    params.windowSizeLeft = 1 << 30;
++    params.attentionScale = attentionScale;
++    params.stream = stream;
++    int32_t const ret = callFmhaV2PagedInt8<cute_dsl_fmha_v2_d256_paged_i8_wrapper,
++        fmha_v2_d256_paged_i8_Kernel_Module_Load, fmha_v2_d256_paged_i8_Kernel_Module_Unload>(
++        sLLM_d256PagedI8, "fmha_v2_d256_paged_i8", params, kScale, vScale);
++    if (ret != 0)
++    {
++        LOG_ERROR("FMHA-v2 INT8 paged FMHA kernel failed with error code: %d", ret);
++    }
++    return ret == 0;
++}
++
++bool CuteDslFMHAV2Runner::int8QKPagedUsable(int32_t headSize, int32_t smVersion, cudaStream_t stream)
++{
++    if (headSize != 256 || !canImplementPagedInt8(headSize, smVersion, false) || int8QKMode() != 1)
++    {
++        return false;
++    }
++    cudaStreamCaptureStatus captureStatus{};
++    return cudaStreamIsCapturing(stream, &captureStatus) == cudaSuccess
++        && captureStatus == cudaStreamCaptureStatusNone;
++}
++
++bool CuteDslFMHAV2Runner::runPagedInt8QK(void const* qPtr, void const* pagedKVPoolPtr,
++    int32_t const* kvCachePageList, void* oPtr, int32_t const* cuQSeqLens, int32_t const* cuKVSeqLens,
++    int32_t numFlatPages, int32_t maxPagesPerSeq, int32_t tokensPerPage, cudaStream_t stream, float attentionScale,
++    float kScale, float vScale)
++{
++    check::check(qPtr != nullptr && pagedKVPoolPtr != nullptr && kvCachePageList != nullptr && oPtr != nullptr
++            && cuQSeqLens != nullptr && cuKVSeqLens != nullptr,
++        "FMHA-v2 INT8-QK paged FMHA requires non-null pointers.");
++    check::check(mHeadDim == 256, "FMHA-v2 INT8-QK paged FMHA is implemented for head_dim 256 only.");
++    check::check(mBatchSize > 0 && mSeqLenQ > 0 && mKVSeqLen > 0 && mNumHeadsQ > 0 && mNumHeadsKV > 0,
++        "FMHA-v2 INT8-QK paged FMHA requires positive tensor extents.");
++    check::check(mNumHeadsQ >= mNumHeadsKV && mNumHeadsQ % mNumHeadsKV == 0,
++        "FMHA-v2 INT8-QK paged FMHA requires Q heads to be divisible by KV heads.");
++    check::check(numFlatPages > 0 && numFlatPages % 2 == 0 && maxPagesPerSeq > 0,
++        "FMHA-v2 INT8-QK paged FMHA requires an even positive flattened page count and maxPagesPerSeq.");
++    check::check(tokensPerPage == 128, "FMHA-v2 INT8-QK paged FMHA requires tokensPerPage == 128.");
++    check::check(mKVSeqLen == maxPagesPerSeq * tokensPerPage,
++        "FMHA-v2 INT8-QK paged FMHA runner capacity must equal maxPagesPerSeq * tokensPerPage.");
++    check::check(std::isfinite(kScale) && kScale > 0.F && std::isfinite(vScale) && vScale > 0.F,
++        "FMHA-v2 INT8-QK paged FMHA requires finite positive K and V scales.");
++    validateAttentionScale(attentionScale);
++    // Growing the scratch allocates, which is not allowed while a CUDA graph is being captured.
++    cudaStreamCaptureStatus captureStatus{};
++    check::check(cudaStreamIsCapturing(stream, &captureStatus) == cudaSuccess
++            && captureStatus == cudaStreamCaptureStatusNone,
++        "FMHA-v2 INT8-QK paged FMHA cannot run during CUDA graph capture (check int8QKPagedUsable first).");
++
++    size_t const qBytes = alignUp(static_cast<size_t>(mBatchSize) * mSeqLenQ * mNumHeadsQ * mHeadDim);
++    size_t const qsBytes = alignUp(static_cast<size_t>(mBatchSize) * mNumHeadsQ * mSeqLenQ * sizeof(float));
++    static Int8QKScratch scratch;
++    if (scratch.bytes < qBytes + qsBytes)
++    {
++        if (scratch.ptr != nullptr)
++        {
++            CUDA_CHECK(cudaFree(scratch.ptr));
++        }
++        CUDA_CHECK(cudaMalloc(&scratch.ptr, qBytes + qsBytes));
++        scratch.bytes = qBytes + qsBytes;
++    }
++    auto* qI8 = static_cast<int8_t*>(scratch.ptr);
++    auto* qScale = reinterpret_cast<float*>(static_cast<char*>(scratch.ptr) + qBytes);
++    static bool logged = false;
++    if (!logged)
++    {
++        LOG_INFO("FMHA-v2: paged INT8 prefill with INT8 Q.K^T (EDGELLM_FMHA_INT8_QK=1, head dim 256)");
++        logged = true;
++    }
++    kernel::quantizeQPerRowInt8(
++        static_cast<half const*>(qPtr), qI8, qScale, mBatchSize, mSeqLenQ, mNumHeadsQ, mHeadDim, stream);
++
++    LlmFmhaPagedParams params{};
++    params.qPtr = qPtr;
++    params.pagedKVPoolPtr = pagedKVPoolPtr;
++    params.kvCachePageList = kvCachePageList;
++    params.oPtr = oPtr;
++    params.cuQSeqLens = cuQSeqLens;
++    params.cuKVSeqLens = cuKVSeqLens;
++    params.batchSize = mBatchSize;
++    params.seqLenQ = mSeqLenQ;
++    params.numQHeads = mNumHeadsQ;
++    params.numKVHeads = mNumHeadsKV;
++    params.headDim = mHeadDim;
++    params.numPages = numFlatPages;
++    params.maxPagesPerSeq = maxPagesPerSeq;
++    params.tokensPerPage = tokensPerPage;
++    params.windowSizeLeft = 1 << 30;
++    params.attentionScale = attentionScale;
++    params.stream = stream;
++    int32_t const ret = callFmhaV2PagedInt8Qk<cute_dsl_fmha_v2_d256_paged_i8qk_wrapper,
++        fmha_v2_d256_paged_i8qk_Kernel_Module_Load, fmha_v2_d256_paged_i8qk_Kernel_Module_Unload>(
++        sLLM_d256PagedI8Qk, "fmha_v2_d256_paged_i8qk", params, qI8, qScale, kScale, vScale);
++    if (ret != 0)
++    {
++        LOG_ERROR("FMHA-v2 INT8-QK paged FMHA kernel failed with error code: %d", ret);
++    }
++    return ret == 0;
++}
++
+ bool CuteDslFMHAV2Runner::runPaged(void const* qPtr, void const* pagedKVPoolPtr, int32_t const* kvCachePageList,
+     void* oPtr, int32_t const* cuQSeqLens, int32_t const* cuKVSeqLens, int32_t numFlatPages, int32_t maxPagesPerSeq,
+-    int32_t tokensPerPage, cudaStream_t stream, float attentionScale, int32_t slidingWindowSize)
++    int32_t tokensPerPage, cudaStream_t stream, float attentionScale, int32_t slidingWindowSize,
++    float const* attentionSinks)
+ {
+     check::check(qPtr != nullptr, "FMHA-v2 native paged FMHA qPtr must not be null.");
+     check::check(pagedKVPoolPtr != nullptr, "FMHA-v2 native paged FMHA KV pool must not be null.");
+@@ -692,10 +1157,32 @@ bool CuteDslFMHAV2Runner::runPaged(void const* qPtr, void const* pagedKVPoolPtr,
+     params.tokensPerPage = tokensPerPage;
+     params.windowSizeLeft = useSlidingWindow ? slidingWindowSize : kNO_LIMIT;
+     params.attentionScale = attentionScale;
++    params.attentionSinks = attentionSinks;
+     params.stream = stream;
+ 
+     int32_t ret = -1;
+ 
++    if (attentionSinks != nullptr)
++    {
++        if (mHeadDim != 128)
++        {
++            LOG_ERROR("FMHA-v2 native paged FMHA with attention sinks: unsupported head_dim=%d.", mHeadDim);
++            return false;
++        }
++        ret = useSlidingWindow
++            ? callFmhaV2PagedSink<cute_dsl_fmha_v2_d128_sw_sink_paged_wrapper,
++                  fmha_v2_d128_sw_sink_paged_Kernel_Module_Load, fmha_v2_d128_sw_sink_paged_Kernel_Module_Unload>(
++                  sLLM_d128SwSinkPaged, "fmha_v2_d128_sw_sink_paged", params)
++            : callFmhaV2PagedSink<cute_dsl_fmha_v2_d128_sink_paged_wrapper, fmha_v2_d128_sink_paged_Kernel_Module_Load,
++                  fmha_v2_d128_sink_paged_Kernel_Module_Unload>(sLLM_d128SinkPaged, "fmha_v2_d128_sink_paged", params);
++        if (ret != 0)
++        {
++            LOG_ERROR("FMHA-v2 native paged FMHA kernel with attention sinks (d=%d, sw=%s) failed with error code: %d",
++                mHeadDim, useSlidingWindow ? "true" : "false", ret);
++        }
++        return ret == 0;
++    }
++
+     switch (mHeadDim)
+     {
+     case 64:
+@@ -1041,6 +1528,12 @@ bool CuteDslFMHAV2Runner::canImplementPaged(
+     return false;
+ }
+ 
++bool CuteDslFMHAV2Runner::canImplementPagedSink(
++    int32_t, int32_t, int32_t, int32_t, nvinfer1::DataType, CuteDslFMHAV2MaskType)
++{
++    return false;
++}
++
+ bool CuteDslFMHAV2Runner::canImplementPagedRagged(
+     int32_t, int32_t, int32_t, int32_t, nvinfer1::DataType, CuteDslFMHAV2MaskType)
+ {
+@@ -1057,7 +1550,7 @@ bool CuteDslFMHAV2Runner::preflightLlm(cudaStream_t, int32_t)
+     return false;
+ }
+ 
+-bool CuteDslFMHAV2Runner::preflightPaged(cudaStream_t, int32_t)
++bool CuteDslFMHAV2Runner::preflightPaged(cudaStream_t, int32_t, bool)
+ {
+     return false;
+ }
+@@ -1089,7 +1582,29 @@ bool CuteDslFMHAV2Runner::run(
+ }
+ 
+ bool CuteDslFMHAV2Runner::runPaged(void const*, void const*, int32_t const*, void*, int32_t const*, int32_t const*,
+-    int32_t, int32_t, int32_t, cudaStream_t, float, int32_t)
++    int32_t, int32_t, int32_t, cudaStream_t, float, int32_t, float const*)
++{
++    return false;
++}
++
++bool CuteDslFMHAV2Runner::canImplementPagedInt8(int32_t, int32_t, bool)
++{
++    return false;
++}
++
++bool CuteDslFMHAV2Runner::int8QKPagedUsable(int32_t, int32_t, cudaStream_t)
++{
++    return false;
++}
++
++bool CuteDslFMHAV2Runner::runPagedInt8QK(void const*, void const*, int32_t const*, void*, int32_t const*,
++    int32_t const*, int32_t, int32_t, int32_t, cudaStream_t, float, float, float)
++{
++    return false;
++}
++
++bool CuteDslFMHAV2Runner::runPagedInt8(void const*, void const*, int32_t const*, void*, int32_t const*,
++    int32_t const*, int32_t, int32_t, int32_t, cudaStream_t, float, float, float)
+ {
+     return false;
+ }

@@ -1,0 +1,29 @@
+diff --git a/cpp/runtime/contextCacheRequest.cpp b/cpp/runtime/contextCacheRequest.cpp
+index 61acda5..80f2c1f 100644
+--- a/cpp/runtime/contextCacheRequest.cpp
++++ b/cpp/runtime/contextCacheRequest.cpp
+@@ -310,6 +310,12 @@ bool ContextCacheRequest::finalizeSequenceAdmission(
+         "sequence-admission finalization");
+ }
+ 
++bool ContextCacheRequest::publishHybridEndpoint(int32_t slot, int32_t residentStateLength)
++{
++    return contextCacheOperationSucceeded(
++        mCoordinator.publishHybridEndpoint(mRequest, slot, residentStateLength), "hybrid endpoint publication");
++}
++
+ bool ContextCacheRequest::publishHybridMtpEndpoint(
+     int32_t slot, int32_t residentStateLength, Tensor const& baseHiddenStates, int32_t boundaryHiddenRow)
+ {
+@@ -318,6 +324,11 @@ bool ContextCacheRequest::publishHybridMtpEndpoint(
+         "Hybrid+MTP endpoint publication");
+ }
+ 
++int32_t ContextCacheRequest::hybridSharedPrefixLength(int32_t slot)
++{
++    return mCoordinator.hybridSharedPrefixLength(mRequest, slot);
++}
++
+ bool ContextCacheRequest::restoreHybridMtpBoundaryHidden(int32_t slot, Tensor& baseHiddenStates, int32_t destinationRow)
+ {
+     return contextCacheOperationSucceeded(

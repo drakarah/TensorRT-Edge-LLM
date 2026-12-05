@@ -42,37 +42,24 @@ depths rather than improving indefinitely.
 
 ## Usage
 
-Speculation is off by default. Enable it by passing a verify window:
+Speculation is off by default. Enable it by passing a verify window to
+`multistage_inference`, which runs Qwen3-Omni and Qwen3-TTS speech from the
+`multistage_config.json` graph in `$ENG`; see
+[Multi-Stage Graph](../../developer_guide/software-design/multi-stage-graph.md):
 
 ```bash
-# Qwen3-Omni
-./build/examples/llm/llm_inference \
-    --engineDir $ENG/thinker \
-    --multimodalEngineDir $ENG/multimodal \
-    --enableAudioOutput \
-    --talkerEngineDir $ENG/talker \
-    --code2wavEngineDir $ENG/multimodal/code2wav \
-    --inputFile $WORKSPACE_DIR/input.json \
-    --outputFile $WORKSPACE_DIR/output.json \
-    --outputAudioDir $WORKSPACE_DIR/audio \
-    --cpSpecVerifySize 3
-
-# Standalone Qwen3-TTS
-./build/examples/omni/qwen3_tts_inference \
-    --talkerEngineDir $ENG/talker \
-    --code2wavEngineDir $ENG/code2wav \
-    --tokenizerDir $ENG/talker \
-    --inputFile $WORKSPACE_DIR/input.json \
-    --outputFile $WORKSPACE_DIR/output.json \
-    --outputAudioDir $WORKSPACE_DIR/audio \
-    --cpSpecVerifySize 3
+./build/bin/multistage_inference --config $ENG \
+    --input-file $WORKSPACE_DIR/input.json \
+    --output-file $WORKSPACE_DIR/output.json \
+    --output-audio-dir $WORKSPACE_DIR/audio \
+    --cp-spec-verify-size 3
 ```
 
 ### Options
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--cpSpecVerifySize N` | `0` (off) | Verify window: one committed RVQ depth plus `N-1` drafted depths. Valid range 2-8; `1` is rejected because it leaves no draft slot. |
+| `--cp-spec-verify-size N` | `0` (off) | Verify window: one committed RVQ depth plus `N-1` drafted depths. Valid range 2-8; `1` is rejected because it leaves no draft slot. |
 
 Acceptance saturates once the window passes four depths, so the useful settings are the narrow
 ones — a wider window spends verification time without returning more codes.
@@ -128,7 +115,9 @@ exactly; DSpark remains the fallback above the small-vocabulary bound.
 - **Automatic fallback.** The runtime disables speculation, with a warning, when the codebook is
   larger than the small-vocabulary kernels support, when the CodePredictor engine predates the
   widened generation profile, or when the model has fewer than two RVQ depths. An engine built
-  before this feature therefore keeps working, autoregressively.
+  before this feature therefore keeps working, autoregressively. The runtime also disables it
+  when the engine's KV cache cannot hold a full verify window after a frame's last code, which a
+  row that has finished its frame still verifies while the others catch up.
 
 ## See also
 

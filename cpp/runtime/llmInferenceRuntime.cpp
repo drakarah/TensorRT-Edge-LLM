@@ -21,7 +21,7 @@
 #include "common/logger.h"
 #include "runtime/llmRankRuntime.h"
 #include "runtime/multiDevice/runtimeCoordinator.h"
-#include "runtime/runtimeStepper.h"
+#include "runtime/runtimeSession.h"
 
 #include <exception>
 #include <utility>
@@ -31,81 +31,75 @@ namespace trt_edgellm
 namespace rt
 {
 
+namespace
+{
+RuntimeResources singleDeviceResources(cudaStream_t stream)
+{
+    RuntimeResources resources{};
+    resources.localRanks = {0};
+    resources.localStreams = {stream};
+    resources.ownsLocalStreams = false;
+    return resources;
+}
+} // namespace
+
+LLMInferenceRuntime::LLMInferenceRuntime(DeploymentOptions options, cudaStream_t stream)
+{
+    auto artifacts = std::make_unique<ModelArtifacts>(ModelArtifacts::loadFromEngineDir(options.engineDir,
+        options.draftingConfig, options.checkpointDir, options.draftCheckpointDir, options.contextCacheConfig.enabled,
+        stream, options.runtimeCachePath, options.offloadEmbedding, {}, options.requiresSeatedAdmission));
+    initializeCoordinator(std::move(options), singleDeviceResources(stream), std::move(artifacts));
+}
+
+LLMInferenceRuntime::LLMInferenceRuntime(DeploymentOptions options, RuntimeResources resources)
+{
+    initializeCoordinator(std::move(options), std::move(resources));
+}
+
+LLMInferenceRuntime::LLMInferenceRuntime(ModelArtifacts&& artifacts, DeploymentOptions options, cudaStream_t stream)
+{
+    artifacts.validateDeploymentOptions(options);
+    options.draftingConfig = artifacts.deployment.draftingConfig();
+    initializeCoordinator(
+        std::move(options), singleDeviceResources(stream), std::make_unique<ModelArtifacts>(std::move(artifacts)));
+}
+
 LLMInferenceRuntime::LLMInferenceRuntime(std::string const& engineDir, std::string const& multimodalEngineDir,
     std::unordered_map<std::string, std::string> const& loraWeightsMap, SpecDecodeDraftingConfig const& draftingConfig,
     cudaStream_t stream, ContextCacheConfig const& contextCacheConfig, std::string const& checkpointDir,
-    std::string const& draftCheckpointDir)
+    std::string const& draftCheckpointDir, std::optional<std::filesystem::path> const& runtimeCachePath,
+    PleRuntimeConfig const& pleConfig)
+    : LLMInferenceRuntime(DeploymentOptions{engineDir, multimodalEngineDir, loraWeightsMap, draftingConfig,
+                              contextCacheConfig, pleConfig, checkpointDir, draftCheckpointDir, {}, runtimeCachePath},
+          stream)
 {
-    ParallelExecutionConfig config{};
-    config.localRanks = {0};
-    config.localStreams = {stream};
-    config.ownsLocalStreams = false;
-    config.draftingConfig = draftingConfig;
-    config.contextCacheConfig = contextCacheConfig;
-    config.checkpointDir = checkpointDir;
-    config.draftCheckpointDir = draftCheckpointDir;
-    auto artifacts = std::make_unique<ModelArtifacts>(ModelArtifacts::loadFromEngineDir(
-        engineDir, draftingConfig, checkpointDir, draftCheckpointDir, contextCacheConfig.enabled, stream));
-    initializeCoordinator(engineDir, multimodalEngineDir, loraWeightsMap, std::move(config), std::move(artifacts));
 }
 
 LLMInferenceRuntime::LLMInferenceRuntime(std::string const& engineDir, std::string const& multimodalEngineDir,
     std::unordered_map<std::string, std::string> const& loraWeightsMap, cudaStream_t stream,
-    ContextCacheConfig const& contextCacheConfig, std::string const& checkpointDir)
+    ContextCacheConfig const& contextCacheConfig, std::string const& checkpointDir,
+    std::optional<std::filesystem::path> const& runtimeCachePath, PleRuntimeConfig const& pleConfig)
+    : LLMInferenceRuntime(DeploymentOptions{engineDir, multimodalEngineDir, loraWeightsMap, std::nullopt,
+                              contextCacheConfig, pleConfig, checkpointDir, {}, {}, runtimeCachePath},
+          stream)
 {
-    ParallelExecutionConfig config{};
-    config.localRanks = {0};
-    config.localStreams = {stream};
-    config.ownsLocalStreams = false;
-    config.contextCacheConfig = contextCacheConfig;
-    config.checkpointDir = checkpointDir;
-    auto artifacts = std::make_unique<ModelArtifacts>(ModelArtifacts::loadFromEngineDir(
-        engineDir, std::nullopt, checkpointDir, "", contextCacheConfig.enabled, stream));
-    initializeCoordinator(engineDir, multimodalEngineDir, loraWeightsMap, std::move(config), std::move(artifacts));
-}
-
-LLMInferenceRuntime::LLMInferenceRuntime(std::string const& engineDir, std::string const& multimodalEngineDir,
-    std::unordered_map<std::string, std::string> const& loraWeightsMap, ParallelExecutionConfig config)
-{
-    initializeCoordinator(engineDir, multimodalEngineDir, loraWeightsMap, std::move(config));
 }
 
 LLMInferenceRuntime::LLMInferenceRuntime(ModelArtifacts&& artifacts, std::string const& engineDir,
     std::string const& multimodalEngineDir, std::unordered_map<std::string, std::string> const& loraWeightsMap,
     std::optional<SpecDecodeDraftingConfig> const& draftingConfig, cudaStream_t stream,
     ContextCacheConfig const& contextCacheConfig)
+    : LLMInferenceRuntime(std::move(artifacts),
+          DeploymentOptions{engineDir, multimodalEngineDir, loraWeightsMap, draftingConfig, contextCacheConfig}, stream)
 {
-    ParallelExecutionConfig config{};
-    config.localRanks = {0};
-    config.localStreams = {stream};
-    config.ownsLocalStreams = false;
-    config.draftingConfig = draftingConfig;
-    config.contextCacheConfig = contextCacheConfig;
-    initializeCoordinator(engineDir, multimodalEngineDir, loraWeightsMap, std::move(config),
-        std::make_unique<ModelArtifacts>(std::move(artifacts)));
 }
 
 LLMInferenceRuntime::~LLMInferenceRuntime() noexcept = default;
 
-void LLMInferenceRuntime::initializeCoordinator(std::string const& engineDir, std::string const& multimodalEngineDir,
-    std::unordered_map<std::string, std::string> const& loraWeightsMap, ParallelExecutionConfig config,
-    std::unique_ptr<ModelArtifacts> modelArtifacts)
+void LLMInferenceRuntime::initializeCoordinator(
+    DeploymentOptions options, RuntimeResources resources, std::unique_ptr<ModelArtifacts> modelArtifacts)
 {
-    RuntimeCoordinator::Config coordinatorConfig{};
-    coordinatorConfig.engineDir = engineDir;
-    coordinatorConfig.multimodalEngineDir = multimodalEngineDir;
-    coordinatorConfig.loraWeightsMap = loraWeightsMap;
-    coordinatorConfig.parallelConfig = config.parallelConfig;
-    coordinatorConfig.draftingConfig = config.draftingConfig;
-    coordinatorConfig.contextCacheConfig = config.contextCacheConfig;
-    coordinatorConfig.checkpointDir = std::move(config.checkpointDir);
-    coordinatorConfig.draftCheckpointDir = std::move(config.draftCheckpointDir);
-    coordinatorConfig.localRanks = std::move(config.localRanks);
-    coordinatorConfig.localRankDevices = std::move(config.localRankDevices);
-    coordinatorConfig.localStreams = std::move(config.localStreams);
-    coordinatorConfig.ownsLocalStreams = config.ownsLocalStreams;
-    coordinatorConfig.backendHandles = std::move(config.backendHandles);
-    coordinatorConfig.modelArtifacts = std::move(modelArtifacts);
+    RuntimeCoordinator::Config coordinatorConfig{std::move(options), std::move(resources), std::move(modelArtifacts)};
     mCoordinator = std::make_unique<RuntimeCoordinator>(std::move(coordinatorConfig));
 }
 
@@ -142,23 +136,22 @@ bool LLMInferenceRuntime::captureDecodingCUDAGraph(cudaStream_t stream)
     }
 }
 
-bool LLMInferenceRuntime::supportsBoundaryScheduling() const noexcept
-{
-    return mCoordinator != nullptr && mCoordinator->supportsBoundaryScheduling();
-}
-
 int32_t LLMInferenceRuntime::worldSize() const noexcept
 {
     return mCoordinator != nullptr ? mCoordinator->worldSize() : 1;
 }
 
 bool LLMInferenceRuntime::handleRequest(LLMGenerationRequest const& request, LLMGenerationResponse& response,
-    cudaStream_t stream, bool outputThinkerEmbeddings, GenerationBoundaryHook const& boundaryHook)
+    cudaStream_t stream, bool outputThinkerEmbeddings)
 {
     ELLM_CHECK(mCoordinator != nullptr, "Runtime coordinator is not initialized.");
     bool const dispatched
-        = mCoordinator->dispatchRequest(request, getProfilingEnabled(), outputThinkerEmbeddings, stream, boundaryHook);
+        = mCoordinator->dispatchRequest(request, getProfilingEnabled(), outputThinkerEmbeddings, stream);
     bool const succeeded = dispatched && mCoordinator->localRanksSucceeded();
+    if (mCoordinator->ownsGlobalRank(0))
+    {
+        rootRuntime().selectProfilingTimer();
+    }
     response = LLMGenerationResponse{};
     if (mCoordinator->ownsGlobalRank(0))
     {
@@ -172,25 +165,21 @@ bool LLMInferenceRuntime::supportsSteppedExecution() const noexcept
     return mCoordinator != nullptr && mCoordinator->supportsSteppedExecution();
 }
 
-std::unique_ptr<SteppedExecution> LLMInferenceRuntime::beginStepped(
-    LLMGenerationRequest const& request, RequestId requestId, cudaStream_t stream)
+std::string LLMInferenceRuntime::unavailableReason() const
+{
+    return mCoordinator->unavailableReason();
+}
+
+std::unique_ptr<RuntimeSession> LLMInferenceRuntime::openSession(cudaStream_t stream, SessionOptions options)
 {
     ELLM_CHECK(mCoordinator != nullptr, "Runtime coordinator is not initialized.");
-    ELLM_CHECK(requestId != 0, "Stepped execution requires a nonzero request ID.");
-    return mCoordinator->beginStepped(request, requestId, getProfilingEnabled(), stream);
+    return mCoordinator->openSession(getProfilingEnabled(), stream, options);
 }
 
 std::vector<int32_t> LLMInferenceRuntime::countPromptTokens(LLMGenerationRequest const& request) const
 {
     ELLM_CHECK(mCoordinator != nullptr, "Runtime coordinator is not initialized.");
     return mCoordinator->countPromptTokens(request);
-}
-
-bool LLMInferenceRuntime::genAndSaveSystemPromptKVCache(
-    std::string const& prompt, std::string const& loraWeightsName, cudaStream_t stream)
-{
-    ELLM_CHECK(mCoordinator != nullptr, "Runtime coordinator is not initialized.");
-    return mCoordinator->genAndSaveSystemPromptKVCache(prompt, loraWeightsName, stream);
 }
 
 void LLMInferenceRuntime::setActionNoiseSeed(int32_t seed)
@@ -222,6 +211,11 @@ char const* LLMInferenceRuntime::getSpeculativeDecodingStrategyName() const
     return rootRuntime().getSpeculativeDecodingStrategyName();
 }
 
+char const* LLMInferenceRuntime::getDefaultDecodingStrategyName() const
+{
+    return rootRuntime().getDefaultDecodingStrategyName();
+}
+
 metrics::LLMGenerationMetrics const& LLMInferenceRuntime::getGenerationMetrics() const
 {
     return rootRuntime().getGenerationMetrics();
@@ -242,9 +236,14 @@ metrics::MultimodalMetrics LLMInferenceRuntime::getMultimodalMetrics() const
     return rootRuntime().getMultimodalMetrics();
 }
 
-rt::Tensor const& LLMInferenceRuntime::getEmbeddingTable() const
+int32_t LLMInferenceRuntime::getBaseModelHiddenSize() const
 {
-    return rootRuntime().getEmbeddingTable();
+    return rootRuntime().getBaseModelHiddenSize();
+}
+
+int32_t LLMInferenceRuntime::getBaseModelMaxInputLength() const
+{
+    return rootRuntime().getBaseModelMaxInputLength();
 }
 
 rt::Tensor const* LLMInferenceRuntime::getBaseModelHiddenStates(int32_t layerIdx) const
@@ -265,6 +264,16 @@ std::vector<std::vector<int32_t>> const& LLMInferenceRuntime::getBaseModelInputT
 bool LLMInferenceRuntime::hasDraftModel() const
 {
     return rootRuntime().hasDraftModel();
+}
+
+bool LLMInferenceRuntime::requiresUniformSampling(LLMGenerationRequest const& request) const
+{
+    return rootRuntime().requiresUniformSampling(request);
+}
+
+bool LLMInferenceRuntime::baseEngineWritesAcceptHidden() const
+{
+    return rootRuntime().baseEngineWritesAcceptHidden();
 }
 
 bool LLMInferenceRuntime::supportsSeatedAdmission() const

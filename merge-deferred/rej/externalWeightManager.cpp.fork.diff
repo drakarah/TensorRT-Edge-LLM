@@ -1,0 +1,211 @@
+diff --git a/cpp/runtime/state/externalWeightManager.cpp b/cpp/runtime/state/externalWeightManager.cpp
+index e0ae56b..428f4b6 100644
+--- a/cpp/runtime/state/externalWeightManager.cpp
++++ b/cpp/runtime/state/externalWeightManager.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include "runtime/state/externalWeightManager.h"
+ 
++#include "common/hostMemoryAccounting.h"
+ #include "common/checkMacros.h"
+ #include "common/logger.h"
+ #include "common/safetensorsUtils.h"
+@@ -371,8 +372,16 @@ std::vector<CheckpointReader::TensorLocation> checkpointLocations(Json const& bi
+     return result;
+ }
+ 
++//! EDGELLM_HOST_EXTERNAL_WEIGHTS=<substring>: sidecar files whose name contains the substring stay in pinned host memory
++//! and the engine reads them over PCIe (UVA), so a model whose expert weights exceed the device memory still loads.
++bool keepSidecarOnHost(std::string const& file)
++{
++    char const* pattern = std::getenv("EDGELLM_HOST_EXTERNAL_WEIGHTS");
++    return pattern != nullptr && *pattern != '\0' && file.find(pattern) != std::string::npos;
++}
++
+ void loadSidecars(std::filesystem::path const& engineDir, std::filesystem::path const& configPath, Json const& config,
+-    std::vector<Tensor>& weights, cudaStream_t stream)
++    std::vector<Tensor>& weights, std::vector<Tensor>& hostWeights, cudaStream_t stream)
+ {
+     Json const files = config.value("external_weight_files", Json::array());
+     ELLM_CHECK(files.is_array(), "external_weight_files must be an array in " + configPath.string());
+@@ -383,8 +392,23 @@ void loadSidecars(std::filesystem::path const& engineDir, std::filesystem::path
+             "Malformed external weight entry in " + configPath.string());
+         std::filesystem::path const path = engineDir / entry["file"].get<std::string>();
+         std::vector<Tensor> loaded;
+-        ELLM_CHECK(
+-            safetensors::loadSafetensors(path, loaded, stream), "Failed to load external weights: " + path.string());
++        bool const onHost = keepSidecarOnHost(entry["file"].get<std::string>());
++        ELLM_CHECK(safetensors::loadSafetensors(path, loaded, stream, onHost ? DeviceType::kCPU : DeviceType::kGPU),
++            "Failed to load external weights: " + path.string());
++        if (onHost)
++        {
++            LOG_INFO("External weights %s stay in pinned host memory (EDGELLM_HOST_EXTERNAL_WEIGHTS)", path.c_str());
++            std::vector<Tensor> views;
++            views.reserve(loaded.size());
++            for (Tensor& tensor : loaded)
++            {
++                HostMemoryAccounting::add(HostMemoryCategory::kExpertWeights, tensor.getMemoryCapacity());
++                views.emplace_back(tensor.rawPointer(), tensor.getShape(), DeviceType::kGPU, tensor.getDataType(),
++                    tensor.getName());
++                hostWeights.push_back(std::move(tensor));
++            }
++            loaded = std::move(views);
++        }
+ 
+         if (entry.contains("tensors"))
+         {
+@@ -437,6 +461,8 @@ ExternalWeightManager& ExternalWeightManager::operator=(ExternalWeightManager&&
+     releasePluginResources();
+     mWeightStorage = std::move(other.mWeightStorage);
+     mWeights = std::move(other.mWeights);
++    mBindingContracts = std::move(other.mBindingContracts);
++    mHostWeights = std::move(other.mHostWeights);
+     mPluginResourceTensors = std::move(other.mPluginResourceTensors);
+     mPluginResourceRegistrations = std::move(other.mPluginResourceRegistrations);
+     mEmbedding = std::move(other.mEmbedding);
+@@ -468,7 +494,8 @@ void ExternalWeightManager::releasePluginResources() noexcept
+ 
+ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::filesystem::path const& configPath,
+     cudaStream_t stream, std::filesystem::path const& componentCheckpointDir,
+-    std::filesystem::path const& targetCheckpointDir, std::optional<int32_t> tpRank, std::optional<int32_t> tpSize)
++    std::filesystem::path const& targetCheckpointDir, std::optional<int32_t> tpRank, std::optional<int32_t> tpSize,
++    ExternalWeightManager const* sharedWeightsFrom)
+ {
+     NVTX_SCOPED_RANGE(nvtx_model_weight_preparation, "MODEL_WEIGHT_PREPARATION", nvtx_colors::YELLOW);
+     ELLM_CHECK(!mLoaded, "ExternalWeightManager::load called more than once");
+@@ -510,10 +537,11 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
+     std::chrono::milliseconds transformTime{0};
+     size_t weightArenaBytes = 0;
+     size_t aliasedWeightBytes = 0;
++    size_t sharedWeightBytes = 0;
+     size_t peakRegisteredSourceBytes = 0;
+     if (bindings.empty())
+     {
+-        loadSidecars(engineDir, configPath, config, mWeights, stream);
++        loadSidecars(engineDir, configPath, config, mWeights, mHostWeights, stream);
+         CUDA_CHECK(cudaStreamSynchronize(stream));
+     }
+     else
+@@ -616,6 +644,7 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
+             nvinfer1::DataType dtype{nvinfer1::DataType::kFLOAT};
+             size_t offset{0};
+             bool materialize{true};
++            void* shared{nullptr}; //!< Address of an identical tensor another engine's manager already holds.
+         };
+         std::vector<BindingLayout> layouts(bindings.size());
+         std::unordered_map<std::string, size_t> bindingIndices;
+@@ -636,6 +665,23 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
+                 = safetensors::dataTypeFromString(binding["dtype"].get_ref<std::string const&>());
+             layouts[bindingIndex].shape = shape;
+             layouts[bindingIndex].dtype = dtype;
++
++            Json contract = binding;
++            contract.erase("checkpoint_source");
++            std::string const contractText = contract.dump();
++            if (sharedWeightsFrom != nullptr && binding.value("checkpoint_source", "component") == "target"
++                && !binding.contains(kStorageAliasField) && !isPluginResourceBinding(binding)
++                && !isEmbeddingBinding(binding) && !isPleEmbeddingBinding(binding))
++            {
++                Tensor const* const peer = sharedWeightsFrom->findSharedWeight(name, contractText);
++                if (peer != nullptr && peer->getShape() == shape && peer->getDataType() == dtype)
++                {
++                    layouts[bindingIndex].shared = const_cast<void*>(peer->rawPointer());
++                    layouts[bindingIndex].materialize = false;
++                    sharedWeightBytes += static_cast<size_t>(shape.volume()) * utils::getTypeSize(dtype);
++                }
++            }
++            mBindingContracts[name] = contractText;
+         }
+         bool const hasPackedNvfp4Weights = std::any_of(bindings.begin(), bindings.end(),
+             [](Json const& binding) { return !binding.contains(kStorageAliasField) && isPackedNvfp4Binding(binding); });
+@@ -643,7 +689,8 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
+             for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+             {
+                 Json const& binding = bindings[bindingIndex];
+-                if (binding.contains(kStorageAliasField) || isPackedNvfp4Binding(binding) != packedNvfp4)
++                if (binding.contains(kStorageAliasField) || isPackedNvfp4Binding(binding) != packedNvfp4
++                    || layouts[bindingIndex].shared != nullptr)
+                 {
+                     continue;
+                 }
+@@ -675,6 +722,7 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
+ 
+             BindingLayout& layout = layouts[bindingIndex];
+             BindingLayout const& targetLayout = layouts[target->second];
++            ELLM_CHECK(targetLayout.shared == nullptr, "A storage alias cannot target a weight shared with another engine");
+             ELLM_CHECK(layout.shape == targetLayout.shape && layout.dtype == targetLayout.dtype,
+                 "Checkpoint storage alias shape or dtype differs from target: "
+                     + binding["engine_name"].get<std::string>());
+@@ -692,13 +740,17 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
+         ELLM_CHECK(arenaAlignmentPadding <= std::numeric_limits<size_t>::max() - storageBytes,
+             "Aligned weight arena size overflow");
+         size_t const allocationBytes = storageBytes + arenaAlignmentPadding;
+-        mWeightStorage = Tensor(Coords{static_cast<int64_t>(allocationBytes)}, DeviceType::kGPU,
+-            nvinfer1::DataType::kUINT8, "ExternalWeightManager::weightArena");
++        // Every binding may be shared with another engine's manager: then there is nothing to allocate here.
++        if (allocationBytes > 0)
++        {
++            mWeightStorage = Tensor(Coords{static_cast<int64_t>(allocationBytes)}, DeviceType::kGPU,
++                nvinfer1::DataType::kUINT8, "ExternalWeightManager::weightArena");
++        }
+         weightArenaBytes = allocationBytes;
+         arenaAllocationTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
+ 
+         phaseStart = Clock::now();
+-        auto* storage = static_cast<uint8_t*>(mWeightStorage.rawPointer());
++        auto* storage = allocationBytes > 0 ? static_cast<uint8_t*>(mWeightStorage.rawPointer()) : nullptr;
+         if (hasPackedNvfp4Weights)
+         {
+             uintptr_t const address = reinterpret_cast<uintptr_t>(storage);
+@@ -712,8 +764,9 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
+         {
+             Json const& binding = bindings[bindingIndex];
+             BindingLayout const& layout = layouts[bindingIndex];
+-            preparedWeights.emplace_back(storage + layout.offset, layout.shape, DeviceType::kGPU, layout.dtype,
+-                binding.at("engine_name").get<std::string>());
++            preparedWeights.emplace_back(layout.shared != nullptr ? static_cast<void*>(layout.shared)
++                                                                  : static_cast<void*>(storage + layout.offset),
++                layout.shape, DeviceType::kGPU, layout.dtype, binding.at("engine_name").get<std::string>());
+         }
+         auto materializePhase = [&](CheckpointWeightPhase phase) {
+             for (size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
+@@ -888,13 +941,13 @@ void ExternalWeightManager::load(std::filesystem::path const& engineDir, std::fi
+             LOG_INFO(
+                 "Prepared %d model weight tensor(s)%s%s from checkpoint in %lld ms "
+                 "(index %lld ms, validate %lld ms, map/register %lld ms, peak mapped source %zu bytes, "
+-                "arena %zu bytes, aliases saved %zu bytes in %lld ms, transform %lld ms)",
++                "arena %zu bytes, shared with the target engine %zu bytes, aliases saved %zu bytes in %lld ms, transform %lld ms)",
+                 modelWeightTensorCount, mEmbedding.has_value() ? " and the embedding table" : "",
+                 mPleEmbedding.has_value() ? " and the PLE table" : "", static_cast<long long>(elapsed.count()),
+                 static_cast<long long>(checkpointIndexTime.count()),
+                 static_cast<long long>(checkpointValidationTime.count()),
+                 static_cast<long long>(checkpointRegistrationTime.count()), peakRegisteredSourceBytes, weightArenaBytes,
+-                aliasedWeightBytes, static_cast<long long>(arenaAllocationTime.count()),
++                sharedWeightBytes, aliasedWeightBytes, static_cast<long long>(arenaAllocationTime.count()),
+                 static_cast<long long>(transformTime.count()));
+         }
+     }
+@@ -916,6 +969,23 @@ std::optional<Tensor> ExternalWeightManager::takePleEmbedding()
+     return embedding;
+ }
+ 
++Tensor const* ExternalWeightManager::findSharedWeight(std::string const& engineName, std::string const& contract) const
++{
++    auto const known = mBindingContracts.find(engineName);
++    if (known == mBindingContracts.end() || known->second != contract)
++    {
++        return nullptr;
++    }
++    for (Tensor const& weight : mWeights)
++    {
++        if (weight.getName() == engineName)
++        {
++            return &weight;
++        }
++    }
++    return nullptr;
++}
++
+ void ExternalWeightManager::validateAgainstEngine(EngineExecutor const& executor, std::string_view engineLabel)
+ {
+     ELLM_CHECK(mLoaded, "ExternalWeightManager::validateAgainstEngine called before load");
