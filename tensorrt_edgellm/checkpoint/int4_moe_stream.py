@@ -191,9 +191,72 @@ def externalize_int4_moe_streamed(onnx_path: str, model_dir: str, key_prefix: st
                 model.graph.input.append(helper.make_tensor_value_info(name, elem[dt], list(shape)))
     onnx.save_model(model, onnx_path)
     path = os.path.join(base_dir, sidecar_name)
-    write_sidecar(path, model_dir, key_prefix, layers, dims, group, zero_point_offset, device)
+    reuse = os.environ.get("EDGELLM_INT4_MOE_SIDECAR_REUSE")
+    if not (reuse and reuse_sidecar(reuse, path, model_dir, key_prefix, layers, dims, group, zero_point_offset,
+                                    device)):
+        write_sidecar(path, model_dir, key_prefix, layers, dims, group, zero_point_offset, device)
     return [{"file": sidecar_name, "kind": "int4_moe_weights",
              "tensors": [wiring[(l, s)] for l in layers for s in range(4)]}]
+
+
+def _sidecar_header(layers: List[int], dims, group: int):
+    num_experts, hidden, inter = dims
+    shapes = slot_shapes(num_experts, hidden, inter, group)
+    itemsize = {"I8": 1, "F16": 2}
+    header, offset = {}, 0
+    for layer in layers:
+        for slot in range(4):
+            dt, shape = shapes[slot]
+            nbytes = int(np.prod(shape)) * itemsize[dt]
+            header[external_input_name(layer, slot)] = {"dtype": dt, "shape": list(shape),
+                                                        "data_offsets": [offset, offset + nbytes]}
+            offset += nbytes
+    return header
+
+
+def reuse_sidecar(src: str, path: str, model_dir: str, key_prefix: str, layers: List[int], dims, group: int,
+                  zero_point_offset: int, device: str = "cuda") -> bool:
+    """Hard-link an existing sidecar (``EDGELLM_INT4_MOE_SIDECAR_REUSE``) instead of writing it again.
+
+    Accepted only if its header equals the one this export would write and the first and last layers are byte-identical
+    to a fresh repack from ``model_dir``; otherwise returns False and the caller writes the sidecar."""
+    from safetensors import safe_open
+
+    from .loader import _build_shard_map
+
+    if not os.path.isfile(src):
+        logger.warning("sidecar reuse: %s does not exist; writing a new sidecar", src)
+        return False
+    with open(src, "rb") as f:
+        n = int.from_bytes(f.read(8), "little")
+        header = json.loads(f.read(n))
+    header.pop("__metadata__", None)
+    if header != _sidecar_header(layers, dims, group):
+        logger.warning("sidecar reuse: %s header differs from this export; writing a new sidecar", src)
+        return False
+    shard_map = _build_shard_map(model_dir)
+    dev = torch.device(device if torch.cuda.is_available() else "cpu")
+    with safe_open(src, framework="pt", device="cpu") as existing:
+        for layer in sorted({layers[0], layers[-1]}):
+            handles: Dict[str, object] = {}
+
+            def get(key: str) -> torch.Tensor:
+                shard = shard_map[key]
+                if shard not in handles:
+                    handles[shard] = safe_open(shard, framework="pt", device="cpu")
+                return handles[shard].get_tensor(key)
+
+            fresh = repack_layer(get, f"{key_prefix}layers.{layer}.mlp.", dims[0], group, zero_point_offset, dev)
+            for slot, t in enumerate(fresh):
+                if not torch.equal(existing.get_tensor(external_input_name(layer, slot)), t.cpu()):
+                    logger.warning("sidecar reuse: layer %d slot %s differs from a fresh repack; writing a new sidecar",
+                                   layer, SLOTS[slot])
+                    return False
+    if os.path.lexists(path):
+        os.remove(path)
+    os.link(src, path)
+    logger.info("sidecar reuse: hard-linked %s (header and layers %d, %d verified)", src, layers[0], layers[-1])
+    return True
 
 
 def write_sidecar(path: str, model_dir: str, key_prefix: str, layers: List[int], dims, group: int,
