@@ -18,6 +18,7 @@
 #pragma once
 
 #include "common/executionPhase.h"
+#include "common/kvFormatLimits.h"
 #include "runtime/config/llmEngineConfig.h"
 
 #include <cstdint>
