@@ -1,0 +1,24 @@
+--- ../edge-llm-up/cpp/runtime/state/contextCache/contextCacheTypes.h	2026-12-05 11:29:18.283677005 +0100
++++ cpp/runtime/state/contextCache/contextCacheTypes.h	2026-12-05 11:24:00.913986929 +0100
+@@ -43,6 +43,9 @@
+ {
+     bool ownsPagedSpecState{};
+     int32_t futureDependencyTokens{};
++    //! The draft keeps its KV in a static ring (logical page j in pool page j % ring) instead of a page pool the cache
++    //! can lease from. A cache record then carries a snapshot of the whole ring next to the recurrent state.
++    bool ringedDraftKv{};
+ };
+ 
+ enum class ResourceType : uint8_t
+@@ -114,6 +117,11 @@
+         return baseKvPages >= 0 && draftKvPages >= 0 && recurrentSnapshotSlots >= 0 && partialKvSnapshotSlots >= 0
+             && swaKvPages >= 0;
+     }
++
++    bool onlyBasePages() const noexcept
++    {
++        return draftKvPages == 0 && recurrentSnapshotSlots == 0 && partialKvSnapshotSlots == 0;
++    }
+ };
+ 
+ } // namespace rt

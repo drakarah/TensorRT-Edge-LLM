@@ -108,3 +108,7 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   port (refreshMemoryMetrics in fork llmRankRuntime.cpp:1009). MTP lookup rounds now also widen maxPathLength (upstream
   verify caps accepted paths by it) and clamp the window by maxAcceptedTokensPerRound() (accept buffer size).
   gatherPagedKVToSplit has a bool isFp8 overload for upstream callers. guidedDecoder counts blanked pieces.
+- contextCache/{cacheRecord.cpp, contextCacheTypes.h, resourcePools.{h,cpp}, reusePlan.cpp}: fork hunks had auto-merged
+  (no conflict) into the upstream files -> reverted to upstream; fork hunks saved as
+  merge-deferred/ctxcache/*.automerged-fork.diff (host tier demote/promote, lowest-first pools, ringed draft KV, shared
+  record prefix) for the context-cache port.

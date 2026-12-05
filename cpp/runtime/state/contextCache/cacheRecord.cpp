@@ -47,7 +47,7 @@ bool hasNegativePage(std::vector<PageId> const& pages) noexcept
 
 void validateSpecState(SpecPagedStateRecord const& state, size_t basePathSize)
 {
-    ELLM_CHECK(!state.pagePath.empty() || basePathSize == 0, "Paged context-cache spec state requires at least one page");
+    ELLM_CHECK(!state.pagePath.empty(), "Paged context-cache spec state requires at least one page");
     ELLM_CHECK(state.pagePath.size() == basePathSize, "Paged context-cache spec state must cover its full base path");
     ELLM_CHECK(!hasNegativePage(state.pagePath), "Context cache spec state page IDs must be non-negative");
 }
@@ -339,29 +339,6 @@ void CacheRecordStore::touch(RecordId id)
     auto const record = mRecords.find(id);
     ELLM_CHECK(record != mRecords.end(), "Context cache record ID does not exist");
     record->second.recencySeq = nextRecencyStamp();
-}
-
-void CacheRecordStore::markDemoted(RecordId id, std::vector<int32_t> hostSlots)
-{
-    auto const entry = mRecords.find(id);
-    ELLM_CHECK(entry != mRecords.end(), "Context cache record ID does not exist");
-    CacheRecord& record = entry->second.record;
-    ELLM_CHECK(!record.demoted() && !record.specState.has_value(), "Only a resident base-only record can be demoted");
-    ELLM_CHECK(!hostSlots.empty() && hostSlots.size() == record.basePagePath.size(),
-        "A demoted record needs one host slot per base page");
-    record.basePagePath.clear();
-    record.hostSlots = std::move(hostSlots);
-}
-
-void CacheRecordStore::markPromoted(RecordId id, std::vector<PageId> basePages)
-{
-    auto const entry = mRecords.find(id);
-    ELLM_CHECK(entry != mRecords.end(), "Context cache record ID does not exist");
-    CacheRecord& record = entry->second.record;
-    ELLM_CHECK(record.demoted() && basePages.size() == record.hostSlots.size(),
-        "A promoted record needs one base page per host slot");
-    record.basePagePath = std::move(basePages);
-    record.hostSlots.clear();
 }
 
 CacheRecord CacheRecordStore::erase(RecordId id)

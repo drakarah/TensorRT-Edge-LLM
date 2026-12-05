@@ -43,9 +43,6 @@ struct SpecReuseContract
 {
     bool ownsPagedSpecState{};
     int32_t futureDependencyTokens{};
-    //! The draft keeps its KV in a static ring (logical page j in pool page j % ring) instead of a page pool the cache
-    //! can lease from. A cache record then carries a snapshot of the whole ring next to the recurrent state.
-    bool ringedDraftKv{};
 };
 
 enum class ResourceType : uint8_t
@@ -116,11 +113,6 @@ struct ResourceDemand
     {
         return baseKvPages >= 0 && draftKvPages >= 0 && recurrentSnapshotSlots >= 0 && partialKvSnapshotSlots >= 0
             && swaKvPages >= 0;
-    }
-
-    bool onlyBasePages() const noexcept
-    {
-        return draftKvPages == 0 && recurrentSnapshotSlots == 0 && partialKvSnapshotSlots == 0;
     }
 };
 
