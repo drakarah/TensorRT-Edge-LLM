@@ -112,7 +112,7 @@ MTPDecoder::MTPDecoder(DecodingRuntimeContext& runtime, std::filesystem::path co
         {
             LOG_WARNING(
                 "MTPDecoder: EDGELLM_MTP_LOOKUP ignored: the engine verifies at most %d rows and the drafter's window "
-                "is %d (build the base with a larger --maxVerifyTreeSize and the draft with --maxDraftTreeSize).",
+                "is %d (build the base with a larger --max-spec-verify-tokens and the draft with --max-spec-draft-tokens).",
                 window, mServedVerifySize);
         }
         else
