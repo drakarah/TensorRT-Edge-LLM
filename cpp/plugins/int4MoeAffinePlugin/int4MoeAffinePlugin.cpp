@@ -140,28 +140,28 @@ size_t computeInt4MoeAffineWorkspaceSize(
 
         size_t size = 0;
         // TopK softmax outputs: selected expert weights and indices per token [numTokens, topK]
-        size = accumulateWorkspaceSize(size, rt::Coords{numTokens, topK}, DataType::kFLOAT);
-        size = accumulateWorkspaceSize(size, rt::Coords{numTokens, topK}, DataType::kINT32);
+        size = accumulateWorkspaceSize(size, rt::Coords{numTokens, topK}, nvinfer1::DataType::kFLOAT);
+        size = accumulateWorkspaceSize(size, rt::Coords{numTokens, topK}, nvinfer1::DataType::kINT32);
         // Marlin GEMM indices: token order and expert id per block after padding for coalesced access
-        size = accumulateWorkspaceSize(size, rt::Coords{maxPaddedSlots}, DataType::kINT32);
-        size = accumulateWorkspaceSize(size, rt::Coords{maxPaddedBlocks}, DataType::kINT32);
-        size = accumulateWorkspaceSize(size, rt::Coords{1}, DataType::kINT32);
-        size = accumulateWorkspaceSize(size, rt::Coords{maxPaddedSlots}, DataType::kFLOAT);
+        size = accumulateWorkspaceSize(size, rt::Coords{maxPaddedSlots}, nvinfer1::DataType::kINT32);
+        size = accumulateWorkspaceSize(size, rt::Coords{maxPaddedBlocks}, nvinfer1::DataType::kINT32);
+        size = accumulateWorkspaceSize(size, rt::Coords{1}, nvinfer1::DataType::kINT32);
+        size = accumulateWorkspaceSize(size, rt::Coords{maxPaddedSlots}, nvinfer1::DataType::kFLOAT);
         // Per-expert padded slot counts/offsets used to build sorted indices
-        size = accumulateWorkspaceSize(size, rt::Coords{numExperts}, DataType::kINT32);
-        size = accumulateWorkspaceSize(size, rt::Coords{numExperts}, DataType::kINT32);
+        size = accumulateWorkspaceSize(size, rt::Coords{numExperts}, nvinfer1::DataType::kINT32);
+        size = accumulateWorkspaceSize(size, rt::Coords{numExperts}, nvinfer1::DataType::kINT32);
         // Slot lists per expert and slot count per expert (buildMarlinIndices / countSlotsPerExpert / buildSlotLists)
         size = accumulateWorkspaceSize(
-            size, rt::Coords{static_cast<int64_t>(numExperts) * totalSlots}, DataType::kINT32);
-        size = accumulateWorkspaceSize(size, rt::Coords{numExperts}, DataType::kINT32);
+            size, rt::Coords{static_cast<int64_t>(numExperts) * totalSlots}, nvinfer1::DataType::kINT32);
+        size = accumulateWorkspaceSize(size, rt::Coords{numExperts}, nvinfer1::DataType::kINT32);
         // Expert GEMM intermediates: gate-up output, post-activation, down projection output
-        size = accumulateWorkspaceSize(size, rt::Coords{totalSlots, 2 * moeInterSize}, DataType::kHALF);
-        size = accumulateWorkspaceSize(size, rt::Coords{totalSlots, moeInterSize}, DataType::kHALF);
-        size = accumulateWorkspaceSize(size, rt::Coords{totalSlots, hiddenSize}, DataType::kHALF);
+        size = accumulateWorkspaceSize(size, rt::Coords{totalSlots, 2 * moeInterSize}, nvinfer1::DataType::kHALF);
+        size = accumulateWorkspaceSize(size, rt::Coords{totalSlots, moeInterSize}, nvinfer1::DataType::kHALF);
+        size = accumulateWorkspaceSize(size, rt::Coords{totalSlots, hiddenSize}, nvinfer1::DataType::kHALF);
         // Marlin W4A16 GEMM workspace (locks + FP32 reduction buffer)
-        size = accumulateWorkspaceSize(size, rt::Coords{marlinWorkspaceSize}, DataType::kINT32);
+        size = accumulateWorkspaceSize(size, rt::Coords{marlinWorkspaceSize}, nvinfer1::DataType::kINT32);
         // Routing weights in padded slot order for down GEMM (mulTopkWeights=true)
-        size = accumulateWorkspaceSize(size, rt::Coords{maxPaddedSlots}, DataType::kFLOAT);
+        size = accumulateWorkspaceSize(size, rt::Coords{maxPaddedSlots}, nvinfer1::DataType::kFLOAT);
         return size;
     }
     catch (std::exception const& e)
