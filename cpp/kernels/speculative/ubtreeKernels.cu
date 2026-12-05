@@ -214,7 +214,7 @@ __global__ void ubtreeBuildKernel(int32_t const* __restrict__ candidateIds, floa
     int32_t* __restrict__ nodeTokenIds, int32_t* __restrict__ nodeDepths, int32_t* __restrict__ parentIds,
     float* __restrict__ nodeScores, int32_t* __restrict__ validCounts, int32_t* __restrict__ verifyTokenIds,
     int32_t* __restrict__ verifyPositionIds, int32_t* __restrict__ packedAncestorMask,
-    int8_t* __restrict__ ancestorMask, int32_t* __restrict__ contextLengths, int64_t* __restrict__ selectTokenIndices,
+    int32_t* __restrict__ contextLengths, int64_t* __restrict__ selectTokenIndices,
     int32_t depths, int32_t candidates, int32_t verifySize)
 {
     int32_t const batchIdx = static_cast<int32_t>(blockIdx.x);
@@ -222,7 +222,6 @@ __global__ void ubtreeBuildKernel(int32_t const* __restrict__ candidateIds, floa
     int32_t const packedMaskLen = (verifySize + kMaskBitsPerWord - 1) / kMaskBitsPerWord;
     int32_t const treeOffset = batchIdx * verifySize;
     int32_t const packedMaskOffset = batchIdx * verifySize * packedMaskLen;
-    int32_t const ancestorMaskOffset = batchIdx * verifySize * verifySize;
     float const* const edgeBatch = edgeLogProbs + static_cast<int64_t>(batchIdx) * depths * candidates * candidates;
     int32_t const* const candidateBatch = candidateIds + static_cast<int64_t>(batchIdx) * depths * candidates;
 
@@ -305,10 +304,6 @@ __global__ void ubtreeBuildKernel(int32_t const* __restrict__ candidateIds, floa
     {
         packedAncestorMask[packedMaskOffset + maskIdx] = 0;
     }
-    for (int32_t maskIdx = tid; maskIdx < verifySize * verifySize; maskIdx += kBuildBlockSize)
-    {
-        ancestorMask[ancestorMaskOffset + maskIdx] = 0;
-    }
     if (tid == 0)
     {
         validCounts[batchIdx] = validCount;
@@ -324,7 +319,6 @@ __global__ void ubtreeBuildKernel(int32_t const* __restrict__ candidateIds, floa
             int32_t const bitIdx = ancestorIdx % kMaskBitsPerWord;
             packedAncestorMask[packedMaskOffset + nodeIdx * packedMaskLen + wordIdx]
                 |= static_cast<int32_t>(1U << bitIdx);
-            ancestorMask[ancestorMaskOffset + nodeIdx * verifySize + ancestorIdx] = 1;
             ancestorIdx = state.parent[ancestorIdx];
         }
     }
@@ -401,7 +395,6 @@ void ubtreeBuild(rt::Tensor const& candidateIds, rt::Tensor const& edgeLogProbs,
     validateTensor(outputs.verifyTokenIds, "verifyTokenIds", trt_edgellm::DataType::kINT32);
     validateTensor(outputs.verifyPositionIds, "verifyPositionIds", trt_edgellm::DataType::kINT32);
     validateTensor(outputs.packedAncestorMask, "packedAncestorMask", trt_edgellm::DataType::kINT32);
-    validateTensor(outputs.ancestorMask, "ancestorMask", trt_edgellm::DataType::kINT8);
     validateTensor(outputs.contextLengths, "contextLengths", trt_edgellm::DataType::kINT32);
     validateTensor(outputs.selectTokenIndices, "selectTokenIndices", trt_edgellm::DataType::kINT64);
 
@@ -426,7 +419,7 @@ void ubtreeBuild(rt::Tensor const& candidateIds, rt::Tensor const& edgeLogProbs,
         outputs.nodeDepths.dataPointer<int32_t>(), outputs.parentIds.dataPointer<int32_t>(),
         outputs.nodeScores.dataPointer<float>(), outputs.validCounts.dataPointer<int32_t>(),
         outputs.verifyTokenIds.dataPointer<int32_t>(), outputs.verifyPositionIds.dataPointer<int32_t>(),
-        outputs.packedAncestorMask.dataPointer<int32_t>(), outputs.ancestorMask.dataPointer<int8_t>(),
+        outputs.packedAncestorMask.dataPointer<int32_t>(),
         outputs.contextLengths.dataPointer<int32_t>(), outputs.selectTokenIndices.dataPointer<int64_t>(),
         static_cast<int32_t>(depths), static_cast<int32_t>(candidates), static_cast<int32_t>(verifySize));
     CUDA_CHECK(cudaGetLastError());
