@@ -98,6 +98,10 @@ def _normalize_compressed_gptq_tensor(
     for source_suffix, target_suffix in suffix_map.items():
         if not key.endswith(source_suffix):
             continue
+        # GPTQ scales are per group and output channel (2-D); a scalar ``weight_scale`` belongs to an FP8 tensor
+        # kept in the checkpoint (Qwen4's n-gram table) and must keep its name.
+        if source_suffix == ".weight_scale" and tensor.dim() < 2:
+            break
         key = key[:-len(source_suffix)] + target_suffix
         if source_suffix != ".weight_g_idx" and tensor.dim() == 2:
             tensor = tensor.t().contiguous()
