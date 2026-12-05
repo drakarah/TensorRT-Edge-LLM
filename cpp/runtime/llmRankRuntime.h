@@ -37,6 +37,7 @@
 #include "runtime/features/deepstackBinding.h"
 #include "runtime/decoding/reasoningBudget.h"
 #include "runtime/llmRuntimeUtils.h"
+#include "runtime/memoryMetrics.h"
 #include "runtime/managedKVCacheRequest.h"
 #include "runtime/modelArtifacts.h"
 #include "runtime/multiDevice/parallelConfig.h"
@@ -569,6 +570,12 @@ public:
 
     //! Get context-cache metrics, or nullopt when the runtime cache is disabled.
     std::optional<ContextCacheMetrics> getContextCacheMetrics() const noexcept;
+
+    //! Fork memory metrics. PENDING PORT (context cache + growable KV stage, MERGE-0.12.1.md): returns valid=false.
+    RuntimeMemoryMetrics getMemoryMetrics() const noexcept
+    {
+        return RuntimeMemoryMetrics{};
+    }
 
     //! Get multimodal metrics (returns empty metrics if no multimodal runner)
     metrics::MultimodalMetrics getMultimodalMetrics() const noexcept

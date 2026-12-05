@@ -104,3 +104,7 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   "dropped (upstream equivalent)" stay dropped.
 - ubtreeKernels.cu: dense INT8 ancestorMask output removed (e370adb); upstream DDTreeBuildOutputs carries only the packed
   mask and no fork runtime path read the dense one. The UBTree port must wire the packed mask into upstream DFlash2 verify.
+- compile pass 2 (12:30-): LLMRankRuntime::getMemoryMetrics() is a stub (valid=false) until the context-cache/growable-KV
+  port (refreshMemoryMetrics in fork llmRankRuntime.cpp:1009). MTP lookup rounds now also widen maxPathLength (upstream
+  verify caps accepted paths by it) and clamp the window by maxAcceptedTokensPerRound() (accept buffer size).
+  gatherPagedKVToSplit has a bool isFp8 overload for upstream callers. guidedDecoder counts blanked pieces.

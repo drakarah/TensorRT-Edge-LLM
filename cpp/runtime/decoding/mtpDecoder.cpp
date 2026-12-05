@@ -94,13 +94,16 @@ MTPDecoder::MTPDecoder(DecodingRuntimeContext& runtime, std::filesystem::path co
     // A jump-forward grafting round accepts up to jumpMaxPathLength tokens, and the draft accept step after it re-reads
     // them all.
     mServedVerifySize = mRuntime.deployment.specConfig->verifyTokenCount;
+    mServedMaxPathLength = mRuntime.deployment.specConfig->maxPathLength;
     // Fork: n-gram lookup windows for the chain decoder (EDGELLM_MTP_LOOKUP=<max proposal length>).
     if (char const* env = std::getenv("EDGELLM_MTP_LOOKUP"); env != nullptr && std::atoi(env) > 0)
     {
         // The widest window must fit the engine's verify profile, the accept kernels' path buffers and the policy.
         int32_t const wanted = std::atoi(env) + 1;
-        int32_t const window = std::min({wanted, static_cast<int32_t>(mRuntime.deployment.base.maxVerifyTreeSize),
-            kernel::kEagleMaxAcceptedPathLength, LookupDraftPolicy::kMaxWindow});
+        // ...and the accepted-path buffers, which upstream sizes by maxAcceptedTokensPerRound().
+        int32_t const window = std::min({wanted, static_cast<int32_t>(mRuntime.deployment.specConfig->maxVerifyTokens),
+            kernel::kEagleMaxAcceptedPathLength, LookupDraftPolicy::kMaxWindow,
+            mRuntime.deployment.maxAcceptedTokensPerRound()});
         if (mUseTree)
         {
             LOG_WARNING("MTPDecoder: EDGELLM_MTP_LOOKUP is ignored with tree drafting (draftTopK > 1).");
@@ -380,6 +383,7 @@ bool MTPDecoder::decodeStep(DecodingInferenceContext& context)
     {
         // A lookup round widens the verify window; every other round, and every error path, runs at the served size.
         mRuntime.deployment.specConfig->verifyTokenCount = mServedVerifySize;
+        mRuntime.deployment.specConfig->maxPathLength = mServedMaxPathLength;
         if (context.generationRound == 0)
         {
             mLookupIndexed = 0;
@@ -394,6 +398,7 @@ bool MTPDecoder::decodeStep(DecodingInferenceContext& context)
             if (self.mLookupMaxLength > 0)
             {
                 self.mRuntime.deployment.specConfig->verifyTokenCount = self.mServedVerifySize;
+                self.mRuntime.deployment.specConfig->maxPathLength = self.mServedMaxPathLength;
             }
         }
     } verifySizeGuard{*this};
@@ -1159,6 +1164,8 @@ bool MTPDecoder::prepareLookupWindow(DecodingInferenceContext& context)
     // pageable host memory: the copies above are staged before they return, so the vectors may go out of scope
 
     mRuntime.deployment.specConfig->verifyTokenCount = window;
+    // A chain window of W rows accepts up to W tokens (upstream verify caps the accepted path by maxPathLength).
+    mRuntime.deployment.specConfig->maxPathLength = std::max(mServedMaxPathLength, window);
     mLookupRound = true;
     mRoundWindow = window;
     mRoundMatch = match;

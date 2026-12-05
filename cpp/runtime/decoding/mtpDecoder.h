@@ -153,6 +153,7 @@ private:
     int32_t mLookupMinLength{2};     //!< Shortest proposal worth offering to the policy.
     int32_t mLookupPromptTokens{0};  //!< Index up to this many prompt tokens too (0 = outputs only).
     int32_t mServedVerifySize{0};    //!< The drafter's own window (the engine's served verify size).
+    int32_t mServedMaxPathLength{0}; //!< Fork lookup: served maxPathLength, restored after a lookup round
     SuffixDraftCache mLookupCache;
     std::unique_ptr<LookupDraftPolicy> mLookupPolicy;
     int32_t mLookupIndexed{0};       //!< Generated tokens of the running request already in the cache.

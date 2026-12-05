@@ -626,7 +626,6 @@ TensorRegistry buildRegistryForDSparkDraft(DeploymentConfig const& bundle)
     TensorRegistry reg;
     LLMEngineConfig const& cfg = *bundle.draft;
     int32_t const draftHiddenSize = bundle.specConfig->draftHiddenSize;
-    int32_t const draftStateWidth = bundle.specConfig->draftHiddenStateWidth;
     int32_t const baseOutputHiddenDim = bundle.specConfig->baseOutputHiddenDim;
     int32_t const draftVocabSize = cfg.outputVocabSize;
 
