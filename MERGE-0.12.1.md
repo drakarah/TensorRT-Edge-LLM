@@ -249,9 +249,17 @@ rejected hunks by hand (upstream equivalent wins when one exists).
 - Regression after rebuild: needle_8k on engine_merge_256k_c (EDGELLM_KV_INITIAL_TOKENS=16384) -> 'ZEEPAARD-7413',
   3 passes, KV 480 MiB. (Without the env the pool is 7680 MiB and init OOMs — growable KV is opt-in via that env.)
 
-## STATE 2026-12-05 17:10 (container clock)
-- HEAD 9d91f51 (local, not pushed). Disk 5.3 GB free.
-- NEXT: (a) chunked prefill in the session/IFB path; (b) Qwen4 MTP engine on the merged tree to run the per-pass draft
+### 2026-12-05 17:23 (container clock) — long prompts on the session / RequestEngine path (3466e26)
+- Batch-1 engines resolve auto -> prefillFirst, single-cohort ("compact steps ... need maxBatchSize >= 2"), so the
+  session's whole-prompt context step (prefillSlotInPlace) now chunks like the blocking path; compact sessions are
+  admitted and the planner chunks them. Refusal stays for context-cache leases, captures, speculative, media.
+- RequestEngine on engine_merge_256k_c: needle 10,304 tok 11.7 s, 139,416 tok 264.2 s end to end, both found.
+  Unit tests: Runtime 1264, Scheduler 67, RuntimeState 175 all pass (2 new chunking tests, vanilla + hybrid).
+- Still open on this path: MTP (seatRow drafts the whole prompt) and media prompts > S_in.
+
+## STATE 2026-12-05 17:25 (container clock)
+- HEAD 3466e26 (local, not pushed). Disk 5.3 GB free.
+- NEXT: (b) Qwen4 MTP engine on the merged tree to run the per-pass draft
   for real (task 6); (c) port #1 rest: context cache + growable KV + memory metrics + hybrid reuse, then agentic
   checks; (d) decode gap profile (port #4); then KV quant, Gemma4 MTP, UBTree (#5, incl. tree_scratch_rows), small
   items, CyberTiel. Remaining unit-test groups when relevant.
