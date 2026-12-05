@@ -126,3 +126,17 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   merge-deferred/tests: XQA INT8/INT4/multi-block cases return with the KV-quant port); xqaPackedVDecodingTest (KV quant)
   and ubtreeKernelsTests (UBTree) moved to merge-deferred/tests; int4Fp16GemmCuteDsl sweep passes groupSize 128.
 - qwen3_5 GDN module: fork-Qwen4 string output_gate_act removed (upstream ACT2FN[output_gate_type]).
+
+## Qwen4 on the merged tree, 2026-12-05 13:00-13:30 (findings)
+- Build complete (core, plugin, pybind, llm_build/inference/bench); unit-test targets pending one rebuild.
+- ckpt_up lacked ple_embedding.layer_multipliers (link_ngram.py only took "ngram" keys) -> hard-linked from fp8.
+- Upstream loader bug (GPTQ checkpoints): _normalize_compressed_gptq_tensor renamed EVERY *.weight_scale to *.scales,
+  incl. the scalar FP8 n-gram table scale -> buffer stayed 0 -> TRT "Scale coefficients must all be positive".
+  Fixed (5c47c35): scalar weight_scale keeps its name.
+- QSA sparse attention gated to Blackwell (isQsaSm). The kernels are Ampere-class (m16n8k16, cp.async); sm_87 AOT
+  build passes qsa_sparse_gqa.py FP32 checks on Orin with Qwen4 geometry (Hq16 Hkv2 D256, pool 384): chunk prefill
+  past 3000 + 512 max_abs 2.9e-5; decode 4 steps @4k 4.4e-5; sparse prefill 2500 3.5e-4. SM87 allowed (3797d30).
+- Pre-Blackwell TRT: "INT8 and FP8 mixed precision only with kSTRONGLY_TYPED on Blackwell+" (FP8 n-gram DQ next to INT8
+  GEMM weights). EDGELLM_NGRAM_POOL_F16=1 (3f35fa4): F16 pool, runtime converts FP8 rows x scale at fill.
+- n-gram table 20.5 GB FP8 -> must run --ple-residency cached (default resident cannot fit 30 GB).
+- Expert sidecar reuse (EDGELLM_INT4_MOE_SIDECAR_REUSE, b554413): verified header + layers 0/39 bytes, hard link.
