@@ -98,3 +98,9 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   (regenerate sm_87 artifacts: fork GDN prefill+varlen, W4A8, QSA sm_87), rebuild; then Qwen4: assemble ckpt_up exists
   (GPTQ + n-gram table linked), export with EDGELLM_STREAM_INT4_MOE=1 EDGELLM_QWEN4_HC_PLUGIN=1 via merged onnx.cli
   (python3 -S, PYTHONPATH=/work/edge-llm-merge:...), llm_build, smoke, KL vs kl/ref_fp32.pt, speed vs engine_256k_hc.
+
+## POLICY 2026-12-05 ~12:30 (user): "parked" = PENDING PORT. Every parked item above will be ported (one by one, after
+  Qwen4 runs on the merged tree); none is dropped. UBTree is required for Qwen3.8 (CyberTiel). Only items marked
+  "dropped (upstream equivalent)" stay dropped.
+- ubtreeKernels.cu: dense INT8 ancestorMask output removed (e370adb); upstream DDTreeBuildOutputs carries only the packed
+  mask and no fork runtime path read the dense one. The UBTree port must wire the packed mask into upstream DFlash2 verify.
