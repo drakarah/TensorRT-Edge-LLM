@@ -26,6 +26,8 @@
  * - Dequantization: weight_fp16 = (weight_int4 - 8) * scale
  */
 
+#include <cstdio>
+#include <cstdlib>
 #include "moeMarlin.h"
 #include <cuda_runtime.h>
 
@@ -152,6 +154,24 @@ void moeAwqW4A16MarlinGemm(rt::Tensor const& input, rt::Tensor& output, rt::Tens
     // Marlin uses locks for reductions; these must be zeroed each call.
     CUDA_CHECK(cudaMemsetAsync(locksPtr, 0, locksSize * sizeof(int32_t), stream));
 
+    // Fork (tuning experiment): EDGELLM_MARLIN_SMALLK_CFG / EDGELLM_MARLIN_CFG = "thread_k,thread_n,blocks_per_sm" force the
+    // tile config for calls with prob_k <= 512 (the MoE down projection of an A3B model) / all other calls. Unset = auto.
+    struct ForcedCfg
+    {
+        int tk{-1}, tn{-1}, bps{-1};
+    };
+    auto const parseCfg = [](char const* name) {
+        ForcedCfg c;
+        if (char const* v = std::getenv(name))
+        {
+            std::sscanf(v, "%d,%d,%d", &c.tk, &c.tn, &c.bps);
+        }
+        return c;
+    };
+    static ForcedCfg const smallKCfg = parseCfg("EDGELLM_MARLIN_SMALLK_CFG");
+    static ForcedCfg const otherCfg = parseCfg("EDGELLM_MARLIN_CFG");
+    ForcedCfg const& forced = hiddenDim <= 512 ? smallKCfg : otherCfg;
+
     // Call the raw marlin_mm function with AWQ-specific parameters
     marlin_moe_wna16::marlin_mm(inputPtr, // A
         weightsPtr,                       // B
@@ -176,10 +196,10 @@ void moeAwqW4A16MarlinGemm(rt::Tensor const& input, rt::Tensor& output, rt::Tens
         true,  // is_k_full (always true for standard AWQ)
         false, // has_zp (zero point = 8 baked into dequant)
         static_cast<int>(numGroups), groupSize, dev, stream,
-        -1, // thread_k (auto)
-        -1, // thread_n (auto)
+        forced.tk, // thread_k (auto unless forced)
+        forced.tn, // thread_n (auto unless forced)
         sms,
-        -1, // blocks_per_sm (auto)
+        forced.bps, // blocks_per_sm (auto unless forced)
         kUseAtomicAdd, kUseFp32Reduce,
         false // is_zp_float
     );
