@@ -56,13 +56,13 @@ TEST(MarlinLockReset, WorkspaceStaysZeroAndResultsMatchTheMemsetPath)
         int32_t const slots = rows * topK;
         int64_t const capacity = static_cast<int64_t>(slots) * kBlock;
         int64_t const ws = kernel::getMoeMarlinWorkspaceSize(capacity, n, kBlock, sms);
-        Tensor input({rows, k}, DeviceType::kGPU, nvinfer1::DataType::kHALF);
-        Tensor output({slots, n}, DeviceType::kGPU, nvinfer1::DataType::kHALF);
-        Tensor weights({kPool, k / 16, 2 * n}, DeviceType::kGPU, nvinfer1::DataType::kINT32);
+        Tensor input({rows, k}, DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+        Tensor output({slots, n}, DeviceType::kGPU, trt_edgellm::DataType::kHALF);
+        Tensor weights({kPool, k / 16, 2 * n}, DeviceType::kGPU, trt_edgellm::DataType::kINT32);
         fillRandomBytes(weights, static_cast<int64_t>(kPool) * k / 16 * 2 * n * 4, 1, false);
-        Tensor scales({kPool, k / 16, n}, DeviceType::kGPU, nvinfer1::DataType::kINT8);
+        Tensor scales({kPool, k / 16, n}, DeviceType::kGPU, trt_edgellm::DataType::kINT8);
         fillRandomBytes(scales, static_cast<int64_t>(kPool) * k / 16 * n, 2, true);
-        Tensor globalScales({kPool}, DeviceType::kGPU, nvinfer1::DataType::kHALF);
+        Tensor globalScales({kPool}, DeviceType::kGPU, trt_edgellm::DataType::kHALF);
         CUDA_CHECK(cudaMemset(globalScales.rawPointer(), 0x3c, kPool * 2));
         {
             std::mt19937 g(3);
@@ -73,14 +73,14 @@ TEST(MarlinLockReset, WorkspaceStaysZeroAndResultsMatchTheMemsetPath)
             }
             CUDA_CHECK(cudaMemcpy(input.rawPointer(), x.data(), x.size() * 2, cudaMemcpyHostToDevice));
         }
-        Tensor sorted({capacity}, DeviceType::kGPU, nvinfer1::DataType::kINT32);
-        Tensor experts({slots}, DeviceType::kGPU, nvinfer1::DataType::kINT32);
-        Tensor post({1}, DeviceType::kGPU, nvinfer1::DataType::kINT32);
-        Tensor topkW({capacity}, DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
+        Tensor sorted({capacity}, DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+        Tensor experts({slots}, DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+        Tensor post({1}, DeviceType::kGPU, trt_edgellm::DataType::kINT32);
+        Tensor topkW({capacity}, DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
         std::vector<float> w(capacity, 0.5F);
         CUDA_CHECK(cudaMemcpy(topkW.rawPointer(), w.data(), w.size() * 4, cudaMemcpyHostToDevice));
-        Tensor wsFree({ws}, DeviceType::kGPU, nvinfer1::DataType::kINT32);  // starts zeroed once, never memset again
-        Tensor wsMemset({ws}, DeviceType::kGPU, nvinfer1::DataType::kINT32); // the reference path
+        Tensor wsFree({ws}, DeviceType::kGPU, trt_edgellm::DataType::kINT32);  // starts zeroed once, never memset again
+        Tensor wsMemset({ws}, DeviceType::kGPU, trt_edgellm::DataType::kINT32); // the reference path
         CUDA_CHECK(cudaMemset(wsFree.rawPointer(), 0, ws * 4));
         CUDA_CHECK(cudaMemset(wsMemset.rawPointer(), 0, ws * 4));
         std::mt19937 g(11);

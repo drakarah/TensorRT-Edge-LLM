@@ -36,7 +36,7 @@
 
 using namespace trt_edgellm;
 using namespace trt_edgellm::kernel;
-using nvinfer1::DataType;
+using trt_edgellm::DataType;
 
 namespace
 {
