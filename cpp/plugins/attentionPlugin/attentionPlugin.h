@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -78,7 +79,7 @@ public:
         int32_t supportsSpecDecode, int32_t enableFp8KVCache, int32_t enableVisionBlockAttention,
         int32_t enableContextMaskSelector, bool supportsBoundedKVCache = false, int32_t slidingWindowSize = -1,
         std::vector<float> const& qkvScales = {}, std::optional<float> attentionScale = std::nullopt,
-        int32_t tpSize = 1, int32_t externalKVPrefix = 0, int32_t fp8KVPrefix = 0);
+        int32_t tpSize = 1, int32_t externalKVPrefix = 0, int32_t fp8KVPrefix = 0, int32_t enableInt8KVCache = 0);
     AttentionPlugin(std::string const& name, nvinfer1::PluginFieldCollection const* fc);
 
     AttentionPlugin() = delete;
@@ -150,7 +151,8 @@ private:
     static std::pair<rt::Tensor, rt::Tensor> splitPagedKV(rt::Tensor const& poolTensor, int32_t const* pageTable,
         int32_t const* kvSeqLens, int32_t maxPagesPerSeq, std::byte*& workspacePtr, int32_t batchSize,
         int32_t numKVHeads, int32_t capPadded, int32_t headSize, int32_t seqLen, float kScale, float vScale,
-        cudaStream_t stream);
+        cudaStream_t stream, int32_t consumerTailTokens = -1,
+        int32_t consumerKeepTrailingTokens = -1, bool rawInt8K = false, bool packedV = false);
 
     //! enqueue() body. enqueue() wraps it in a try/catch so a thrown error
     //! fails the call instead of terminating the process (enqueue is noexcept).
@@ -257,7 +259,38 @@ protected:
 
     int32_t mExternalKVPrefix{}; //!< Read an independent prefix without modifying it
     int32_t mFp8KVPrefix{};      //!< Prefix pool precision; the writable action pool remains FP16
-    int32_t mEnableFp8KVCache{}; //!< Whether FP8 KV cache is enabled
+    int32_t mEnableFp8KVCache{};  //!< Whether FP8 KV cache is enabled
+    int32_t mEnableInt8KVCache{}; //!< 0: off, 1: INT8 K and V with per-layer scales, 2: INT8 K with V packed to 4 bits
+
+    //! True for a one-byte (FP8 or INT8) KV cache: K/V carry quant scales and FP16 consumers dequantize.
+    bool quantizedKVCache() const noexcept
+    {
+        return mEnableFp8KVCache != 0 || mEnableInt8KVCache != 0;
+    }
+
+    //! Format of the KV pool for kernels: the plugin's own KV format, since an FP8 pool may be bound as an INT8
+    //! carrier of FP8 bytes (upstream) while the fork's symmetric INT8 pool is bound as INT8 too.
+    trt_edgellm::DataType kvPoolViewType(nvinfer1::DataType bindingType) const noexcept;
+
+    //! INT8 K with V rows packed to 4 bits (enable_int8_kv_cache == 2); the pool dtype is INT8.
+    bool packedV4KVCache() const noexcept
+    {
+        return mEnableInt8KVCache == 2;
+    }
+
+    //! KV dtype as the XQA kernels see it: kINT4 stands for INT8 K with packed 4-bit V rows.
+    nvinfer1::DataType xqaKVDataType() const noexcept
+    {
+        return packedV4KVCache() ? nvinfer1::DataType::kINT4 : kvCacheDataType();
+    }
+
+    //! Storage dtype of the paged KV pool.
+    nvinfer1::DataType kvCacheDataType() const noexcept
+    {
+        return mEnableFp8KVCache ? nvinfer1::DataType::kFP8
+            : mEnableInt8KVCache ? nvinfer1::DataType::kINT8
+                                 : nvinfer1::DataType::kHALF;
+    }
     //! Whether the optional runtime context-mask selector input is present. Shape [0] keeps default causal/sliding
     //! context attention; shape [batch] selects padding/non-causal context attention. The tensor value is ignored.
     int32_t mEnableContextMaskSelector{};

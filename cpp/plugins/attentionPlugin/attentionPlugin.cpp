@@ -18,6 +18,7 @@
 #include "attentionPlugin.h"
 
 #include "common/checkMacros.h"
+#include "common/kvFormatLimits.h"
 #include "common/cudaUtils.h"
 #include "common/executionPhase.h"
 #include "common/logger.h"
@@ -30,6 +31,7 @@
 #include "kernels/decodeAttentionKernels/decoderXQARunner.h"
 #include "kernels/kvCacheUtilKernels/kvCacheUtilsKernels.h"
 #include "kernels/posEncoding/applyRopeWriteKV.h"
+#include "kernels/posEncoding/kvInt4Quant.h"
 #include "plugins/utils/pluginUtils.h"
 #include "plugins/utils/raggedPluginMetadata.h"
 
@@ -74,11 +76,6 @@ constexpr char const* kATTENTION_PLUGIN_NAME{"AttentionPlugin"};
 constexpr char const* kXQA_JIT_KERNELS_FIELD{"xqa_jit_kernels"};
 constexpr int32_t kROPE_MIN_PDL_SM_VERSION{90};
 
-// Select KV cache storage datatype based on FP8 enablement
-static inline DataType selectKvCacheDataType(bool enableFp8KVCache)
-{
-    return enableFp8KVCache ? DataType::kFP8 : DataType::kHALF;
-}
 
 bool requestRopePdl()
 {
@@ -514,10 +511,13 @@ bool isPagedPoolShape(rt::Coords const& shape, int32_t numKVHeads, int32_t headS
         && shape[4] == headSize && shape[1] > 0;
 }
 
-bool isKVCacheDescriptor(PluginTensorDesc const& tensorDesc, bool enableFp8KVCache)
+//! \p poolType is the plugin's KV format (AttentionPlugin::kvCacheDataType()): an FP8 pool may be bound as FP8 or
+//! as an INT8 carrier of FP8 bytes; a (fork) symmetric INT8 pool is bound as INT8; otherwise FP16.
+bool isKVCacheDescriptor(PluginTensorDesc const& tensorDesc, DataType poolType)
 {
-    bool const validType = enableFp8KVCache ? (tensorDesc.type == DataType::kFP8 || tensorDesc.type == DataType::kINT8)
-                                            : tensorDesc.type == DataType::kHALF;
+    bool const validType = poolType == DataType::kFP8
+        ? (tensorDesc.type == DataType::kFP8 || tensorDesc.type == DataType::kINT8)
+        : tensorDesc.type == poolType;
     return validType && tensorDesc.format == TensorFormat::kLINEAR;
 }
 
@@ -559,10 +559,10 @@ bool hasConcretePagedKVContract(Dims const& qkv, Dims const& sequenceLengths, Di
 }
 
 bool hasConcretePagedKVContract(PluginTensorDesc const* in, PluginTensorDesc const* out, int32_t numKVHeads,
-    int32_t headSize, bool enableFp8KVCache, bool allowSparseLogicalTable)
+    int32_t headSize, DataType poolType, bool allowSparseLogicalTable)
 {
-    return isKVCacheDescriptor(in[kIN_KV_CACHE_IDX], enableFp8KVCache)
-        && isKVCacheDescriptor(out[kOUT_KV_CACHE_IDX], enableFp8KVCache)
+    return isKVCacheDescriptor(in[kIN_KV_CACHE_IDX], poolType)
+        && isKVCacheDescriptor(out[kOUT_KV_CACHE_IDX], poolType)
         && isKVPageTableDescriptor(in[kIN_KV_PAGE_TABLE_IDX])
         && hasConcretePagedKVContract(in[kIN_QKV_IDX].dims, in[kIN_QUERY_LENGTH_IDX].dims, in[kIN_KV_CACHE_IDX].dims,
             out[kOUT_KV_CACHE_IDX].dims, in[kIN_KV_PAGE_TABLE_IDX].dims, numKVHeads, headSize, allowSparseLogicalTable);
@@ -580,20 +580,27 @@ REGISTER_TENSORRT_PLUGIN(AttentionPluginCreator);
 // The gather follows the page table and dequantizes FP8 pools.
 std::pair<rt::Tensor, rt::Tensor> AttentionPlugin::splitPagedKV(rt::Tensor const& poolTensor, int32_t const* pageTable,
     int32_t const* kvSeqLens, int32_t maxPagesPerSeq, std::byte*& workspacePtr, int32_t batchSize, int32_t numKVHeads,
-    int32_t capPadded, int32_t headSize, int32_t seqLen, float kScale, float vScale, cudaStream_t stream)
+    int32_t capPadded, int32_t headSize, int32_t seqLen, float kScale, float vScale, cudaStream_t stream,
+    int32_t consumerTailTokens, int32_t consumerKeepTrailingTokens, bool rawInt8K, bool packedV)
 {
     // The pool binding is [2, numPages, kTOKENS_PER_PAGE, numKVHeads, headDim].
     check::check(isPagedPoolShape(poolTensor.getShape(), numKVHeads, headSize),
         "splitPagedKV requires kv_cache paged-pool contract [2, numPages, kTOKENS_PER_PAGE, numKVHeads, headDim].");
 
+    // The pool tensor carries the plugin's KV format (enqueue wraps it with kvPoolViewType()): kFP8 for an FP8 pool
+    // (even when bound as an INT8 carrier), kINT8 for the fork's symmetric INT8 pool.
     trt_edgellm::DataType const dtype = poolTensor.getDataType();
-    // Split-K/V consumers read FP16. FP16 pools byte-copy; FP8 pools dequantize.
+    // Split-K/V consumers read FP16. FP16 pools byte-copy; FP8 and INT8 pools dequantize.
     // Any other pool dtype would be reinterpreted as half by the consumers, so reject it loudly.
-    bool const isFp8KV = dtype == trt_edgellm::DataType::kFP8 || dtype == trt_edgellm::DataType::kINT8;
-    bool const validType = dtype == trt_edgellm::DataType::kHALF || isFp8KV;
-    check::check(validType,
-        "splitPagedKV: separate K/V consumers require an FP16 or FP8 KV pool; other dtypes would be "
+    check::check(dtype == trt_edgellm::DataType::kHALF || dtype == trt_edgellm::DataType::kFP8
+            || dtype == trt_edgellm::DataType::kINT8,
+        "splitPagedKV: separate K/V consumers require an FP16, FP8 or INT8 KV pool; other dtypes would be "
         "reinterpreted as FP16 by the split-KV consumers.");
+    check::check(!packedV || dtype == trt_edgellm::DataType::kINT8, "splitPagedKV: packed 4-bit V rows need an INT8 pool.");
+    kernel::KVPoolQuant const poolQuant = dtype == trt_edgellm::DataType::kFP8 ? kernel::KVPoolQuant::kFP8
+        : dtype == trt_edgellm::DataType::kINT8
+        ? (packedV ? kernel::KVPoolQuant::kINT8PackedV : kernel::KVPoolQuant::kINT8)
+        : kernel::KVPoolQuant::kNONE;
     size_t const elemSize = rt::utils::getTypeSize(dtype);
 
     // seqLen == 0 gathers full capacity; seqLen > 0 gathers only the first seqLen tokens (compact),
@@ -608,23 +615,32 @@ std::pair<rt::Tensor, rt::Tensor> AttentionPlugin::splitPagedKV(rt::Tensor const
     rt::Tensor kvWorkspaceTensor
         = assignTensorFromWorkspace(workspacePtr, {batchSize, 2, numKVHeads, outSeqDim, headSize}, DataType::kHALF);
     auto* ptr = static_cast<std::byte*>(kvWorkspaceTensor.rawPointer());
+    // rawInt8K: K keeps the pool's INT8 bytes (for the INT8 Q.K^T FMHA) in the same slot; V stays FP16.
     rt::Tensor kTensor(ptr, rt::Coords{batchSize, outSeqDim, numKVHeads, headSize}, rt::DeviceType::kGPU,
-        trt_edgellm::DataType::kHALF);
+        rawInt8K ? trt_edgellm::DataType::kINT8 : trt_edgellm::DataType::kHALF);
     rt::Tensor vTensor(ptr + kTensorElems * sizeof(half), rt::Coords{batchSize, outSeqDim, numKVHeads, headSize},
         rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
 
     kernel::gatherPagedKVToSplit(poolTensor.rawPointer(), kTensor.rawPointer(), vTensor.rawPointer(), pageTable,
-        kvSeqLens, maxPagesPerSeq, batchSize, outSeqDim, numKVHeads, headSize, elemSize, isFp8KV, kScale, vScale,
-        stream);
+        kvSeqLens, maxPagesPerSeq, batchSize, outSeqDim, numKVHeads, headSize, elemSize, poolQuant, kScale, vScale,
+        stream, consumerTailTokens, consumerKeepTrailingTokens, rawInt8K,
+        packedV ? static_cast<int32_t>(poolTensor.getShape()[1]) : 0);
 
     return std::make_pair(std::move(kTensor), std::move(vTensor));
+}
+
+trt_edgellm::DataType AttentionPlugin::kvPoolViewType(nvinfer1::DataType bindingType) const noexcept
+{
+    return mEnableInt8KVCache ? trt_edgellm::DataType::kINT8
+        : mEnableFp8KVCache   ? trt_edgellm::DataType::kFP8
+                              : fromTrt(bindingType);
 }
 
 bool AttentionPlugin::canUseCuteDslBidirectionalForPrefill() const noexcept
 {
 #ifdef CUTE_DSL_FMHA_BLACKWELL_ENABLED
     return mContextFMHABackend == ContextFMHABackend::kCUTE_DSL_FMHA_BLACKWELL && mCanImplementFMHA
-        && mCanImplementCuteDslBidirectionalFMHA && !mEnableFp8KVCache;
+        && mCanImplementCuteDslBidirectionalFMHA && !quantizedKVCache();
 #else
     return false;
 #endif
@@ -647,7 +663,7 @@ AttentionPlugin::AttentionPlugin(std::string const& name, int32_t numQHeads, int
     int32_t enableTreeAttention, int32_t enableFp8KVCache, int32_t enableVisionBlockAttention,
     int32_t enableContextMaskSelector, bool supportsBoundedKVCache, int32_t slidingWindowSize,
     std::vector<float> const& qkvScales, std::optional<float> attentionScale, int32_t tpSize, int32_t externalKVPrefix,
-    int32_t fp8KVPrefix)
+    int32_t fp8KVPrefix, int32_t enableInt8KVCache)
     : mLayerName(name)
     , mNumQHeads(numQHeads)
     , mNumKVHeads(numKVHeads)
@@ -658,8 +674,9 @@ AttentionPlugin::AttentionPlugin(std::string const& name, int32_t numQHeads, int
     , mExternalKVPrefix(externalKVPrefix)
     , mFp8KVPrefix(fp8KVPrefix)
     , mEnableFp8KVCache(enableFp8KVCache)
+    , mEnableInt8KVCache(enableInt8KVCache)
     , mEnableContextMaskSelector(enableContextMaskSelector)
-    , mQkvScales((enableFp8KVCache || fp8KVPrefix) ? qkvScales : std::vector<float>{1.f, 1.f, 1.f})
+    , mQkvScales((enableFp8KVCache || enableInt8KVCache || fp8KVPrefix) ? qkvScales : std::vector<float>{1.f, 1.f, 1.f})
     , mSlidingWindowSize(slidingWindowSize)
     , mSupportsBoundedKVCache(supportsBoundedKVCache)
     , mTpSize(tpSize)
@@ -689,16 +706,30 @@ AttentionPlugin::AttentionPlugin(std::string const& name, int32_t numQHeads, int
             "Re-export the model to include QKV scales [q, k, v].");
     ELLM_CHECK(!mSupportsBoundedKVCache || (mSlidingWindowSize > 0 && !mEnableQKNorm && !mEnableContextMaskSelector),
         "Bounded KV cache capability requires sliding-window attention.");
+    // Fork: symmetric INT8 KV (1) and INT8 K with V packed to 4 bits (2, K8V4); per-layer K/V scales from qkv_scales.
+    ELLM_CHECK(!(mEnableFp8KVCache && mEnableInt8KVCache), "FP8 and INT8 KV cache are mutually exclusive.");
+    ELLM_CHECK(mEnableInt8KVCache >= 0 && mEnableInt8KVCache <= 2, "enable_int8_kv_cache must be 0, 1 or 2.");
+    ELLM_CHECK(!mEnableInt8KVCache || mQkvScales.size() == 3, "INT8 KV cache requires qkv_scales [q, k, v].");
+    ELLM_CHECK(!mEnableInt8KVCache
+            || (!mExternalKVPrefix && !mEnableVisionBlockAttention && !mEnableAttentionSink && !mSupportsBoundedKVCache),
+        "INT8 KV cache is not supported with an external KV prefix, vision blocks, attention sinks or a bounded "
+        "SWA cache.");
+    ELLM_CHECK(!packedV4KVCache() || (mHeadSize == 256 && mSlidingWindowSize <= 0),
+        "Packed 4-bit V (enable_int8_kv_cache = 2) is implemented for head_dim 256 full attention only.");
 
     mSMVersion = getSMVersion();
     mCtmDecodeOnly = decodesOnCtmOnly(mSMVersion, mTpSize);
+    ELLM_CHECK(!mEnableInt8KVCache || (mSMVersion >= 80 && !mCtmDecodeOnly),
+        "INT8 KV cache requires SM80 or newer and XQA decode (no CTM-only decode).");
     applyThorSMRenumberWAR(mSMVersion);
 
     FMHAKernelSelection const fmhaSelection = selectFMHAKernels(mNumQHeads, mNumKVHeads, mHeadSize, mSMVersion,
-        mDataType, mSlidingWindowSize > 0, mEnableFp8KVCache, /*allowPagedBlackwell=*/!mSupportsBoundedKVCache,
+        mDataType, mSlidingWindowSize > 0, quantizedKVCache(), /*allowPagedBlackwell=*/!mSupportsBoundedKVCache,
         /*requirePagedRagged=*/mEnableAttentionSink != 0);
     mContextFMHABackend = fmhaSelection.backend;
     mCanImplementFMHA = fmhaSelection.canImplement;
+    ELLM_CHECK(!mEnableInt8KVCache || mContextFMHABackend != ContextFMHABackend::kCUTE_DSL_FMHA_BLACKWELL,
+        "INT8 KV cache prefill runs on FMHA-v2 with a dequantising gather; Blackwell paged FMHA is not supported.");
     // Tree-attention layers apply sinks in speculative tree decode (CTM or XQA); enqueue rejects sinks in prefill.
     ELLM_CHECK(!mEnableAttentionSink || mEnableTreeAttention || mCanImplementFMHA,
         "Learned attention sinks require a supported ragged paged kernel for this head shape, KV dtype, CUDA, and SM.");
@@ -781,6 +812,7 @@ AttentionPlugin::AttentionPlugin(std::string const& name, PluginFieldCollection 
     , mExternalKVPrefix(parsePluginScalarField<int32_t>("external_kv_prefix", fc).value_or(0))
     , mFp8KVPrefix(parsePluginScalarField<int32_t>("fp8_kv_prefix", fc).value_or(0))
     , mEnableFp8KVCache(parsePluginScalarField<int32_t>("enable_fp8_kv_cache", fc).value_or(0))
+    , mEnableInt8KVCache(parsePluginScalarField<int32_t>("enable_int8_kv_cache", fc).value_or(0))
     , mSlidingWindowSize(parsePluginScalarField<int32_t>("sliding_window_size", fc).value_or(-1))
     , mSupportsBoundedKVCache(parsePluginScalarField<int32_t>("supports_bounded_kv_cache", fc).value_or(0) != 0)
     , mTpSize(parsePluginScalarField<int32_t>("tp_size", fc).value_or(1))
@@ -833,7 +865,7 @@ AttentionPlugin::AttentionPlugin(std::string const& name, PluginFieldCollection 
         }
     }
 
-    if (!mEnableFp8KVCache && !mFp8KVPrefix)
+    if (!mEnableFp8KVCache && !mEnableInt8KVCache && !mFp8KVPrefix)
     {
         mQkvScales = {1.f, 1.f, 1.f};
     }
@@ -846,6 +878,18 @@ AttentionPlugin::AttentionPlugin(std::string const& name, PluginFieldCollection 
 
     mSMVersion = getSMVersion();
     mCtmDecodeOnly = decodesOnCtmOnly(mSMVersion, mTpSize);
+    // Fork: symmetric INT8 KV (1) and INT8 K with V packed to 4 bits (2, K8V4); per-layer K/V scales from qkv_scales.
+    ELLM_CHECK(!(mEnableFp8KVCache && mEnableInt8KVCache), "FP8 and INT8 KV cache are mutually exclusive.");
+    ELLM_CHECK(mEnableInt8KVCache >= 0 && mEnableInt8KVCache <= 2, "enable_int8_kv_cache must be 0, 1 or 2.");
+    ELLM_CHECK(!mEnableInt8KVCache || mQkvScales.size() == 3, "INT8 KV cache requires qkv_scales [q, k, v].");
+    ELLM_CHECK(!mEnableInt8KVCache
+            || (!mExternalKVPrefix && !mEnableVisionBlockAttention && !mEnableAttentionSink && !mSupportsBoundedKVCache),
+        "INT8 KV cache is not supported with an external KV prefix, vision blocks, attention sinks or a bounded "
+        "SWA cache.");
+    ELLM_CHECK(!packedV4KVCache() || (mHeadSize == 256 && mSlidingWindowSize <= 0),
+        "Packed 4-bit V (enable_int8_kv_cache = 2) is implemented for head_dim 256 full attention only.");
+    ELLM_CHECK(!mEnableInt8KVCache || (mSMVersion >= 80 && !mCtmDecodeOnly),
+        "INT8 KV cache requires SM80 or newer and XQA decode (no CTM-only decode).");
     ELLM_CHECK(!mExternalKVPrefix
             || (!mEnableFp8KVCache && mHeadSize == 128 && mDataType == DataType::kHALF && !mEnableTreeAttention
                 && !mEnableVisionBlockAttention && !mEnableKVShared && !mEnableQKNorm && !mSupportsBoundedKVCache
@@ -857,10 +901,12 @@ AttentionPlugin::AttentionPlugin(std::string const& name, PluginFieldCollection 
     applyThorSMRenumberWAR(mSMVersion);
 
     FMHAKernelSelection const fmhaSelection = selectFMHAKernels(mNumQHeads, mNumKVHeads, mHeadSize, mSMVersion,
-        mDataType, mSlidingWindowSize > 0, mEnableFp8KVCache,
+        mDataType, mSlidingWindowSize > 0, quantizedKVCache(),
         /*allowPagedBlackwell=*/!mSupportsBoundedKVCache, /*requirePagedRagged=*/mEnableAttentionSink != 0);
     mContextFMHABackend = fmhaSelection.backend;
     mCanImplementFMHA = fmhaSelection.canImplement;
+    ELLM_CHECK(!mEnableInt8KVCache || mContextFMHABackend != ContextFMHABackend::kCUTE_DSL_FMHA_BLACKWELL,
+        "INT8 KV cache prefill runs on FMHA-v2 with a dequantising gather; Blackwell paged FMHA is not supported.");
     // Tree-attention layers apply sinks in speculative tree decode (CTM or XQA); enqueue rejects sinks in prefill.
     ELLM_CHECK(!mEnableAttentionSink || mEnableTreeAttention || mCanImplementFMHA,
         "Learned attention sinks require a supported ragged paged kernel for this head shape, KV dtype, CUDA, and SM.");
@@ -1051,7 +1097,7 @@ XQAJitKey AttentionPlugin::getXQAJitKey() const noexcept
     XQAJitKey key{};
     key.sm = mSMVersion;
     key.dataType = fromTrt(mDataType);
-    key.kvDataType = fromTrt(selectKvCacheDataType(mEnableFp8KVCache));
+    key.kvDataType = fromTrt(xqaKVDataType());
     key.headSize = mHeadSize;
     key.qHeadsPerKv = mNumKVHeads > 0 ? mNumQHeads / mNumKVHeads : 0;
     key.tokensPerPage = rt::kTOKENS_PER_PAGE;
@@ -1080,7 +1126,8 @@ ContextFMHABackend AttentionPlugin::selectCompactPrefillBackend() const noexcept
 bool AttentionPlugin::supportsCompactPhase(int64_t qkvWidth) const noexcept
 {
     bool const qOnly = qkvWidth <= 0 || qkvWidth == static_cast<int64_t>(mNumQHeads) * mHeadSize;
-    return !mExternalKVPrefix && attentionCompactSupport(layerTraits(qOnly)).supported;
+    // Fork: the compact phase has no INT8/K8V4 KV path.
+    return !mExternalKVPrefix && !mEnableInt8KVCache && attentionCompactSupport(layerTraits(qOnly)).supported;
 }
 
 void AttentionPlugin::compileXQAJitKernelForBuild()
@@ -1188,7 +1235,7 @@ IPluginV3* AttentionPlugin::clone() noexcept
         // by construction.
         auto p = std::make_unique<AttentionPlugin>(mLayerName, mNumQHeads, mNumKVHeads, mHeadSize, mEnableTreeAttention,
             mEnableFp8KVCache, mEnableVisionBlockAttention, mEnableContextMaskSelector, mSupportsBoundedKVCache,
-            mSlidingWindowSize, mQkvScales, mAttentionScale, mTpSize, mExternalKVPrefix, mFp8KVPrefix);
+            mSlidingWindowSize, mQkvScales, mAttentionScale, mTpSize, mExternalKVPrefix, mFp8KVPrefix, mEnableInt8KVCache);
         p->mEnableQKNorm = mEnableQKNorm;
         p->mQKNormPostRope = mQKNormPostRope;
         p->mEnableKVShared = mEnableKVShared;
@@ -1329,7 +1376,7 @@ bool AttentionPlugin::supportsFormatCombination(
     };
 
     auto checkKVCache = [this](PluginTensorDesc const& tensorDesc) {
-        return isKVCacheDescriptor(tensorDesc, mEnableFp8KVCache)
+        return isKVCacheDescriptor(tensorDesc, kvCacheDataType())
             && isPagedPoolShape(tensorDesc.dims, mNumKVHeads, mHeadSize, true);
     };
 
@@ -1449,7 +1496,7 @@ bool AttentionPlugin::supportsFormatCombination(
         {
             if (pos == inputLayout.prefixPool)
             {
-                result = isKVCacheDescriptor(inOut[pos].desc, mFp8KVPrefix) && inOut[pos].desc.dims.d[3] == mNumKVHeads
+                result = isKVCacheDescriptor(inOut[pos].desc, mFp8KVPrefix ? DataType::kFP8 : DataType::kHALF) && inOut[pos].desc.dims.d[3] == mNumKVHeads
                     && inOut[pos].desc.dims.d[4] == mHeadSize;
             }
             if (pos == inputLayout.prefixPageTable)
@@ -1538,8 +1585,8 @@ int32_t AttentionPlugin::configurePlugin(
         return -1;
     }
 
-    bool const matchingDescriptors = isKVCacheDescriptor(in[kIN_KV_CACHE_IDX].desc, mEnableFp8KVCache)
-        && isKVCacheDescriptor(out[kOUT_KV_CACHE_IDX].desc, mEnableFp8KVCache)
+    bool const matchingDescriptors = isKVCacheDescriptor(in[kIN_KV_CACHE_IDX].desc, kvCacheDataType())
+        && isKVCacheDescriptor(out[kOUT_KV_CACHE_IDX].desc, kvCacheDataType())
         && isKVPageTableDescriptor(in[kIN_KV_PAGE_TABLE_IDX].desc);
     int32_t const swaModeIdx = inputLayout.swaCacheMode;
     bool const validSwaModeProfile = !mSupportsBoundedKVCache
@@ -1569,7 +1616,7 @@ int32_t AttentionPlugin::configurePlugin(
     {
         auto const& pool = in[inputLayout.prefixPool];
         auto const& table = in[inputLayout.prefixPageTable];
-        bool const valid = isKVCacheDescriptor(pool.desc, mFp8KVPrefix) && isKVPageTableDescriptor(table.desc)
+        bool const valid = isKVCacheDescriptor(pool.desc, mFp8KVPrefix ? DataType::kFP8 : DataType::kHALF) && isKVPageTableDescriptor(table.desc)
             && hasConcretePagedKVContract(in[kIN_QKV_IDX].min, in[kIN_QUERY_LENGTH_IDX].min, pool.min, pool.min,
                 table.min, mNumKVHeads, mHeadSize, false)
             && hasConcretePagedKVContract(in[kIN_QKV_IDX].opt, in[kIN_QUERY_LENGTH_IDX].opt, pool.opt, pool.opt,
@@ -1688,7 +1735,7 @@ size_t AttentionPlugin::getWorkspaceSize(DynamicPluginTensorDesc const* inputs, 
     }
     if (!mCtmDecodeOnly && mEnableTreeAttention == 0)
     {
-        DecoderXQARunner const runner(fromTrt(mDataType), fromTrt(selectKvCacheDataType(mEnableFp8KVCache)),
+        DecoderXQARunner const runner(fromTrt(mDataType), fromTrt(xqaKVDataType()),
             maxBatchSize, mNumQHeads, mNumKVHeads, mHeadSize, mSMVersion);
         workspaceSize += runner.getWorkspaceSize(static_cast<uint32_t>(maxKVCacheCapacity));
     }
@@ -1716,6 +1763,7 @@ int32_t AttentionPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensor
     // enqueue instead.
     try
     {
+        kernel::ScopedVInt4WriteMode const vWriteMode(packedV4KVCache());
         return enqueueImpl(inputDesc, outputDesc, inputs, outputs, workspace, stream);
     }
     catch (std::exception const& e)
@@ -1761,7 +1809,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
     check::check(inputDesc != nullptr && outputDesc != nullptr && inputs != nullptr && outputs != nullptr,
         "AttentionPlugin received null enqueue descriptors or bindings.");
     check::check(hasConcretePagedKVContract(
-                     inputDesc, outputDesc, mNumKVHeads, mHeadSize, mEnableFp8KVCache, mSupportsBoundedKVCache),
+                     inputDesc, outputDesc, mNumKVHeads, mHeadSize, kvCacheDataType(), mSupportsBoundedKVCache),
         "AttentionPlugin requires kv_cache pool [2, N, kTOKENS_PER_PAGE, numKVHeads, headDim], identical KV input "
         "and output shapes, and INT32 LINEAR kv_page_table [B, 2, M] with B matching packed QKV and M <= N.");
     check::check(inputs[kIN_KV_CACHE_IDX] != nullptr && inputs[kIN_KV_PAGE_TABLE_IDX] != nullptr
@@ -1781,7 +1829,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
             "Separate-prefix attention requires the action non-causal execution phase.");
         auto const& prefixDesc = inputDesc[inputLayout.prefixPool];
         auto const& prefixTableDesc = inputDesc[inputLayout.prefixPageTable];
-        check::check(isKVCacheDescriptor(prefixDesc, mFp8KVPrefix) && prefixDesc.dims.d[3] == mNumKVHeads
+        check::check(isKVCacheDescriptor(prefixDesc, mFp8KVPrefix ? DataType::kFP8 : DataType::kHALF) && prefixDesc.dims.d[3] == mNumKVHeads
                 && prefixDesc.dims.d[4] == mHeadSize && isKVPageTableDescriptor(prefixTableDesc)
                 && prefixTableDesc.dims.d[0] == batch && prefixTableDesc.dims.d[2] <= prefixDesc.dims.d[1],
             "Invalid retained prefix pool/table.");
@@ -1924,9 +1972,9 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
     // unwritten by every shared-KV path below.
     PluginTensorDesc const& kvCacheInputDesc = inputDesc[kIN_KV_CACHE_IDX];
     rt::Tensor pastKVCacheTensor(const_cast<void*>(inputs[kIN_KV_CACHE_IDX]), rt::toCoords(kvCacheInputDesc.dims),
-        rt::DeviceType::kGPU, fromTrt(kvCacheInputDesc.type));
+        rt::DeviceType::kGPU, kvPoolViewType(kvCacheInputDesc.type));
     rt::Tensor presentKVCacheTensor(outputs[kOUT_KV_CACHE_IDX], rt::toCoords(kvCacheInputDesc.dims),
-        rt::DeviceType::kGPU, fromTrt(kvCacheInputDesc.type));
+        rt::DeviceType::kGPU, kvPoolViewType(kvCacheInputDesc.type));
     rt::Tensor& kvCacheTensor = sharedKV ? pastKVCacheTensor : presentKVCacheTensor;
     // numPages feeds native paged CuTe DSL prefill; writes and XQA decode derive
     // capacity from the page table.
@@ -2068,7 +2116,8 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
         bool const useSwaChunkAssembly = executionMode == AttentionExecutionMode::kCHUNKED_PREFILL
             && mSupportsBoundedKVCache && (useBoundedSwaCache || mEnableFp8KVCache);
         bool const useDenseSwaCurrentKV = useBoundedSwaCache || (mSupportsBoundedKVCache && mEnableFp8KVCache);
-        bool const useSharedFp8FMHAV2 = sharedKV && mEnableFp8KVCache;
+        // A quantized (FP8 or fork INT8) donor pool is read through the dequantising gather and dense FMHA-v2.
+        bool const useSharedFp8FMHAV2 = sharedKV && quantizedKVCache();
         if (mEnableAttentionSink)
         {
             check::check(!usePaddingContextMask && !useBoundedSwaCache && !useSwaChunkAssembly && !mEnableFp8KVCache
@@ -2080,10 +2129,10 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
         // Optimized CuTe DSL FMHA consumes FP8 Q/K/V directly; FMHA-v2 retains the page-table-aware
         // gather that dequantizes K/V to FP16 before launching a dense kernel. Both need an FMHA
         // backend, so mCanImplementFMHA alone decides whether either route is available.
-        if (mEnableFp8KVCache && executionMode == AttentionExecutionMode::kCHUNKED_PREFILL && !mCanImplementFMHA)
+        if (quantizedKVCache() && executionMode == AttentionExecutionMode::kCHUNKED_PREFILL && !mCanImplementFMHA)
         {
             LOG_ERROR(
-                "AttentionPlugin: FP8 KV cache chunked prefill has no direct or split-KV FMHA backend for "
+                "AttentionPlugin: FP8/INT8 KV cache chunked prefill has no direct or split-KV FMHA backend for "
                 "headSize=%d on SM %d.",
                 mHeadSize, mSMVersion);
             return -1;
@@ -2266,7 +2315,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                 auto [kSplit, vSplit]
                     = splitPagedKV(kvCacheTensor, pageTable, kvCacheEndIdxsTensor.dataPointer<int32_t>(),
                         maxPagesPerSeq, alignedWorkspacePtr, runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize,
-                        /*seqLen=*/runtimeSeqLen, kScale, vScale, stream);
+                        /*seqLen=*/runtimeSeqLen, kScale, vScale, stream, -1, -1, false, packedV4KVCache());
                 int32_t const slidingWindow = mSlidingWindowSize - 1;
                 CuteDslFMHAV2Runner runner(
                     mNumQHeads, mNumKVHeads, mHeadSize, runtimeBatchSize, runtimeSeqLen, runtimeSeqLen);
@@ -2300,7 +2349,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
         }
 #ifdef CUTE_DSL_FMHA_BLACKWELL_ENABLED
         if (!fmhaKernelPreflighted && mContextFMHABackend == ContextFMHABackend::kCUTE_DSL_FMHA_BLACKWELL
-            && (!usePaddingContextMask || mCanImplementPaddingFMHA) && !(mEnableFp8KVCache && sharedKV)
+            && (!usePaddingContextMask || mCanImplementPaddingFMHA) && !(quantizedKVCache() && sharedKV)
             && !useSwaChunkAssembly)
         {
             int32_t const slidingWindow
@@ -2323,7 +2372,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
         {
             bool const useSmallD64 = executionMode == AttentionExecutionMode::kNORMAL_PREFILL;
             bool const boundedSwaDense = useDenseSwaCurrentKV || useSwaChunkAssembly;
-            bool const useNativePagedFMHA = !boundedSwaDense && !usePaddingContextMask && !mEnableFp8KVCache;
+            bool const useNativePagedFMHA = !boundedSwaDense && !usePaddingContextMask && !quantizedKVCache();
             int32_t const boundedKVSeqLen = executionMode == AttentionExecutionMode::kCHUNKED_PREFILL
                 ? mSlidingWindowSize + runtimeSeqLen
                 : runtimeSeqLen;
@@ -2467,7 +2516,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
             // Run FMHA reading from the donor's KV cache (bound to this layer's KV cache input).
 #ifdef CUTE_DSL_FMHA_BLACKWELL_ENABLED
             if (mContextFMHABackend == ContextFMHABackend::kCUTE_DSL_FMHA_BLACKWELL
-                && (!usePaddingContextMask || mCanImplementPaddingFMHA) && !mEnableFp8KVCache)
+                && (!usePaddingContextMask || mCanImplementPaddingFMHA) && !quantizedKVCache())
             {
                 // CuTe DSL FMHA reads the paged KV pool natively.
                 // Padding attention is dense and consumes actual KV lengths;
@@ -2497,7 +2546,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                     && (!usePaddingContextMask || mCanImplementPaddingFMHA))
             {
                 int32_t const slidingWindow = mSlidingWindowSize > 0 ? mSlidingWindowSize - 1 : INT_MAX;
-                if (!usePaddingContextMask && !mEnableFp8KVCache)
+                if (!usePaddingContextMask && !quantizedKVCache())
                 {
                     LOG_DEBUG(
                         "AttentionPlugin: shared-KV %s prefill via native paged FP16 FMHA-v2 "
@@ -2523,7 +2572,8 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                     int32_t const splitSeqLen = splitLenForFallback();
                     auto [kSplit, vSplit] = splitPagedKV(kvCacheTensor, pageTable,
                         kvCacheEndIdxsTensor.dataPointer<int32_t>(), maxPagesPerSeq, alignedWorkspacePtr,
-                        runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize, splitSeqLen, kScale, vScale, stream);
+                        runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize, splitSeqLen, kScale, vScale, stream,
+                        -1, -1, false, packedV4KVCache());
                     int32_t const kvExtent = physicalLenForFallback();
                     auto const [blockBegin, blockEnd]
                         = usePaddingContextMask ? paddingBlockRanges() : std::pair<int32_t const*, int32_t const*>{};
@@ -2643,7 +2693,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                         pageTable,                                 // page table [b, 2, maxPagesPerSeq]
                         attentionOutputTensor.dataPointer<half>(), // O  [b, s_q, h_q, d] FP16
                         fmhaCuKVSeqLens, 2 * numPages, maxPagesPerSeq, rt::kTOKENS_PER_PAGE,
-                        fromTrt(selectKvCacheDataType(mEnableFp8KVCache)), stream, mAttentionScale, slidingWindow,
+                        fromTrt(kvCacheDataType()), stream, mAttentionScale, slidingWindow,
                         /*fp8Input=*/true, qScale, kScale, vScale, !usePaddingContextMask))
                 {
                     return -1;
@@ -2685,7 +2735,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
             qInputTensor = assignTensorFromWorkspace(
                 alignedWorkspacePtr, {runtimeBatchSize, runtimeSeqLen, mNumQHeads, mHeadSize}, DataType::kHALF);
 
-            if (!mEnableFp8KVCache && !usePaddingContextMask && !useBoundedSwaCache)
+            if (!quantizedKVCache() && !usePaddingContextMask && !useBoundedSwaCache)
             {
                 // FP16 causal/sliding prefill writes K/V to the cache and reads that paged pool directly.
                 kernel::launchApplyRopeFromPackedToSplit(ropeCosSinTensor,
@@ -2729,7 +2779,8 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                     int32_t const splitSeqLen = splitLenForFallback();
                     auto [kSplit, vSplit] = splitPagedKV(kvCacheTensor, pageTable,
                         kvCacheEndIdxsTensor.dataPointer<int32_t>(), maxPagesPerSeq, alignedWorkspacePtr,
-                        runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize, splitSeqLen, kScale, vScale, stream);
+                        runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize, splitSeqLen, kScale, vScale, stream,
+                        -1, -1, false, packedV4KVCache());
                     auto const [blockBegin, blockEnd]
                         = usePaddingContextMask ? paddingBlockRanges() : std::pair<int32_t const*, int32_t const*>{};
                     CuteDslFMHAV2Runner runner(mNumQHeads, mNumKVHeads, mHeadSize, runtimeBatchSize, runtimeSeqLen,
@@ -2924,14 +2975,15 @@ int32_t AttentionPlugin::enqueueDecodeRows(
             return -1;
         }
         // XQA decode kernel dispatch (the decode backend on pre-Blackwell SMs).
-        auto xqaRunner = DecoderXQARunner(fromTrt(mDataType), fromTrt(selectKvCacheDataType(mEnableFp8KVCache)),
+        auto xqaRunner = DecoderXQARunner(fromTrt(mDataType), fromTrt(xqaKVDataType()),
             runtimeBatchSize, mNumQHeads, mNumKVHeads, mHeadSize, mSMVersion);
         XQALaunchParams params = xqaRunner.initXQAParams();
         params.attentionScale = mAttentionScale;
-        if (mEnableFp8KVCache)
+        if (quantizedKVCache())
         {
             params.kScale = kScale;
-            params.vScale = vScale;
+            // Packed V rows carry their own scales, so the kernel must not rescale the output.
+            params.vScale = packedV4KVCache() ? 1.0F : vScale;
         }
         params.output = outputPtr;
         params.qInputPtr = qPtr;
@@ -2942,6 +2994,15 @@ int32_t AttentionPlugin::enqueueDecodeRows(
         params.kvCache.capacity = static_cast<uint32_t>(kvCacheCapacity);
         params.kvCache.pageList = rows.pageTable;
         params.kvCache.tokensPerPage = static_cast<uint32_t>(rt::kTOKENS_PER_PAGE);
+        if (packedV4KVCache())
+        {
+            // K8V4: the V plane (160-byte rows) sits at the end of the pool, after the full-size K plane.
+            int64_t const numPages = rows.kvCache.getShape()[1];
+            int64_t const rowsPerPage = static_cast<int64_t>(rt::kTOKENS_PER_PAGE) * mNumKVHeads;
+            int64_t const planeBytes = numPages * rowsPerPage * mHeadSize;
+            int64_t const vPlaneBytes = numPages * rowsPerPage * kernel::kVInt4PackedUsedBytes;
+            params.kvCache.vData = static_cast<std::byte const*>(rows.kvCache.rawPointer()) + planeBytes - vPlaneBytes;
+        }
         params.slidingWinSize = mSlidingWindowSize > 0 ? static_cast<uint32_t>(mSlidingWindowSize) : 0U;
         params.attentionSinks = rows.attentionSinks;
         if (tree)
@@ -3022,7 +3083,7 @@ int32_t AttentionPlugin::enqueueCompactImpl(PluginTensorDesc const* inputDesc, P
     PluginTensorDesc const& kvCacheDesc = inputDesc[kIN_KV_CACHE_IDX];
     void* const kvCachePtr = sharedKV ? const_cast<void*>(inputs[kIN_KV_CACHE_IDX]) : outputs[kOUT_KV_CACHE_IDX];
     rt::Tensor kvCacheTensor(
-        kvCachePtr, rt::toCoords(kvCacheDesc.dims), rt::DeviceType::kGPU, fromTrt(kvCacheDesc.type));
+        kvCachePtr, rt::toCoords(kvCacheDesc.dims), rt::DeviceType::kGPU, kvPoolViewType(kvCacheDesc.type));
     int32_t const numPages = static_cast<int32_t>(kvCacheDesc.dims.d[1]);
     int32_t const maxPagesPerSeq = static_cast<int32_t>(inputDesc[kIN_KV_PAGE_TABLE_IDX].dims.d[2]);
     // Fork: a draft KV ring (--draft-kv-ring-pages) maps a full-width table onto fewer pool pages (j -> j % ring).
@@ -3264,7 +3325,7 @@ int32_t AttentionPlugin::onShapeChange(
             expectedNbInputs, kNUM_REQUIRED_OUTPUTS, nbInputs, nbOutputs);
         return -1;
     }
-    if (!hasConcretePagedKVContract(in, out, mNumKVHeads, mHeadSize, mEnableFp8KVCache, mSupportsBoundedKVCache))
+    if (!hasConcretePagedKVContract(in, out, mNumKVHeads, mHeadSize, kvCacheDataType(), mSupportsBoundedKVCache))
     {
         LOG_ERROR(
             "AttentionPlugin: kv_cache must use pool shape [2, N, %d, %d, %d], preserve its output shape, and "
@@ -3277,7 +3338,7 @@ int32_t AttentionPlugin::onShapeChange(
     {
         auto const& pool = in[inputLayout.prefixPool];
         auto const& table = in[inputLayout.prefixPageTable];
-        if (!isKVCacheDescriptor(pool, mFp8KVPrefix) || !isKVPageTableDescriptor(table)
+        if (!isKVCacheDescriptor(pool, mFp8KVPrefix ? DataType::kFP8 : DataType::kHALF) || !isKVPageTableDescriptor(table)
             || !hasConcretePagedKVContract(in[kIN_QKV_IDX].dims, in[kIN_QUERY_LENGTH_IDX].dims, pool.dims, pool.dims,
                 table.dims, mNumKVHeads, mHeadSize, false))
         {
@@ -3311,7 +3372,7 @@ int32_t AttentionPlugin::onShapeChange(
     }
     try
     {
-        DecoderXQARunner const runner(fromTrt(mDataType), fromTrt(selectKvCacheDataType(mEnableFp8KVCache)),
+        DecoderXQARunner const runner(fromTrt(mDataType), fromTrt(xqaKVDataType()),
             in[kIN_QUERY_LENGTH_IDX].dims.d[0], mNumQHeads, mNumKVHeads, mHeadSize, mSMVersion);
         uint32_t const capacity = static_cast<uint32_t>(in[kIN_KV_PAGE_TABLE_IDX].dims.d[2] * rt::kTOKENS_PER_PAGE);
         if (!mCtmDecodeOnly && mEnableTreeAttention == 0 && mXqaSemaphores.isEmpty()
@@ -3359,6 +3420,7 @@ PluginFieldCollection const* AttentionPlugin::getFieldsToSerialize() noexcept
     mDataToSerialize.emplace_back("external_kv_prefix", &mExternalKVPrefix, PluginFieldType::kINT32, 1);
     mDataToSerialize.emplace_back("fp8_kv_prefix", &mFp8KVPrefix, PluginFieldType::kINT32, 1);
     mDataToSerialize.emplace_back("enable_fp8_kv_cache", &mEnableFp8KVCache, PluginFieldType::kINT32, 1);
+    mDataToSerialize.emplace_back("enable_int8_kv_cache", &mEnableInt8KVCache, PluginFieldType::kINT32, 1);
     mDataToSerialize.emplace_back(
         "enable_vision_block_attention", &mEnableVisionBlockAttention, PluginFieldType::kINT32, 1);
     mDataToSerialize.emplace_back(
@@ -3412,6 +3474,8 @@ AttentionPluginCreator::AttentionPluginCreator()
     mPluginAttributes.emplace_back(PluginField("external_kv_prefix", nullptr, PluginFieldType::kINT32, 0));
     mPluginAttributes.emplace_back(PluginField("fp8_kv_prefix", nullptr, PluginFieldType::kINT32, 0));
     mPluginAttributes.emplace_back(PluginField("enable_fp8_kv_cache", nullptr, PluginFieldType::kINT32, 0));
+    // Fork, optional (default 0): 1 = symmetric INT8 KV, 2 = INT8 K with V packed to 4 bits; scales from qkv_scales.
+    mPluginAttributes.emplace_back(PluginField("enable_int8_kv_cache", nullptr, PluginFieldType::kINT32, 0));
     mPluginAttributes.emplace_back(PluginField("enable_vision_block_attention", nullptr, PluginFieldType::kINT32, 0));
     mPluginAttributes.emplace_back(PluginField("enable_context_mask_selector", nullptr, PluginFieldType::kINT32, 0));
     // Sliding window size (-1 = no sliding window, >0 = window size)
