@@ -272,3 +272,26 @@ rejected hunks by hand (upstream equivalent wins when one exists).
   reuse now points at onnx_merge/llm/external_int4_moe_weights.safetensors (same inode). Free 11 GB.
 - ckpt_up_mtp = ckpt_up hard links + gptq_mtp experts + 29 FP16 mtp.* tensors (mk_ckpt_up_mtp.py). Pipeline
   merge_qwen4_mtp.sh: export --mtp -> onnx_merge_mtp, engine_merge_mtp (verify 4 / draft 4), smoke chat + needle_8k.
+
+## 2026-12-06 — dev sync (branch merge/dev-sync, b556c13): fork dev 58273e6 + SenseNova-Loop (edge-llm-ink e801a5d, 518f85d)
+User 2026-12-06: finish all ports before dev / PoC ("i guess finish ports"). The merged tree branched from dev at 65cfd67 and
+lacked 87 dev commits (Inkling 2 line, DFlash2 drafter perf, INT8 mma GEMM, MoE decode routing 5181191/4dfcf45) plus the
+local-only SenseNova-Loop family. 40 conflicted files, all resolved:
+- Moved files (upstream experimental/* -> tensorrt_edgellm/*): dev edits re-applied by hand (server parser choices "inkling",
+  prepare_gated_int4_weights group_size, cli EDGELLM_BUILD_SPEC_ROLE, dflash2 looped-tap limit, inkling2_attention appended
+  to functional/attention.py). Model packages inkling2/, sensenova_loop/ git-mv'd into tensorrt_edgellm/builder/models
+  (relative imports, registry entries merged).
+- Builder: Inkling kv_bounded_entries -> upstream per-layer capacities (builder profiles; runtime_config legacy
+  kv_layer_configs + dense layers table); ragged: no table/mode pairing check (Inkling passes the table only);
+  backend affine INT4 (SenseNova AWQ zero points) on upstream checkpoint_parameter; linear fast GEMV paths kept;
+  int4_moe = upstream activation_type + dev softcap/NVFP4/route_bias/prefetch; nvfp4_a16_moe weight_bindings + softcap.
+- C++: FMHA INT8 paged runner (KV-quant port pieces from dev, types renamed); engine config inklingVerifyTokens +
+  specTapBound with upstream's layer table; SWA mode binding INT8 or INT32; vanilla decoder: upstream rewrite + dev chain
+  verification members; NVFP4-A16 MoE: GeGLU (upstream) + softcap SwiGLU (dev); int4MoePlugin: dev decode routing
+  (<= 128 experts, zeroes Marlin locks) first, this branch's wide fused routing (+ top-k, <= 1024 experts) when dev's
+  cannot run (Qwen4/CyberTiel 256 experts); context cache deployment swaConfig + multiTokenDecodeSteps.
+- PENDING PORTS created by this sync (merge-deferred/): host-resident external/checkpoint weights (EDGELLM_HOST_*_WEIGHTS,
+  dGPU; externalWeightManager refactored upstream), memory metrics + host SWA prefix cache + KV trim/shrink + expert-cache
+  growth (llmRankRuntime dev file in merge-deferred/port1/; joins port #1), MambaCacheManager conv-only scatter (upstream
+  deleted the manager; Inkling chain verify), NVFP4-A16 softcap test cases (test restructured upstream), pybind memory
+  fields (stats page; nanobind exposes none).
