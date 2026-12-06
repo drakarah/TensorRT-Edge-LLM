@@ -274,6 +274,8 @@ def build_runtime_config(cfg: DeviceConfig, args) -> Dict[str, Any]:
         } for index in range(cfg.num_hidden_layers)]
 
     capacities = bounded_kv_capacities(cfg, args)
+    # Fork: a looped model (Inkling 2, SenseNova-Loop) lists more layer executions than it stores layers.
+    capacities = list(capacities) + [0] * max(0, len(cfg.layer_types or []) - len(capacities))
     if any(capacities):
         out["layer_types"] = ["attention"] * cfg.num_hidden_layers
         out["kv_layer_configs"] = [

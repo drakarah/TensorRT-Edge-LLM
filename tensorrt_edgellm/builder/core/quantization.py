@@ -861,7 +861,8 @@ def _normalize_kv(value: Optional[str]) -> Optional[str]:
 def parse_quantization(model_dir: str,
                        root: dict,
                        component: dict,
-                       conversion: Optional[ModuleType] = None) -> QuantConfig:
+                       conversion: Optional[ModuleType] = None,
+                       quantize_activations: bool = True) -> QuantConfig:
     """Parse the checkpoint's quantization; ``EDGELLM_INT8_KV_SCALES`` adds an INT8 KV cache.
 
     The KV storage is not a property of the checkpoint for INT8, so it is applied once here for every
@@ -869,7 +870,7 @@ def parse_quantization(model_dir: str,
     """
     from . import int8_kv
     quant = _parse_quantization_checkpoint(model_dir, root, component,
-                                           conversion)
+                                           conversion, quantize_activations)
     # A block drafter (DFlash) keeps an FP16 KV cache: its engine declares FP16 pools whatever the base uses.
     block_draft = bool(root.get("dflash_config") or component.get("dflash_config"))
     if int8_kv.requested() and not block_draft:
