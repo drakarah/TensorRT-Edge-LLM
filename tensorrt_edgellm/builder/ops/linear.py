@@ -14,6 +14,7 @@
 # limitations under the License.
 """Checkpoint-backed dense projection shared by model families."""
 
+import os
 from dataclasses import replace
 from typing import Optional, Sequence
 
@@ -21,6 +22,8 @@ import numpy as np
 import tensorrt as trt
 
 from ..core import quantization, weight_policy
+from ..core.weights import LinearWeights
+from ..weight_packing import int4 as int4_pack
 from . import functional as F
 from .module import BuildContext, Module
 
@@ -141,6 +144,21 @@ class Linear(Module):
                               and not self.has_adapter() and
                               (not self.ctx.options.sm12x
                                or self.ctx.options.sm12x_nvfp4_gemm_allreduce))
+        if (quant_type == quantization.QUANT_FP8 and self._fp8_gemv_enabled() and rank == 2 and self.cfg.tp_size == 1
+                and not self.has_adapter() and not self._uses_lora()):
+            fp8 = self._fp8_gemv(hidden_states)
+            if fp8 is not None:
+                return fp8
+        if (quant_type == quantization.QUANT_FP16 and self._int4_gemv_enabled() and rank == 2 and self.cfg.tp_size == 1
+                and not self.has_adapter() and not self._uses_lora()):
+            int4 = self._int4_gemv(hidden_states, rank)
+            if int4 is not None:
+                return int4
+        if (quant_type == quantization.QUANT_FP16 and self._int8_gemv_enabled() and rank == 2 and self.cfg.tp_size == 1
+                and not self.has_adapter() and not self._uses_lora()):
+            int8 = self._int8_gemv(hidden_states)
+            if int8 is not None:
+                return int8
         full_descriptor = self._full_descriptor(quant_type, use_fused_nvfp4_tp)
         descriptor = self.weights.shard_linear(full_descriptor, tp_mode,
                                                self.cfg.tp_size,
@@ -174,6 +192,120 @@ class Linear(Module):
         if tp_mode == "row" and self.cfg.tp_size > 1:
             output = F.all_reduce(output, self.cfg.tp_size)
         return output
+
+    def _fp8_gemv_enabled(self) -> bool:
+        """EDGELLM_FP8_GEMV at build: "attn" runs the FP8 projections whose name contains "attn" on the FP8-weight / FP16-activation plugin (decode GEMV at
+        memory bandwidth, tensor-core GEMM for prefill) instead of TensorRT's FP8 matmul; "all" takes every FP8 linear (the LM head already runs at bandwidth)."""
+        mode = os.environ.get("EDGELLM_FP8_GEMV", "")
+        return mode == "all" or (mode == "attn" and "attn" in self.prefix)
+
+    def _int8_gemv_enabled(self) -> bool:
+        """EDGELLM_INT8_GEMV at build: FP16-checkpoint projections run as INT8 weight-only (per-row scale, round-to-nearest) on the FP8-linear plugin's
+        INT8 path. "attn" takes the projections whose name contains "attn", "attn+head" also the LM head ("unembed"), "all" every projection."""
+        mode = os.environ.get("EDGELLM_INT8_GEMV", "")
+        if mode == "all":
+            return True
+        if mode in ("attn", "attn+head") and "attn" in self.prefix:
+            return True
+        return mode == "attn+head" and "unembed" in self.prefix
+
+    def _int4_gemv_enabled(self) -> bool:
+        """EDGELLM_INT4_GEMV at build: like EDGELLM_INT8_GEMV but INT4 (group EDGELLM_INT4_GROUP, default 32, symmetric round-to-nearest with a
+        small clip search, or GPTQ tensors from EDGELLM_INT4_GPTQ_DIR) on the INT4 groupwise plugin of the build's --int4-gemm-plugin-version (1: legacy AWQ GEMV,
+        group 128 only; 2, the builder default: CuTe DSL GEMV and GEMM). Takes precedence over INT8 for the
+        layers it selects, so "attn" with EDGELLM_INT8_GEMV=attn+head gives INT4 projections and an INT8 head."""
+        mode = os.environ.get("EDGELLM_INT4_GEMV", "")
+        if any(x and x in self.prefix for x in os.environ.get("EDGELLM_INT4_EXCLUDE", "").split(",")):
+            return False
+        if mode == "all":
+            return True
+        if mode in ("attn", "attn+head") and "attn" in self.prefix:
+            return True
+        return mode == "attn+head" and "unembed" in self.prefix
+
+    def _int4_gemv(self, hidden_states, rank):
+        descriptor = self.weights.linear(self.prefix, quantization.QUANT_FP16)
+        weight = descriptor.weight
+        group = int(os.environ.get("EDGELLM_INT4_GROUP", "32"))
+        if (descriptor.bias is not None or not isinstance(weight, np.ndarray) or weight.ndim != 2 or weight.dtype.kind not in "fV"
+                or weight.shape[0] % 4 != 0 or weight.shape[1] % 64 != 0 or weight.shape[1] % group != 0):
+            print(f"INT4 GEMV: {self.prefix} stays FP16/INT8 (bias {descriptor.bias is not None}, weight {type(weight).__name__} "
+                  f"{getattr(weight, 'dtype', None)} {getattr(weight, 'shape', None)})", flush=True)
+            return None
+        n, k = weight.shape
+        print(f"INT4 GEMV: {self.prefix} {weight.shape} -> int4 g{group}", flush=True)
+        gptq_dir = os.environ.get("EDGELLM_INT4_GPTQ_DIR", "")
+        if gptq_dir:  # GPTQ result of gptq_dense.py: nibbles [N, K] (value + 8) and fp16 scales [K / group, N]
+            blob = np.load(os.path.join(gptq_dir, self.prefix + ".npz"))
+            nibbles, scales = blob["nibbles"], blob["scales"].astype(np.float16)
+            if nibbles.shape != (n, k) or scales.shape != (k // group, n):
+                raise ValueError(f"{self.prefix}: GPTQ tensors {nibbles.shape} / {scales.shape} do not match {(n, k)} group {group}")
+            packed = int4_pack._pack_for_gemm(nibbles, self.weights.int4_gemm_plugin_version)
+            weights = LinearWeights(quantization.QUANT_INT4_GPTQ, packed, None, weight_scale=scales, group_size=group,
+                                    logical_out_features=n, logical_in_features=k)
+            return F.linear_from_weights(hidden_states, weights, rank, name=self.prefix)
+        nibbles = np.empty((n, k), np.uint8)
+        scales = np.empty((k // group, n), np.float16)
+        ratios = (1.0, 0.92, 0.85, 0.78)  # clip search: the scale is amax / (7.5 / ratio...) per group, best MSE wins
+        step = max(1, 4096 * 2304 // k)
+        for start in range(0, n, step):
+            block = weight[start:start + step].astype(np.float32).reshape(-1, k // group, group)
+            amax = np.maximum(np.abs(block).max(axis=2, keepdims=True), 1e-8)
+            best_err = None
+            for ratio in ratios:
+                scale = (amax * ratio / 7.5).astype(np.float16).astype(np.float32)
+                q = np.clip(np.rint(block / scale), -8, 7)
+                err = ((q * scale - block) ** 2).sum(axis=2, keepdims=True)
+                if best_err is None:
+                    best_err, best_q, best_s = err, q, scale
+                else:
+                    better = err < best_err
+                    best_err = np.where(better, err, best_err)
+                    best_q = np.where(better, q, best_q)
+                    best_s = np.where(better, scale, best_s)
+            nibbles[start:start + step] = (best_q + 8).astype(np.uint8).reshape(-1, k)
+            scales[:, start:start + step] = best_s[:, :, 0].T.astype(np.float16)
+        packed = int4_pack._pack_for_gemm(nibbles, self.weights.int4_gemm_plugin_version)
+        weights = LinearWeights(quantization.QUANT_INT4_GPTQ, packed, None, weight_scale=scales, group_size=group,
+                                logical_out_features=n, logical_in_features=k)
+        return F.linear_from_weights(hidden_states, weights, rank, name=self.prefix)
+
+    def int8_rows(self):
+        """Per-row INT8 quantisation of this FP16 checkpoint projection: (int8 [N, K], float32 scale [N]) or None when it cannot take the INT8 path."""
+        # the FP16 path externalizes dense weights (metadata only); INT8 needs the values to quantize, and bakes the result into the engine
+        descriptor = self.weights.linear(self.prefix, quantization.QUANT_FP16)
+        weight = descriptor.weight
+        if (descriptor.bias is not None or not isinstance(weight, np.ndarray) or weight.ndim != 2 or weight.dtype.kind not in "fV"
+                or weight.shape[0] % 8 != 0 or weight.shape[1] % 32 != 0):
+            print(f"INT8 GEMV: {self.prefix} stays FP16 (bias {descriptor.bias is not None}, weight {type(weight).__name__} "
+                  f"{getattr(weight, 'dtype', None)} {getattr(weight, 'shape', None)})", flush=True)
+            return None
+        print(f"INT8 GEMV: {self.prefix} {weight.shape} -> int8 per-row", flush=True)
+        n, k = weight.shape
+        quantized = np.empty((n, k), np.int8)
+        scale = np.empty((n, ), np.float32)
+        for start in range(0, n, 8192):  # row chunks keep the float32 temporary small (the LM head is 201,024 x 2,304)
+            block = weight[start:start + 8192].astype(np.float32)
+            amax = np.maximum(np.abs(block).max(axis=1), 1e-8)
+            scale[start:start + 8192] = amax / 127.0
+            quantized[start:start + 8192] = np.clip(np.rint(block / scale[start:start + 8192, None]), -127, 127).astype(np.int8)
+        return quantized, scale
+
+    def _int8_gemv(self, hidden_states):
+        rows = self.int8_rows()
+        if rows is None:
+            return None
+        # EDGELLM_INT8_MMA=1 at build: tensor-core kernels over mma-ordered bytes (any token count; verify steps of 3-8 tokens and prefill gain most)
+        mma = os.environ.get("EDGELLM_INT8_MMA") == "1" and rows[0].shape[1] % 64 == 0
+        return F.int8_linear(hidden_states, rows[0], rows[1], name=self.prefix, mma=mma)
+
+    def _fp8_gemv(self, hidden_states):
+        descriptor = self.weight_descriptor()
+        weight = descriptor.weight
+        if (descriptor.bias is not None or not isinstance(weight, np.ndarray) or weight.dtype != np.uint8 or weight.ndim != 2
+                or descriptor.weight_scale is None or weight.shape[0] % 8 != 0 or weight.shape[1] % 32 != 0):
+            return None
+        return F.fp8_linear(hidden_states, weight, descriptor.weight_scale, name=self.prefix)
 
     def forward_f32(self, hidden_states, rank: Optional[int] = None):
         """Apply an FP16 checkpoint projection with FP32 accumulation."""

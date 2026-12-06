@@ -57,10 +57,8 @@ class RaggedDecoderInputs:
         values["spec_verify_layout"] = inputs.get("spec_verify_layout")
         values["swa_kv_page_table"] = inputs.get("swa_kv_page_table")
         values["swa_kv_cache_mode"] = inputs.get("swa_kv_cache_mode")
-        if (values["swa_kv_page_table"]
-                is None) != (values["swa_kv_cache_mode"] is None):
-            raise ValueError(
-                "SWA page table and mode must be supplied together")
+        # Fork: Inkling 2's bounded attention takes the SWA page table without a cache-mode input, so the two are not
+        # required together.
         return cls(**values)
 
 
@@ -68,6 +66,8 @@ def add_ragged_decoder_inputs(
     add_input: Callable[[str, object, tuple], Any],
     *,
     include_logits_indices: bool = True,
+    include_swa: bool = False,
+    swa_mode_dtype=trt.int8,
 ) -> RaggedDecoderInputs:
     """Declare decoder bindings through ``NetworkModule.add_input``."""
 
@@ -87,4 +87,9 @@ def add_ragged_decoder_inputs(
         context_sequence_count_carrier=add_input(
             "context_sequence_count_carrier", trt.int32, (-1, )),
         kv_page_table=add_input("kv_page_table", trt.int32, (-1, 2, -1)),
+        # Bounded sliding-window storage: the sparse window table and the shape-only mode selector ([1] bounded, [0] full)
+        swa_kv_page_table=(add_input("swa_kv_page_table", trt.int32,
+                                     (-1, 2, -1)) if include_swa else None),
+        swa_kv_cache_mode=(add_input("swa_kv_cache_mode", swa_mode_dtype,
+                                     (-1, )) if include_swa else None),
     )

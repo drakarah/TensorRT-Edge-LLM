@@ -35,8 +35,10 @@
 #include <sstream>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 

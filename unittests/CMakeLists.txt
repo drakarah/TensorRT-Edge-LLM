@@ -258,6 +258,30 @@ edgellm_add_unit_test(NAME unitTestKernelsW2A16Gemm DIRS cpp/kernels/gemm)
 edgellm_add_unit_test(NAME unitTestW2A16GemmPlugin DIRS
                       cpp/plugins/w2a16GemmPlugin)
 
+edgellm_add_unit_test(NAME unitTestKernelsInkling2Attention DIRS
+                      cpp/kernels/inkling2Attention)
+
+edgellm_add_unit_test(NAME unitTestKernelsInkling2ShortConv DIRS
+                      cpp/kernels/inkling2ShortConv)
+
+edgellm_add_unit_test(NAME unitTestKernelsInklingDrafter DIRS
+                      cpp/kernels/inklingDrafter)
+
+edgellm_add_unit_test(NAME unitTestKernelsInkling2BlockResidual DIRS
+                      cpp/kernels/inkling2BlockResidual)
+
+edgellm_add_unit_test(NAME unitTestKernelsInkling2MessageGate DIRS
+                      cpp/kernels/inkling2MessageGate)
+
+edgellm_add_unit_test(NAME unitTestKernelsSenseNovaMhc DIRS
+                      cpp/kernels/senseNovaMhc)
+
+edgellm_add_unit_test(NAME unitTestKernelsInkling2NormRoute DIRS
+                      cpp/kernels/inkling2NormRoute)
+
+edgellm_add_unit_test(NAME unitTestKernelsFp8Linear DIRS cpp/kernels/fp8Linear)
+edgellm_add_unit_test(NAME unitTestKernelsInt4Gemv DIRS cpp/kernels/int4GroupwiseGemmKernels)
+
 # CuTe DSL AOT wrappers lower extended launches through the runtime's
 # _cudaLaunchKernelEx entry point. Intercept it only when MoE grouped-GEMM
 # artifacts (the NVFP4 MoE group, the Thor NVFP4-A16 MoE group or the SM12x

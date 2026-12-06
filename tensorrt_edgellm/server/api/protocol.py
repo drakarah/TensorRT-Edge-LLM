@@ -109,6 +109,22 @@ class ChatAudioConfig(AudioGenerationConfig):
     format: Literal["pcm16"] = "pcm16"
 
 
+_PASSTHROUGH_EFFORT_NAMES = frozenset(("minimal", "low", "medium", "high", "xhigh", "max"))
+
+
+def _passthrough_effort(effort: str) -> str:
+    if effort in _PASSTHROUGH_EFFORT_NAMES:
+        return effort
+    try:
+        value = float(effort)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        logger.warning("Unknown reasoning_effort %r, using medium", effort)
+        return "medium"
+    return repr(min(max(value, 0.0), 0.99))
+
+
 class ChatCompletionRequest(OpenAIBaseModel):
     messages: List[Dict[str, Any]]
     model: Optional[str] = None
@@ -251,6 +267,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if effort in ("none", "off", "disabled", "false") or off_requested:
             self.enable_thinking = False
             self.reasoning_effort = None
+        elif effort and os.environ.get("EDGELLM_REASONING_EFFORT_PASSTHROUGH") == "1":
+            # templates that know the OpenAI level names themselves (Inkling 2: minimal..max or a number in [0, 0.99]);
+            # any other word (auto, default, ...) falls back to medium, a number is clamped into the template's range
+            self.reasoning_effort = _passthrough_effort(effort)
         elif effort:
             # EDGELLM_REASONING_EFFORT_MAP="minimal=low,low=low,medium=high,high=high,xhigh=xhigh,max=xhigh" overrides the
             # mapping for chat templates with other levels (Qwen4 knows xhigh/high/low/off and raises on "medium").

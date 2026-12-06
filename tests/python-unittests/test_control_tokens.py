@@ -19,8 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from experimental.server.runtime import engine
-from experimental.server.runtime.control_tokens import defang, defang_enabled
+from tensorrt_edgellm.server.runtime import engine
+from tensorrt_edgellm.server.runtime.control_tokens import defang, defang_enabled
 
 ZWSP = "​"
 

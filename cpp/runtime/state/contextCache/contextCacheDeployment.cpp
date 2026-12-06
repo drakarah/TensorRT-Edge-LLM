@@ -184,7 +184,10 @@ ContextCacheDeploymentProfile validateContextCacheDeployment(DeploymentConfig co
         ELLM_CHECK(
             !swaConfig.has_value() || classifyBaseState(deployment.base) == ContextCacheModelStateKind::kAttentionOnly,
             "Bounded SWA context reuse supports attention-only vanilla deployments.");
-        return ContextCacheDeploymentProfile{classifyBaseState(deployment.base), std::nullopt, swaConfig};
+        ContextCacheDeploymentProfile profile{classifyBaseState(deployment.base), std::nullopt, swaConfig};
+        // Fork (Inkling 2): a non-speculative deployment whose decode step may commit several tokens (chain verify).
+        profile.multiTokenDecodeSteps = deployment.base.inklingVerifyTokens > 1;
+        return profile;
     }
 
     validateSpecDeploymentTuple(deployment);

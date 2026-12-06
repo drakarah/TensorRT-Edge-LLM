@@ -63,9 +63,14 @@ __device__ __forceinline__ uint32_t e4m3x2ToFloat16x2Times128(uint16_t const raw
         = __hmul2(*reinterpret_cast<half2 const*>(&converted), *reinterpret_cast<half2 const*>(&kTIMES_128_SCALE));
     return *reinterpret_cast<uint32_t const*>(&result);
 #else
-    uint32_t const low = static_cast<uint32_t>(e4m3ToFloat16Times128(raw & 0xFFU));
-    uint32_t const high = static_cast<uint32_t>(e4m3ToFloat16Times128((raw >> 8) & 0xFFU));
-    return low | (high << 16);
+    // Branch-free and exact for every byte (zero, subnormal, sign included): an E4M3 byte b shifted left by 7 and read as an FP16 has the value
+    // e4m3(b) * 2^-8, because the FP16 subnormal range starts at the same relative exponent as the E4M3 one; one packed multiply by 2^15 gives
+    // e4m3(b) * 128. The sign is merged separately (bit 7 of the byte would land in the exponent).
+    uint32_t const x = __byte_perm(static_cast<uint32_t>(raw), 0U, 0x4140U); // [b0, 0, b1, 0]
+    uint32_t const magnitude = (x & 0x007F007FU) << 7;
+    constexpr uint32_t kTIMES_2_POW_15{0x78007800U};
+    half2 const scaled = __hmul2(*reinterpret_cast<half2 const*>(&magnitude), *reinterpret_cast<half2 const*>(&kTIMES_2_POW_15));
+    return *reinterpret_cast<uint32_t const*>(&scaled) | ((x & 0x00800080U) << 8);
 #endif
 }
 

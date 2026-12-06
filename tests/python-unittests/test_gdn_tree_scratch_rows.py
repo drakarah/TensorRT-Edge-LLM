@@ -20,7 +20,7 @@ import pytest
 
 pytest.importorskip("tensorrt")
 
-from experimental.builder.ops.functional import recurrent
+from tensorrt_edgellm.builder.ops.functional import recurrent
 
 
 def _capture(monkeypatch):
@@ -79,7 +79,7 @@ def test_negative_scratch_rows_are_rejected(monkeypatch):
 def _parse(*argv):
     import argparse
 
-    from experimental.builder import cli
+    from tensorrt_edgellm.builder import cli
     parser = argparse.ArgumentParser()
     cli._add_common_engine_args(parser)
     cli._add_build_args(parser)

@@ -25,6 +25,8 @@ from dataclasses import dataclass, replace
 from types import ModuleType
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
+import os
+
 import numpy as np
 
 from ...checkpoint import iq2_xxs
@@ -96,6 +98,9 @@ class LinearWeights:
     logical_out_features: Optional[int] = None
     logical_in_features: Optional[int] = None
     weight_scale_2_recipe: Optional[dict] = None
+    # Fork: AWQ with real zero points: bias_prime of Int4AffineGroupwiseGemmPlugin ([K/64, N] fp16); weight_scale is then repeated to group 64
+    affine_bias: Optional[ParameterValue] = None
+    affine_bias_recipe: Optional[dict] = None
 
     @property
     def out_features(self) -> int:
@@ -617,6 +622,28 @@ class Weights:
                 f"found {len(matches)}")
         return matches[0]
 
+    def _awq_affine_linear(self, prefix: str, bias) -> LinearWeights:
+        """AWQ linear with real zero points, from the tensors of tools ``awq_to_affine.py``: raw nibbles in fragment order, scales and bias_prime for the
+        affine plugin's group size of 64 (the checkpoint's group of 128 repeated). Exact for any zero point, unlike the symmetric repack, which clips
+        q - z + 8 into 0..15."""
+        frag = self.parameter_spec(prefix + ".affine_qweight", np.int8)
+        scales = self.parameter_spec(prefix + ".affine_scales", np.float16)
+        bias_prime = self.parameter_spec(prefix + ".affine_bias", np.float16)
+        return LinearWeights(
+            quantization.QUANT_INT4_AWQ,
+            frag,
+            bias,
+            weight_scale=scales,
+            group_size=64,
+            weight_recipe=self.checkpoint_binding([prefix + ".affine_qweight"], "plugin", "identity"),
+            scale_recipe=self.checkpoint_binding([prefix + ".affine_scales"], "plugin", "identity"),
+            bias_recipe=None,
+            logical_out_features=int(scales.shape[1]),
+            logical_in_features=int(scales.shape[0]) * 64,
+            affine_bias=bias_prime,
+            affine_bias_recipe=self.checkpoint_binding([prefix + ".affine_bias"], "plugin", "identity"),
+        )
+
     def _linear_unreduced(self, prefix: str, quant_type: str) -> LinearWeights:
         """Load one linear in the representation consumed by TensorRT."""
         bias = self.opt_f16(prefix + ".bias")
@@ -680,6 +707,8 @@ class Weights:
                     np.uint8, copy=False),
                 group_size=self.module_quant_group_size(prefix),
             )
+        if quant_type == quantization.QUANT_INT4_AWQ and self.has(prefix + ".affine_qweight"):
+            return self._awq_affine_linear(prefix, bias)
         if quant_type == quantization.QUANT_INT4_AWQ:
             qweight = self.array(prefix + ".qweight")
             qzeros = self.array(prefix + ".qzeros")
@@ -1087,6 +1116,8 @@ class Weights:
                 quantization.QUANT_INT4_GPTQ,
         ):
             return None
+        if quant_type == quantization.QUANT_INT4_AWQ and self.has(prefix + ".affine_qweight"):
+            return self._awq_affine_linear(prefix, bias)
 
         def packed_shape(out_features: int,
                          in_features: int) -> Tuple[int, int]:

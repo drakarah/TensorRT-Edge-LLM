@@ -21,7 +21,7 @@ level; their lowering mechanism is not part of the model contract.
 
 from ._operation import parameter
 from .attention import (KV_PAGE_SIZE, attention, gemma4_attention,
-                        qsa_attention, sparse_attention,
+                        inkling2_attention, qsa_attention, sparse_attention,
                         sparse_attention_available, vit_attention)
 
 # isort: off
@@ -39,10 +39,14 @@ from .core import (
     slice_last_dim, tensor, topk, unwrap)
 # isort: on
 from .distributed import all_reduce
+from .fp8 import fp8_linear, int8_linear
 from .moe import (MoeActivation, MoeRouting, fp16_moe, int4_moe, nvfp4_a16_moe,
                   nvfp4_moe, trt_native_moe_fp16, trt_native_moe_w4a8,
                   w2a16_moe)
-from .recurrent import causal_conv1d, gated_delta_net, update_ssm_state
+from .recurrent import (causal_conv1d, gated_delta_net,
+                        inkling2_block_residual, inkling2_hessian_tap, inkling2_message_gate, inkling2_norm_route,
+                        inkling2_short_conv, sensenova_mhc_merge, sensenova_mhc_route, sensenova_tap,
+                        update_ssm_state)
 from .speculative import (dflash2_grouped_dynamic_conv, hidden_state_feedback,
                           low_rank_candidate_head, update_dflash_target_cache)
 
@@ -71,6 +75,8 @@ __all__ = [
     "fourier_features",
     "fp8_conv_projection",
     "fp16_moe",
+    "fp8_linear",
+    "int8_linear",
     "fused_nvfp4_gemm_all_reduce",
     "gated_delta_net",
     "gather_last_tokens",
@@ -78,6 +84,15 @@ __all__ = [
     "gather_nd",
     "gather_token_rows",
     "gemma4_attention",
+    "inkling2_attention",
+    "inkling2_block_residual",
+    "inkling2_hessian_tap",
+    "inkling2_message_gate",
+    "inkling2_norm_route",
+    "inkling2_short_conv",
+    "sensenova_mhc_merge",
+    "sensenova_mhc_route",
+    "sensenova_tap",
     "dflash2_grouped_dynamic_conv",
     "hidden_state_feedback",
     "int4_moe",

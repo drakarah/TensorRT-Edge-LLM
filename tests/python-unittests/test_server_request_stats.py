@@ -20,7 +20,7 @@ import time
 import pytest
 from test_server_requests import _create_app, _FakeLLM
 
-from experimental.server.runtime.request_stats import (MIN_PREFILL_TOKENS,
+from tensorrt_edgellm.server.runtime.request_stats import (MIN_PREFILL_TOKENS,
                                                        RequestStats,
                                                        RequestTimer)
 

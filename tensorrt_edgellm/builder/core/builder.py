@@ -892,6 +892,19 @@ def _setup_llm_profiles(builder, config, network, cfg: DeviceConfig,
     pool_pages = ragged.draft_ring_pool_pages(args, pool_pages)
     capacities = bounded_kv_capacities(cfg, args)
     swa_pages = bounded_kv_pool_pages(cfg, args)
+    # Fork (Inkling 2): attention-entry ordinals kept in bounded sliding-window storage come from the model config.
+    inkling_entries = tuple(getattr(cfg, "kv_bounded_entries", ()) or ())
+    if inkling_entries:
+        bounded_capacity = ragged.bounded_swa_capacity(
+            cfg.kv_bounded_window, args.max_input_len,
+            args.max_kv_cache_capacity)
+        if bounded_capacity:
+            entries = cfg.num_attn_layers if cfg.is_hybrid else cfg.num_hidden_layers
+            capacities = [
+                bounded_capacity if i in inkling_entries else 0
+                for i in range(max(entries, len(capacities)))
+            ]
+            swa_pages = ragged.swa_pool_pages(max_sequences, bounded_capacity)
     hidden_size = cfg.hidden_size
     num_kv_heads = cfg.num_key_value_heads
     head_dim = cfg.head_dim
@@ -1052,7 +1065,7 @@ def _setup_llm_profiles(builder, config, network, cfg: DeviceConfig,
         layer_heads = fixed_dim(name, 3, num_kv_heads)
         layer_dim = fixed_dim(name, 4, head_dim)
         page_counts = ((min(pool_pages, swa_pages), min(pool_pages, swa_pages),
-                        max(pool_pages, swa_pages)) if capacities[i] else
+                        max(pool_pages, swa_pages)) if i < len(capacities) and capacities[i] else
                        (pool_pages, ) * 3)
         set_profile_shapes(
             name,

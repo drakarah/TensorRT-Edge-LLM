@@ -712,7 +712,8 @@ def _add_build_args(parser: argparse.ArgumentParser) -> None:
         "--profiling-detailed",
         action="store_true",
         help="Include detailed TensorRT profiling information in the engine")
-    parser.set_defaults(spec_role=contracts.SpecRole.NONE.value,
+    # Fork: EDGELLM_BUILD_SPEC_ROLE=base builds just the verify-capable base engine of a pair (Inkling 2: its draft engine is built separately)
+    parser.set_defaults(spec_role=os.environ.get("EDGELLM_BUILD_SPEC_ROLE", contracts.SpecRole.NONE.value),
                         target_model_dir=None)
 
 

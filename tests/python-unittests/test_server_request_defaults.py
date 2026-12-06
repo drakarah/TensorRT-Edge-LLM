@@ -16,7 +16,7 @@
 
 import pytest
 
-from experimental.server.api.protocol import ChatCompletionRequest
+from tensorrt_edgellm.server.api.protocol import ChatCompletionRequest
 
 _ENV = ("EDGELLM_DEFAULT_TEMPERATURE", "EDGELLM_DEFAULT_TOP_P",
         "EDGELLM_DEFAULT_TOP_K", "EDGELLM_DEFAULT_ENABLE_THINKING",

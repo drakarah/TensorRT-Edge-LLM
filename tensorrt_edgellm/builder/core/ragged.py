@@ -84,6 +84,22 @@ def draft_ring_pool_pages(args, pool_pages: int) -> int:
     return min(ring, pool_pages)
 
 
+def bounded_swa_capacity(window: int, max_input_len: int,
+                         max_kv_cache_capacity: int) -> int:
+    """KV capacity of a bounded sliding-window layer, or 0 when bounding saves nothing.
+
+    A prefill pass keeps its whole chunk mapped next to the window of earlier tokens, hence window + chunk, in pages."""
+    capacity = -(-(int(window) + int(max_input_len)) //
+                 _KV_PAGE_SIZE) * _KV_PAGE_SIZE
+    return capacity if capacity < int(max_kv_cache_capacity) else 0
+
+
+def swa_pool_pages(max_num_sequences: int, capacity: int) -> int:
+    """Pages of the bounded sliding-window pool (the C++ ``computeMinimumSwaPoolPages``)."""
+    retained = -(-int(capacity) // _KV_PAGE_SIZE) + 1
+    return int(max_num_sequences) * (2 * retained + 1)
+
+
 def _role_generation_query_length(args) -> int:
     if args.resolved_spec_role == contracts.SpecRole.DRAFT:
         return _checked_positive_int32(args.max_spec_draft_tokens,
@@ -91,7 +107,8 @@ def _role_generation_query_length(args) -> int:
     if args.resolved_spec_role == contracts.SpecRole.BASE:
         return _checked_positive_int32(args.max_spec_verify_tokens,
                                        "max_spec_verify_tokens")
-    return 1
+    # Fork (Inkling 2 chain verification): a plain engine whose generation profile takes up to N tokens per step
+    return max(1, int(os.environ.get("EDGELLM_INKLING_VERIFY", "0")))
 
 
 def diffusion_canvas_length(root: dict,
@@ -169,7 +186,7 @@ def decoder_profile_ranges(
     max_generation_tokens = checked_physical_tokens(max_sequences,
                                                     max_generation_query)
     logits_rows = (max_generation_tokens if args.resolved_spec_role
-                   != contracts.SpecRole.NONE else max_sequences)
+                   != contracts.SpecRole.NONE or max_generation_query > 1 else max_sequences)
     generation = DecoderProfileRange(
         (1, max_sequences, max_sequences),
         (1, max_generation_tokens, max_generation_tokens),

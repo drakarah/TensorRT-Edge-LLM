@@ -463,13 +463,13 @@ def create_argument_parser(
               "x-api-key. Unset disables authentication"))
     api.add_argument("--reasoning-parser",
                      choices=("auto", "none", "qwen3", "deepseek_r1",
-                              "muse_glimmer", "nemotron", "lfm3"),
+                              "muse_glimmer", "nemotron", "lfm3", "inkling"),
                      default="auto",
                      help="Parser for reasoning output (default: %(default)s)")
     api.add_argument(
         "--tool-call-parser",
         choices=("auto", "generic", "hermes", "qwen3_xml", "nemotron",
-                 "openai", "gemma4"),
+                 "openai", "gemma4", "inkling"),
         default="auto",
         help="Parser for model-generated tool calls (default: %(default)s)")
     api.add_argument("--enable-auto-tool-choice",

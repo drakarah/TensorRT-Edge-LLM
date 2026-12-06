@@ -118,9 +118,10 @@ int32_t attentionAbsoluteToLocal(LLMEngineConfig const& cfg, int32_t absLayerIdx
 
 void validateCachedDraftTargetLayerIds(LLMEngineConfig const& base, LLMEngineConfig const& draft, char const* modeName)
 {
+    int32_t const bound = base.specTapBound > 0 ? base.specTapBound : base.numDecoderLayers;
     for (int32_t layerId : draft.specTargetLayerIds)
     {
-        ELLM_CHECK(layerId >= 0 && layerId < base.numDecoderLayers,
+        ELLM_CHECK(layerId >= 0 && layerId < bound,
             std::string(modeName) + " draft target layer id " + std::to_string(layerId)
                 + " is outside [0, base.num_hidden_layers).");
     }

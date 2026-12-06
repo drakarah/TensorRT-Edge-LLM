@@ -23,8 +23,8 @@ from pathlib import Path
 import pytest
 from test_server_requests import _create_app, _FakeLLM
 
-from experimental.server.config import ApiConfig
-from experimental.server.runtime.engine import CompletionOutput
+from tensorrt_edgellm.server.config import ApiConfig
+from tensorrt_edgellm.server.runtime.engine import CompletionOutput
 
 
 class _BlockingLLM(_FakeLLM):
@@ -211,7 +211,7 @@ def test_a_body_delivered_in_several_chunks_is_reassembled(tmp_path):
 
 
 def test_an_oversized_body_is_refused_with_413(tmp_path, monkeypatch):
-    from experimental.server.api import app as app_module
+    from tensorrt_edgellm.server.api import app as app_module
     monkeypatch.setattr(app_module, "MAX_REQUEST_BODY_BYTES", 64)
     llm = _BlockingLLM(tmp_path)
     app = _create_app(llm)

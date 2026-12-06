@@ -1782,10 +1782,24 @@ LLMEngineConfig parseEngineConfig(
         cfg.convDim = configJson.value("conv_dim", 0);
         cfg.convKernel = configJson.value("conv_kernel", 0);
     }
-    parseDFlashFields(configJson, cfg, cfg.numDecoderLayers);
-    parseJetSpecFields(configJson, cfg, cfg.numDecoderLayers);
-    parseDominoFields(configJson, cfg, cfg.numDecoderLayers);
-    parseDSparkFields(configJson, cfg, cfg.numDecoderLayers);
+    // Fork (Inkling 2): chain-verification width of a plain engine.
+    cfg.inklingVerifyTokens = configJson.value("inkling_verify_tokens", 0);
+    // Fork: tap IDs index layer executions: a looped model (SenseNova-Loop) stores fewer layers than it runs, and may
+    // expose its final normalized hidden state as one more selectable feature (id == number of executions).
+    int32_t tapBound = cfg.numDecoderLayers;
+    if (configJson.contains("layer_types") && configJson["layer_types"].is_array())
+    {
+        tapBound = std::max(tapBound, static_cast<int32_t>(configJson["layer_types"].size()));
+    }
+    if (configJson.value("spec_final_hidden_feature", false))
+    {
+        tapBound += 1;
+    }
+    cfg.specTapBound = tapBound;
+    parseDFlashFields(configJson, cfg, tapBound);
+    parseJetSpecFields(configJson, cfg, tapBound);
+    parseDominoFields(configJson, cfg, tapBound);
+    parseDSparkFields(configJson, cfg, tapBound);
     if (cfg.isSpecDecodeBase && cfg.specDecodeType == SpecDecodeMode::kEAGLE
         && configJson.contains("eagle_hidden_state_layers"))
     {
@@ -2616,8 +2630,10 @@ void validateSwaModeBinding(LLMEngineConfig const& config, ModelView const& exec
     ELLM_CHECK(executor.hasIOTensor(bindingName),
         std::string("Missing SWA mode binding (") + engineLabel + "): expected '" + bindingName + "'.");
     ELLM_CHECK(executor.isInput(bindingName), std::string("SWA mode binding (") + engineLabel + ") must be an input.");
-    ELLM_CHECK(executor.getBindingDataType(bindingName) == trt_edgellm::DataType::kINT32,
-        std::string("SWA mode binding (") + engineLabel + ") must have INT32 dtype.");
+    // Fork: shape-only selector, never read: INT32 is accepted for networks that cannot contain INT8 tensors (FP8 Q/DQ)
+    ELLM_CHECK(executor.getBindingDataType(bindingName) == trt_edgellm::DataType::kINT8
+            || executor.getBindingDataType(bindingName) == trt_edgellm::DataType::kINT32,
+        std::string("SWA mode binding (") + engineLabel + ") must have INT8 or INT32 dtype.");
 
     int32_t const numProfiles = executor.numProfiles();
     for (int32_t profileIdx = 0; profileIdx < numProfiles; ++profileIdx)

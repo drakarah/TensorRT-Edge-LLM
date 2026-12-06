@@ -19,6 +19,8 @@
 #include "moeMarlinIndicesKernels.h"
 
 #include <algorithm>
+#include <string>
+#include <cstdlib>
 #include <stdexcept>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -94,6 +96,183 @@ __global__ void buildDenseMarlinIndicesKernel(int32_t* sortedTokenIds, int32_t* 
     {
         numTokensPostPadded[0] = paddedRows;
     }
+}
+
+namespace
+{
+constexpr int32_t kFusedRoutingThreads = 256;
+constexpr int32_t kFusedRoutingMaxExperts = 128;
+
+//! One block does the whole routing preparation of a small decode or verify step: per-expert counts, padded counts and offsets (block scan), the Marlin sorted
+//! slot ids / routing weights / block expert ids, the padded copy of the routing weights for the down projection and the zeroing of the Marlin locks. Slots of
+//! an expert are listed in slot order (deterministic). Replaces count, scan, list and index kernels plus 3 memsets and a memcpy (about 40 us of kernels and gaps per layer visit).
+__device__ __forceinline__ void fusedDecodeRoutingBody(int32_t const* topkIndices, float const* topkWeights, int32_t numSlots,
+    int32_t numExperts, int32_t moeBlockSize, int32_t* paddedCounts, int32_t* paddedOffsets, int32_t* numTokensPostPadded, int32_t* sortedTokenIds,
+    float* topkWeightsFlat, int32_t* expertIds, float* topkWeightsPadded, int32_t paddedWeightsLen, int32_t* locks, int32_t numLocks,
+    int32_t* trace, int32_t* traceCounter, int32_t traceCapacity)
+{
+    __shared__ int32_t slotExpert[kFusedRoutingMaxSlots];
+    __shared__ int32_t counts[kFusedRoutingMaxExperts];
+    __shared__ int32_t offsets[kFusedRoutingMaxExperts];
+    __shared__ int32_t padded[kFusedRoutingMaxExperts];
+    __shared__ int32_t warpTotals[kFusedRoutingThreads / 32];
+    __shared__ int32_t totalPadded;
+
+    int32_t const tid = threadIdx.x;
+    int32_t const lane = tid & 31;
+    int32_t const warp = tid >> 5;
+    for (int32_t i = tid; i < numSlots; i += kFusedRoutingThreads)
+    {
+        int32_t const e = topkIndices[i];
+        slotExpert[i] = (e >= 0 && e < numExperts) ? e : -1;
+    }
+    if (tid < kFusedRoutingMaxExperts)
+    {
+        counts[tid] = 0;
+    }
+    __syncthreads();
+    for (int32_t i = tid; i < numSlots; i += kFusedRoutingThreads)
+    {
+        if (slotExpert[i] >= 0)
+        {
+            atomicAdd(&counts[slotExpert[i]], 1);
+        }
+    }
+    __syncthreads();
+
+    // exclusive scan of the padded counts, one expert per thread
+    int32_t const c = tid < numExperts ? counts[tid] : 0;
+    int32_t const pc = c > 0 ? ((c + moeBlockSize - 1) / moeBlockSize) * moeBlockSize : 0;
+    int32_t inclusive = pc;
+#pragma unroll
+    for (int32_t off = 1; off < 32; off <<= 1)
+    {
+        int32_t const v = __shfl_up_sync(0xffffffffU, inclusive, off);
+        if (lane >= off)
+        {
+            inclusive += v;
+        }
+    }
+    if (lane == 31)
+    {
+        warpTotals[warp] = inclusive;
+    }
+    __syncthreads();
+    int32_t base = 0;
+    for (int32_t w = 0; w < warp; ++w)
+    {
+        base += warpTotals[w];
+    }
+    int32_t const exclusive = base + inclusive - pc;
+    if (tid == kFusedRoutingThreads - 1)
+    {
+        totalPadded = base + inclusive;
+        numTokensPostPadded[0] = base + inclusive;
+    }
+    if (tid < numExperts)
+    {
+        paddedCounts[tid] = pc;
+        paddedOffsets[tid] = exclusive;
+        offsets[tid] = exclusive;
+        padded[tid] = pc;
+    }
+    __syncthreads();
+
+    int32_t const total = totalPadded;
+    for (int32_t p = tid; p < total; p += kFusedRoutingThreads)
+    {
+        // largest expert whose offset is <= p (empty experts share the offset of the next one and precede it)
+        int32_t lo = 0;
+        int32_t hi = numExperts - 1;
+        while (lo < hi)
+        {
+            int32_t const mid = (lo + hi + 1) >> 1;
+            if (offsets[mid] <= p)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+        int32_t const e = lo;
+        int32_t const i = p - offsets[e];
+        int32_t slot = numSlots;
+        float weight = 0.0F;
+        if (i < counts[e])
+        {
+            int32_t seen = 0;
+            for (int32_t s = 0; s < numSlots; ++s)
+            {
+                if (slotExpert[s] == e)
+                {
+                    if (seen == i)
+                    {
+                        slot = s;
+                        break;
+                    }
+                    ++seen;
+                }
+            }
+            weight = topkWeights[slot];
+        }
+        sortedTokenIds[p] = slot;
+        topkWeightsFlat[p] = weight;
+        if (i % moeBlockSize == 0)
+        {
+            expertIds[p / moeBlockSize] = e;
+        }
+    }
+    for (int32_t i = tid; i < paddedWeightsLen; i += kFusedRoutingThreads)
+    {
+        topkWeightsPadded[i] = i < numSlots ? topkWeights[i] : 0.0F;
+    }
+    for (int32_t i = tid; i < numLocks; i += kFusedRoutingThreads)
+    {
+        locks[i] = 0;
+    }
+    if (trace != nullptr && numSlots == 8)
+    {
+        // debug trace of the routed experts of decode steps (EDGELLM_MOE_TRACE): call c writes its 8 expert ids at row c
+        if (tid == 0)
+        {
+            slotExpert[0] = atomicAdd(traceCounter, 1);
+        }
+        __syncthreads();
+        int32_t const row = slotExpert[0];
+        if (row < traceCapacity && tid < 8)
+        {
+            trace[static_cast<int64_t>(row) * 8 + tid] = topkIndices[tid];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kFusedRoutingThreads) fusedDecodeRoutingKernel(int32_t const* topkIndices, float const* topkWeights, int32_t numSlots,
+    int32_t numExperts, int32_t moeBlockSize, int32_t* paddedCounts, int32_t* paddedOffsets, int32_t* numTokensPostPadded, int32_t* sortedTokenIds,
+    float* topkWeightsFlat, int32_t* expertIds, float* topkWeightsPadded, int32_t paddedWeightsLen, int32_t* locks, int32_t numLocks,
+    int32_t* trace, int32_t* traceCounter, int32_t traceCapacity)
+{
+    fusedDecodeRoutingBody(topkIndices, topkWeights, numSlots, numExperts, moeBlockSize, paddedCounts, paddedOffsets, numTokensPostPadded, sortedTokenIds,
+        topkWeightsFlat, expertIds, topkWeightsPadded, paddedWeightsLen, locks, numLocks, trace, traceCounter, traceCapacity);
+}
+} // namespace
+
+bool canUseFusedDecodeRouting(int32_t numSlots, int32_t numExperts, int32_t moeBlockSize)
+{
+    return numSlots > 0 && numSlots <= kFusedRoutingMaxSlots && numExperts > 0 && numExperts <= kFusedRoutingMaxExperts && moeBlockSize > 0
+        && moeBlockSize <= 64;
+}
+
+void launchFusedDecodeRouting(int32_t const* topkIndices, float const* topkWeights, int32_t numSlots, int32_t numExperts, int32_t moeBlockSize,
+    int32_t* paddedCounts, int32_t* paddedOffsets, int32_t* numTokensPostPadded, int32_t* sortedTokenIds, float* topkWeightsFlat, int32_t* expertIds,
+    float* topkWeightsPadded, int32_t paddedWeightsLen, int32_t* locks, int32_t numLocks, cudaStream_t stream, int32_t* trace, int32_t* traceCounter,
+    int32_t traceCapacity)
+{
+    fusedDecodeRoutingKernel<<<1, kFusedRoutingThreads, 0, stream>>>(topkIndices, topkWeights, numSlots, numExperts, moeBlockSize, paddedCounts,
+        paddedOffsets, numTokensPostPadded, sortedTokenIds, topkWeightsFlat, expertIds, topkWeightsPadded, paddedWeightsLen, locks, numLocks, trace,
+        traceCounter, traceCapacity);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 namespace
@@ -694,6 +873,102 @@ __device__ __forceinline__ float sanitizeRouterLogit(float l)
     return l == l ? fminf(fmaxf(l, -3.0e38f), 3.0e38f) : -3.0e38f;
 }
 
+// Inkling 2 routing in one kernel: scores = sigmoid(z), the experts are chosen by scores + selectionBias + cacheBias * [resident], and the
+// combine weights are the plain scores of the chosen experts renormalised to sum to one (the route scale is applied by the caller's graph).
+// One block of 128 threads per token; the experts live in shared memory and the top-k is taken by repeated block-wide arg-max, like
+// cacheAwareTopkKernel.
+__global__ void sigmoidBiasTopkKernel(float const* logits, float const* selectionBias, int32_t numExperts, int32_t topK, float cacheBias,
+    int32_t const* slotOf, int32_t tailSkip, int32_t tailRenorm, float tailMaxWeight, int32_t* topkIndices, float* topkWeights)
+{
+    extern __shared__ float routeSmem[]; // [numExperts] selection values, then [numExperts] scores
+    float* selection = routeSmem;
+    float* score = routeSmem + numExperts;
+    __shared__ float warpBest[32];
+    __shared__ int32_t warpIdx[32];
+    __shared__ int32_t chosen[kRouterMaxTopK];
+    float const* row = logits + static_cast<size_t>(blockIdx.x) * numExperts;
+    for (int32_t e = threadIdx.x; e < numExperts; e += blockDim.x)
+    {
+        float const z = sanitizeRouterLogit(row[e]);
+        float const sc = fmaxf(1.0f / (1.0f + __expf(-z)), 1e-30f);
+        score[e] = sc;
+        selection[e] = sc + selectionBias[e] + ((slotOf != nullptr && slotOf[e] >= 0) ? cacheBias : 0.0f);
+    }
+    __syncthreads();
+    int32_t const lane = threadIdx.x & 31;
+    int32_t const warp = threadIdx.x >> 5;
+    for (int32_t k = 0; k < topK; ++k)
+    {
+        float best = -3.0e38f;
+        int32_t bestIdx = 0x7fffffff;
+        for (int32_t e = threadIdx.x; e < numExperts; e += blockDim.x)
+        {
+            float const v = selection[e];
+            if (bestIdx == 0x7fffffff || v > best || (v == best && e < bestIdx))
+            {
+                best = v;
+                bestIdx = e;
+            }
+        }
+        for (int32_t off = 16; off > 0; off >>= 1)
+        {
+            float const ov = __shfl_xor_sync(0xffffffffu, best, off);
+            int32_t const oi = __shfl_xor_sync(0xffffffffu, bestIdx, off);
+            if (ov > best || (ov == best && oi < bestIdx))
+            {
+                best = ov;
+                bestIdx = oi;
+            }
+        }
+        if (lane == 0)
+        {
+            warpBest[warp] = best;
+            warpIdx[warp] = bestIdx;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            float b = warpBest[0];
+            int32_t bi = warpIdx[0];
+            for (int32_t w = 1; w < (blockDim.x >> 5); ++w)
+            {
+                if (warpBest[w] > b || (warpBest[w] == b && warpIdx[w] < bi))
+                {
+                    b = warpBest[w];
+                    bi = warpIdx[w];
+                }
+            }
+            bi = bi < numExperts ? bi : 0;
+            chosen[k] = bi;
+            selection[bi] = -3.4e38f;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        float sum = 0.0f;
+        for (int32_t k = 0; k < topK; ++k)
+        {
+            sum += score[chosen[k]];
+        }
+        // Tail skip (lossy, opt-in): a non-resident expert ranked tailSkip+1 or lower is not fetched; its slot points at the top-ranked expert with
+        // weight 0. The weights keep the normalisation over all topK (dropped mass is lost) unless tailRenorm asks for a renormalisation over the kept ones.
+        bool skipped[kRouterMaxTopK];
+        float keptSum = 0.0f;
+        for (int32_t k = 0; k < topK; ++k)
+        {
+            skipped[k] = tailSkip > 0 && k >= tailSkip && (slotOf == nullptr || slotOf[chosen[k]] < 0) && score[chosen[k]] / (sum + 1e-20f) < tailMaxWeight; // no cache: every expert is resident, skipping is a pure quality-for-bytes trade (EDGELLM_MOE_TAIL_ALL)
+            keptSum += skipped[k] ? 0.0f : score[chosen[k]];
+        }
+        float const denom = (tailRenorm != 0 ? keptSum : sum) + 1e-20f;
+        for (int32_t k = 0; k < topK; ++k)
+        {
+            topkIndices[static_cast<size_t>(blockIdx.x) * topK + k] = skipped[k] ? chosen[0] : chosen[k];
+            topkWeights[static_cast<size_t>(blockIdx.x) * topK + k] = skipped[k] ? 0.0f : score[chosen[k]] / denom;
+        }
+    }
+}
+
 __global__ void cacheAwareTopkKernel(float const* logits, int32_t numExperts, int32_t topK, float bias, int32_t tailSkip, int32_t const* slotOf,
     int32_t* topkIndices, float* topkWeights)
 {
@@ -895,10 +1170,198 @@ void launchCacheAwareTopk(float const* logits, int32_t numTokens, int32_t numExp
 
 namespace
 {
+//! One warp per token, the experts of a lane in registers (lane l holds experts l, l + 32, ...): the same selection as sigmoidBiasTopkKernel (ties go to the
+//! lower expert id, a NaN or huge logit is clamped, the weights are the plain sigmoid scores of the chosen experts divided by their sum taken in selection order)
+//! without a single barrier. Only for cacheBias == 0 and tailSkip == 0, topK <= 8.
+template <int32_t kPerLane>
+__device__ __forceinline__ void sigmoidTopkWarpBody(
+    float const* logits, float const* selectionBias, int32_t numExperts, int32_t topK, int32_t* topkIndices, float* topkWeights, int32_t token)
+{
+    float const* row = logits + static_cast<size_t>(token) * numExperts;
+    int32_t const lane = threadIdx.x & 31;
+    float score[kPerLane];
+    float selection[kPerLane];
+#pragma unroll
+    for (int32_t j = 0; j < kPerLane; ++j)
+    {
+        int32_t const e = lane + 32 * j;
+        if (e < numExperts)
+        {
+            float const z = sanitizeRouterLogit(row[e]);
+            float const sc = fmaxf(1.0f / (1.0f + __expf(-z)), 1e-30f);
+            score[j] = sc;
+            selection[j] = sc + selectionBias[e];
+        }
+        else
+        {
+            score[j] = 0.0f;
+            selection[j] = -3.4e38f;
+        }
+    }
+    float chosenScore[8];
+    int32_t chosenIdx[8];
+#pragma unroll
+    for (int32_t k = 0; k < 8; ++k)
+    {
+        chosenScore[k] = 0.0f;
+        chosenIdx[k] = 0;
+        if (k < topK)
+        {
+            float best = -3.0e38f;
+            int32_t bestIdx = 0x7fffffff;
+#pragma unroll
+            for (int32_t j = 0; j < kPerLane; ++j)
+            {
+                int32_t const e = lane + 32 * j;
+                if (e < numExperts)
+                {
+                    float const v = selection[j];
+                    if (bestIdx == 0x7fffffff || v > best || (v == best && e < bestIdx))
+                    {
+                        best = v;
+                        bestIdx = e;
+                    }
+                }
+            }
+#pragma unroll
+            for (int32_t off = 16; off > 0; off >>= 1)
+            {
+                float const ov = __shfl_xor_sync(0xffffffffu, best, off);
+                int32_t const oi = __shfl_xor_sync(0xffffffffu, bestIdx, off);
+                if (ov > best || (ov == best && oi < bestIdx))
+                {
+                    best = ov;
+                    bestIdx = oi;
+                }
+            }
+            int32_t const pick = bestIdx < numExperts ? bestIdx : 0;
+            float mine = 0.0f;
+#pragma unroll
+            for (int32_t j = 0; j < kPerLane; ++j)
+            {
+                if (lane + 32 * j == pick)
+                {
+                    mine = score[j];
+                    selection[j] = -3.4e38f;
+                }
+            }
+            chosenIdx[k] = pick;
+            chosenScore[k] = __shfl_sync(0xffffffffu, mine, pick & 31);
+            // every lane must see the removal on the owner's register only; the owner already cleared it above
+        }
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int32_t k = 0; k < 8; ++k)
+    {
+        if (k < topK)
+        {
+            sum += chosenScore[k];
+        }
+    }
+    float const denom = sum + 1e-20f;
+#pragma unroll
+    for (int32_t k = 0; k < 8; ++k)
+    {
+        if (k < topK && lane == k)
+        {
+            topkIndices[static_cast<size_t>(token) * topK + k] = chosenIdx[k];
+            topkWeights[static_cast<size_t>(token) * topK + k] = chosenScore[k] / denom;
+        }
+    }
+}
+
+template <int32_t kPerLane>
+__global__ void __launch_bounds__(32) sigmoidBiasTopkWarpKernel(
+    float const* logits, float const* selectionBias, int32_t numExperts, int32_t topK, int32_t* topkIndices, float* topkWeights)
+{
+    sigmoidTopkWarpBody<kPerLane>(logits, selectionBias, numExperts, topK, topkIndices, topkWeights, static_cast<int32_t>(blockIdx.x));
+}
+
+//! Top-k of up to 8 tokens (one warp each) and the routing preparation in one block: one launch instead of two for small decode and verify steps.
+template <int32_t kPerLane>
+__global__ void __launch_bounds__(kFusedRoutingThreads) topkRoutingFusedKernel(float const* logits, float const* selectionBias, int32_t numTokens,
+    int32_t numExperts, int32_t topK, int32_t* topkIndices, float* topkWeights, int32_t moeBlockSize, int32_t* paddedCounts, int32_t* paddedOffsets,
+    int32_t* numTokensPostPadded, int32_t* sortedTokenIds, float* topkWeightsFlat, int32_t* expertIds, float* topkWeightsPadded, int32_t paddedWeightsLen,
+    int32_t* locks, int32_t numLocks, int32_t* trace, int32_t* traceCounter, int32_t traceCapacity)
+{
+    int32_t const warp = threadIdx.x >> 5;
+    if (warp < numTokens)
+    {
+        sigmoidTopkWarpBody<kPerLane>(logits, selectionBias, numExperts, topK, topkIndices, topkWeights, warp);
+    }
+    __syncthreads();
+    fusedDecodeRoutingBody(topkIndices, topkWeights, numTokens * topK, numExperts, moeBlockSize, paddedCounts, paddedOffsets, numTokensPostPadded,
+        sortedTokenIds, topkWeightsFlat, expertIds, topkWeightsPadded, paddedWeightsLen, locks, numLocks, trace, traceCounter, traceCapacity);
+}
+} // namespace
+
+void launchSigmoidBiasTopkBlock(float const* logits, float const* selectionBias, int32_t numTokens, int32_t numExperts, int32_t topK, float cacheBias,
+    ExpertCacheState const* cache, int32_t tailSkip, int32_t tailRenorm, float tailMaxWeight, int32_t* topkIndices, float* topkWeights, cudaStream_t stream)
+{
+    sigmoidBiasTopkKernel<<<numTokens, 128, 2 * static_cast<size_t>(numExperts) * sizeof(float), stream>>>(logits, selectionBias, numExperts,
+        topK, cacheBias, cache != nullptr ? cache->slotOf : nullptr, tailSkip, tailRenorm, tailMaxWeight, topkIndices, topkWeights);
+}
+
+void launchSigmoidBiasTopk(float const* logits, float const* selectionBias, int32_t numTokens, int32_t numExperts, int32_t topK, float cacheBias,
+    ExpertCacheState const* cache, int32_t tailSkip, int32_t tailRenorm, float tailMaxWeight, int32_t* topkIndices, float* topkWeights, cudaStream_t stream)
+{
+    bool const plain = tailSkip == 0 && (cache == nullptr || cacheBias == 0.0f) && topK >= 1 && topK <= 8 && numExperts >= 1;
+    static bool const warpEnabled = []
+    {
+        char const* const value = std::getenv("EDGELLM_MOE_WARP_TOPK");
+        return value == nullptr || std::string(value) != "0";
+    }();
+    if (warpEnabled && plain && numExperts <= 128)
+    {
+        sigmoidBiasTopkWarpKernel<4><<<numTokens, 32, 0, stream>>>(logits, selectionBias, numExperts, topK, topkIndices, topkWeights);
+        return;
+    }
+    if (warpEnabled && plain && numExperts <= 256)
+    {
+        sigmoidBiasTopkWarpKernel<8><<<numTokens, 32, 0, stream>>>(logits, selectionBias, numExperts, topK, topkIndices, topkWeights);
+        return;
+    }
+    launchSigmoidBiasTopkBlock(
+        logits, selectionBias, numTokens, numExperts, topK, cacheBias, cache, tailSkip, tailRenorm, tailMaxWeight, topkIndices, topkWeights, stream);
+}
+
+bool canFuseTopkRouting(int32_t numTokens, int32_t numExperts, int32_t topK)
+{
+    static bool const enabled = []
+    {
+        char const* const value = std::getenv("EDGELLM_MOE_TOPK_ROUTING");
+        return value == nullptr || std::string(value) != "0";
+    }();
+    return enabled && numTokens >= 1 && numTokens * 32 <= kFusedRoutingThreads && topK >= 1 && topK <= 8 && numExperts >= 1 && numExperts <= 256;
+}
+
+void launchTopkRoutingFused(float const* logits, float const* selectionBias, int32_t numTokens, int32_t numExperts, int32_t topK, int32_t* topkIndices,
+    float* topkWeights, int32_t moeBlockSize, int32_t* paddedCounts, int32_t* paddedOffsets, int32_t* numTokensPostPadded, int32_t* sortedTokenIds,
+    float* topkWeightsFlat, int32_t* expertIds, float* topkWeightsPadded, int32_t paddedWeightsLen, int32_t* locks, int32_t numLocks, cudaStream_t stream,
+    int32_t* trace, int32_t* traceCounter, int32_t traceCapacity)
+{
+    if (numExperts <= 128)
+    {
+        topkRoutingFusedKernel<4><<<1, kFusedRoutingThreads, 0, stream>>>(logits, selectionBias, numTokens, numExperts, topK, topkIndices, topkWeights,
+            moeBlockSize, paddedCounts, paddedOffsets, numTokensPostPadded, sortedTokenIds, topkWeightsFlat, expertIds, topkWeightsPadded,
+            paddedWeightsLen, locks, numLocks, trace, traceCounter, traceCapacity);
+    }
+    else
+    {
+        topkRoutingFusedKernel<8><<<1, kFusedRoutingThreads, 0, stream>>>(logits, selectionBias, numTokens, numExperts, topK, topkIndices, topkWeights,
+            moeBlockSize, paddedCounts, paddedOffsets, numTokensPostPadded, sortedTokenIds, topkWeightsFlat, expertIds, topkWeightsPadded,
+            paddedWeightsLen, locks, numLocks, trace, traceCounter, traceCapacity);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace
+{
 constexpr long long kCpuMissTimeoutCycles = 400000000LL;
 
 __global__ void cpuMissDoorbellKernel(int32_t* topkIndices, float* topkWeights, int32_t numTokens, int32_t topK, int32_t numExperts, half const* hidden,
-    int32_t hiddenSize, int32_t const* slotOf, int32_t const* expertOf, int32_t* admit, int32_t admitThreshold, CpuMissMailbox* mb,
+    int32_t hiddenSize, int32_t const* slotOf, int32_t const* expertOf, int32_t* admit, int32_t admitThreshold, int32_t budget, CpuMissMailbox* mb,
     CpuMissDeviceState* st, int32_t layer)
 {
     __shared__ int32_t count;
@@ -929,17 +1392,22 @@ __global__ void cpuMissDoorbellKernel(int32_t* topkIndices, float* topkWeights, 
             int32_t const misses = atomicAdd(&admit[id], 1) + 1;
             if (admitThreshold <= 0 || misses < admitThreshold)
             {
+                // at most `budget` misses of a call go to the CPU, the others take the normal fill path in parallel (budget <= 0: no limit)
                 int32_t const p = atomicAdd(&count, 1);
-                mb->expert[p] = id;
-                mb->token[p] = i / topK;
-                mb->weight[p] = topkWeights[i];
-                topkIndices[i] = dummy;
-                topkWeights[i] = 0.0F;
+                if (budget <= 0 || p < budget)
+                {
+                    mb->expert[p] = id;
+                    mb->token[p] = i / topK;
+                    mb->weight[p] = topkWeights[i];
+                    topkIndices[i] = dummy;
+                    topkWeights[i] = 0.0F;
+                }
             }
         }
     }
     __syncthreads();
-    if (count == 0)
+    int32_t const sent = budget > 0 ? min(count, budget) : count;
+    if (sent == 0)
     {
         if (threadIdx.x == 0)
         {
@@ -956,7 +1424,7 @@ __global__ void cpuMissDoorbellKernel(int32_t* topkIndices, float* topkWeights, 
     if (threadIdx.x == 0)
     {
         mb->layer = layer;
-        mb->numMiss = count;
+        mb->numMiss = sent;
         mb->numTokens = numTokens;
         mb->hidden = hiddenSize;
     }
@@ -1052,11 +1520,11 @@ __global__ void finiteWatchKernel(half const* x, int64_t n, uint32_t* counters)
 } // namespace
 
 void launchCpuMissDoorbell(int32_t* topkIndices, float* topkWeights, int32_t numTokens, int32_t topK, int32_t numExperts, half const* hidden,
-    int32_t hiddenSize, ExpertCacheState const& cache, int32_t* admit, int32_t admitThreshold, CpuMissMailbox* mailbox, CpuMissDeviceState* state,
+    int32_t hiddenSize, ExpertCacheState const& cache, int32_t* admit, int32_t admitThreshold, int32_t budget, CpuMissMailbox* mailbox, CpuMissDeviceState* state,
     int32_t layer, cudaStream_t stream)
 {
     cpuMissDoorbellKernel<<<1, 256, 0, stream>>>(topkIndices, topkWeights, numTokens, topK, numExperts, hidden, hiddenSize, cache.slotOf, cache.expertOf,
-        admit, admitThreshold, mailbox, state, layer);
+        admit, admitThreshold, budget, mailbox, state, layer);
 }
 
 void launchCpuMissWaitAdd(half* output, int32_t numTokens, int32_t hiddenSize, CpuMissMailbox* mailbox, CpuMissDeviceState* state, cudaStream_t stream)

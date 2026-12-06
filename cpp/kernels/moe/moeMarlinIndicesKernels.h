@@ -53,6 +53,28 @@ void launchBuildMarlinIndicesKernel(int32_t const* slotsByExpertWorkspace, int32
     float* topkWeightsFlat, int32_t* expertIds, int32_t numTokens, int32_t topK, int32_t numExperts,
     int32_t moeBlockSize, cudaStream_t stream);
 
+constexpr int32_t kFusedRoutingMaxSlots = 64;
+
+//! Whether the single-block fused routing kernel handles this step (at most 64 routed slots and 128 experts).
+bool canUseFusedDecodeRouting(int32_t numSlots, int32_t numExperts, int32_t moeBlockSize);
+
+/**
+ * @brief Whole routing preparation of a small step in one single-block kernel (counts, padded offsets, sorted slot ids, weights, block expert ids,
+ * padded routing weights for the down projection, zeroing of @p numLocks Marlin lock ints at @p locks). Same arrays as the count / scan / list / index
+ * kernel chain; slots of one expert are in slot order.
+ */
+//! Small decode / verify steps (up to 8 tokens, plain sigmoid routing): the warp top-k of every token and the fused routing preparation in one launch.
+bool canFuseTopkRouting(int32_t numTokens, int32_t numExperts, int32_t topK);
+void launchTopkRoutingFused(float const* logits, float const* selectionBias, int32_t numTokens, int32_t numExperts, int32_t topK, int32_t* topkIndices,
+    float* topkWeights, int32_t moeBlockSize, int32_t* paddedCounts, int32_t* paddedOffsets, int32_t* numTokensPostPadded, int32_t* sortedTokenIds,
+    float* topkWeightsFlat, int32_t* expertIds, float* topkWeightsPadded, int32_t paddedWeightsLen, int32_t* locks, int32_t numLocks, cudaStream_t stream,
+    int32_t* trace, int32_t* traceCounter, int32_t traceCapacity);
+
+void launchFusedDecodeRouting(int32_t const* topkIndices, float const* topkWeights, int32_t numSlots, int32_t numExperts, int32_t moeBlockSize,
+    int32_t* paddedCounts, int32_t* paddedOffsets, int32_t* numTokensPostPadded, int32_t* sortedTokenIds, float* topkWeightsFlat, int32_t* expertIds,
+    float* topkWeightsPadded, int32_t paddedWeightsLen, int32_t* locks, int32_t numLocks, cudaStream_t stream, int32_t* trace = nullptr,
+    int32_t* traceCounter = nullptr, int32_t traceCapacity = 0);
+
 /**
  * @brief Build the trivial Marlin routing arrays for a dense (single-expert, topK=1) GEMM.
  *
@@ -138,12 +160,22 @@ constexpr int32_t kRouterMaxTopK = 16;
 void launchCacheAwareTopk(float const* logits, int32_t numTokens, int32_t numExperts, int32_t topK, float bias, int32_t tailSkip, ExpertCacheState const& cache,
     int32_t* topkIndices, float* topkWeights, cudaStream_t stream);
 
+//! Inkling 2 router: scores = sigmoid(logits); experts = top-k of scores + selectionBias[e] + cacheBias * [resident in `cache`] (cache may be null);
+//! weights = the plain scores of the chosen experts divided by their sum. Writes expert ids and fp32 weights. topK <= kRouterMaxTopK.
+void launchSigmoidBiasTopk(float const* logits, float const* selectionBias, int32_t numTokens, int32_t numExperts, int32_t topK, float cacheBias,
+    ExpertCacheState const* cache, int32_t tailSkip, int32_t tailRenorm, float tailMaxWeight, int32_t* topkIndices, float* topkWeights, cudaStream_t stream);
+
+//! The one-block-per-token reference of launchSigmoidBiasTopk (also the path for cache bias and tail skip); launchSigmoidBiasTopk itself takes a one-warp-per-token
+//! kernel without barriers for cacheBias == 0, tailSkip == 0, topK <= 8 and up to 256 experts (EDGELLM_MOE_WARP_TOPK=0 turns that off).
+void launchSigmoidBiasTopkBlock(float const* logits, float const* selectionBias, int32_t numTokens, int32_t numExperts, int32_t topK, float cacheBias,
+    ExpertCacheState const* cache, int32_t tailSkip, int32_t tailRenorm, float tailMaxWeight, int32_t* topkIndices, float* topkWeights, cudaStream_t stream);
+
 //! CPU miss path. Run after the router, before the cache lookup. A routed expert that is not in the cache is computed on the host unless its miss counter
 //! (admit[expert], decayed every 256 calls; admit[numExperts] is the call counter) has reached admitThreshold, in which case the normal fill brings it in.
 //! A host-computed slot is pointed at a resident expert with weight 0. The misses and the layer input are written to the mailbox, then its seq; nothing is
 //! written when every expert is resident.
 void launchCpuMissDoorbell(int32_t* topkIndices, float* topkWeights, int32_t numTokens, int32_t topK, int32_t numExperts, half const* hidden,
-    int32_t hiddenSize, ExpertCacheState const& cache, int32_t* admit, int32_t admitThreshold, CpuMissMailbox* mailbox, CpuMissDeviceState* state,
+    int32_t hiddenSize, ExpertCacheState const& cache, int32_t* admit, int32_t admitThreshold, int32_t budget, CpuMissMailbox* mailbox, CpuMissDeviceState* state,
     int32_t layer, cudaStream_t stream);
 
 //! Wait for the host's answer to the last doorbell (no wait when it wrote none) and add it to output [numTokens, hiddenSize].
