@@ -322,6 +322,12 @@ TEST_P(Int4Fp16GemvCuteDslTest, CorrectnessVsFp32Reference)
     auto const& cfg = GetParam();
     int32_t const M = cfg.M, N = cfg.N, K = cfg.K;
     int32_t const groupSize = cfg.groupSize;
+    // Fork: the GEMV artifacts bake the group size in (no division in the mainloop); the plugin dispatch only
+    // selects them for that size (cuteDslInt4GemvGroupSupported), so other group sizes are not a GEMV case.
+    if (groupSize != 128)
+    {
+        GTEST_SKIP() << "INT4 GEMV artifacts are compiled for group size 128 only";
+    }
 
     int32_t smMajor{}, smMinor{};
     ASSERT_CUDA_OK(cudaDeviceGetAttribute(&smMajor, cudaDevAttrComputeCapabilityMajor, 0));

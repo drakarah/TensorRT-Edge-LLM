@@ -204,7 +204,7 @@ TEST(XQAJitSerializationTest, PackedK8V4KeyRoundTripsAndDiffersFromInt8)
     packedKey.kvDataType = trt_edgellm::DataType::kINT4;
     EXPECT_FALSE(int8Key == packedKey);
 
-    std::vector<XQAJitKernel> const kernels{{int8Key, makeCubin(1, 16)}, {packedKey, makeCubin(2, 24)}};
+    std::vector<XQAJitKernel> const kernels{makeKernel(int8Key, makeCubin(1, 16)), makeKernel(packedKey, makeCubin(2, 24))};
     auto const blob = serializeXQAJitKernels(kernels);
     auto const restored = deserializeXQAJitKernels(blob.data(), blob.size());
     ASSERT_EQ(restored.size(), 2U);
