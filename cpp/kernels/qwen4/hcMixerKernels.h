@@ -66,6 +66,16 @@ void hcMixerSmallDown(half const* x, half const* normWeight, float const* rs, ha
 void hcMixerSmallUp(half const* x, half const* normWeight, float const* rs, float const* d, half const* upT,
     half* mixed, half* inject, HcMixerShape const& shape, cudaStream_t stream);
 
+//! INT8 weights (per-row symmetric, w = q * scale): downInj [downRows, width] with downScale [downRows] (one per row),
+//! upT [rank, width] with upScale [width] (one per row of the original up weight, i.e. per column of upT).
+void hcMixerSmallDownInt8(half const* x, half const* normWeight, float const* rs, int8_t const* downInj,
+    half const* downScale, float* d, HcMixerShape const& shape, cudaStream_t stream);
+void hcMixerSmallUpInt8(half const* x, half const* normWeight, float const* rs, float const* d, int8_t const* upT,
+    half const* upScale, half* mixed, half* inject, HcMixerShape const& shape, cudaStream_t stream);
+//! INT8 [rows, cols] -> FP16 with a per-row (perRow) or per-column scale; the large path dequantises into workspace.
+void hcMixerDequantInt8(int8_t const* q, half const* scale, half* out, int64_t rows, int64_t cols, bool perRow,
+    cudaStream_t stream);
+
 //! Large-batch path helpers (the two GEMMs run on cuBLAS in the plugin):
 //! normed [tokens, width] FP16.
 void hcMixerNormed(half const* x, half const* normWeight, float const* rs, half* normed, HcMixerShape const& shape,

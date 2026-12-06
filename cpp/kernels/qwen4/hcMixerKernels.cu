@@ -45,6 +45,23 @@ __device__ __forceinline__ void unpack8(uint4 v, float* f)
     }
 }
 
+// 8 consecutive weights at uint4-of-halves index v (FP16) or 8-byte index v (INT8, per-row scale applied by the caller).
+__device__ __forceinline__ void loadW8(half const* __restrict__ w, int64_t v, float* f)
+{
+    unpack8(__ldg(reinterpret_cast<uint4 const*>(w) + v), f);
+}
+
+__device__ __forceinline__ void loadW8(int8_t const* __restrict__ w, int64_t v, float* f)
+{
+    uint2 const q = __ldg(reinterpret_cast<uint2 const*>(w) + v);
+    int8_t const* b = reinterpret_cast<int8_t const*>(&q);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        f[j] = static_cast<float>(b[j]);
+    }
+}
+
 __device__ __forceinline__ float warpSum(float v)
 {
 #pragma unroll
@@ -97,25 +114,26 @@ __global__ void rmsFactorsKernel(half const* __restrict__ x, float* __restrict__
 
 // Small batch, down + inject rows: one block per weight row; the row (16 KB) is loaded once into registers and reused for
 // every token. normed is formed on the fly from x, rs and the norm weight.
-template <int32_t T>
+template <typename W, int32_t T>
 __global__ void __launch_bounds__(kThreads) smallDownKernel(half const* __restrict__ x, half const* __restrict__ normWeight,
-    float const* __restrict__ rs, half const* __restrict__ downInj, float* __restrict__ d, int32_t rows)
+    float const* __restrict__ rs, W const* __restrict__ downInj, half const* __restrict__ rowScale, float* __restrict__ d,
+    int32_t rows)
 {
     int32_t const r = blockIdx.x;
-    uint4 const* w4 = reinterpret_cast<uint4 const*>(downInj + static_cast<int64_t>(r) * kWidth);
+    W const* wr = downInj + static_cast<int64_t>(r) * kWidth;
     uint4 const* n4 = reinterpret_cast<uint4 const*>(normWeight);
-    uint4 wv[kVecPerThread];
+    float wv[kVecPerThread][8];
 #pragma unroll
     for (int i = 0; i < kVecPerThread; ++i)
     {
-        wv[i] = __ldg(w4 + threadIdx.x + i * kThreads);
+        loadW8(wr, threadIdx.x + i * kThreads, wv[i]);
     }
     float wn[kVecPerThread][8]; // weight * normWeight, per column
 #pragma unroll
     for (int i = 0; i < kVecPerThread; ++i)
     {
-        float w[8], n[8];
-        unpack8(wv[i], w);
+        float n[8];
+        float const* w = wv[i];
         unpack8(__ldg(n4 + threadIdx.x + i * kThreads), n);
 #pragma unroll
         for (int j = 0; j < 8; ++j)
@@ -159,17 +177,17 @@ __global__ void __launch_bounds__(kThreads) smallDownKernel(half const* __restri
         {
             total += part[threadIdx.x][w];
         }
-        d[static_cast<int64_t>(threadIdx.x) * rows + r] = total;
+        d[static_cast<int64_t>(threadIdx.x) * rows + r] = rowScale != nullptr ? total * __half2float(rowScale[r]) : total;
     }
 }
 
 // Small batch, up + gate + stream mean. upT is [rank, width]. Block: 8 column groups (64 h) x 4 streams x 8 k-slices of 32.
 // Grid: hidden / 64 = 32 blocks. Each thread reads one uint4 of upT per k (coalesced across column groups) and keeps
 // T x 8 accumulators; partial sums are reduced through shared memory, one token at a time.
-template <int32_t T>
+template <typename W, int32_t T>
 __global__ void __launch_bounds__(kThreads) smallUpKernel(half const* __restrict__ x, half const* __restrict__ normWeight,
-    float const* __restrict__ rs, float const* __restrict__ d, half const* __restrict__ upT, half* __restrict__ mixed,
-    half* __restrict__ inject, int32_t rows, int32_t hasInject)
+    float const* __restrict__ rs, float const* __restrict__ d, W const* __restrict__ upT, half const* __restrict__ colScale,
+    half* __restrict__ mixed, half* __restrict__ inject, int32_t rows, int32_t hasInject)
 {
     constexpr int32_t kGroups = 8;  // 8-column groups per block
     constexpr int32_t kSlices = 8;  // k slices
@@ -209,7 +227,7 @@ __global__ void __launch_bounds__(kThreads) smallUpKernel(half const* __restrict
     {
         int32_t const k = slice * kPerSlice + kk;
         float w[8];
-        unpack8(__ldg(reinterpret_cast<uint4 const*>(upT + static_cast<int64_t>(k) * kWidth + col)), w);
+        loadW8(upT, (static_cast<int64_t>(k) * kWidth + col) / 8, w);
 #pragma unroll
         for (int32_t t = 0; t < T; ++t)
         {
@@ -224,6 +242,19 @@ __global__ void __launch_bounds__(kThreads) smallUpKernel(half const* __restrict
 
     float n[8];
     unpack8(__ldg(reinterpret_cast<uint4 const*>(normWeight + col)), n);
+    float cs[8];
+    if (colScale != nullptr)
+    {
+        unpack8(__ldg(reinterpret_cast<uint4 const*>(colScale + col)), cs);
+    }
+    else
+    {
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            cs[j] = 1.F;
+        }
+    }
 #pragma unroll
     for (int32_t t = 0; t < T; ++t)
     {
@@ -247,7 +278,7 @@ __global__ void __launch_bounds__(kThreads) smallUpKernel(half const* __restrict
                 {
                     up += part[q][s][g][j];
                 }
-                gated[s][g][j] = sigmoidf(up) * (xf[j] * scale * n[j]);
+                gated[s][g][j] = sigmoidf(up * cs[j]) * (xf[j] * scale * n[j]);
             }
         }
         __syncthreads();
@@ -329,6 +360,19 @@ __global__ void gateMeanKernel(float const* __restrict__ up, half const* __restr
     }
 }
 
+// INT8 [rows, cols] with a per-row (perRow = 1) or per-column (perRow = 0) FP16 scale -> FP16.
+__global__ void dequantKernel(int8_t const* __restrict__ q, half const* __restrict__ scale, half* __restrict__ out,
+    int64_t rows, int64_t cols, int32_t perRow)
+{
+    int64_t const total = rows * cols;
+    for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < total;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x)
+    {
+        float const s = __half2float(scale[perRow ? i / cols : i % cols]);
+        out[i] = __float2half(static_cast<float>(q[i]) * s);
+    }
+}
+
 int32_t gridFor(int64_t work, int32_t threads)
 {
     int64_t const blocks = (work + threads - 1) / threads;
@@ -341,14 +385,17 @@ void hcMixerRmsFactors(half const* x, float* rs, HcMixerShape const& shape, cuda
     rmsFactorsKernel<<<shape.tokens * shape.hc, 256, 0, stream>>>(x, rs, shape.hc, shape.hidden, shape.eps);
 }
 
-void hcMixerSmallDown(half const* x, half const* normWeight, float const* rs, half const* downInj, float* d,
-    HcMixerShape const& shape, cudaStream_t stream)
+namespace
+{
+template <typename W>
+void launchSmallDown(half const* x, half const* normWeight, float const* rs, W const* downInj, half const* rowScale,
+    float* d, HcMixerShape const& shape, cudaStream_t stream)
 {
     int32_t const rows = shape.downRows();
     switch (shape.tokens)
     {
 #define HC_DOWN_CASE(N)                                                                                                    \
-    case N: smallDownKernel<N><<<rows, kThreads, 0, stream>>>(x, normWeight, rs, downInj, d, rows); break;
+    case N: smallDownKernel<W, N><<<rows, kThreads, 0, stream>>>(x, normWeight, rs, downInj, rowScale, d, rows); break;
         HC_DOWN_CASE(1)
         HC_DOWN_CASE(2)
         HC_DOWN_CASE(3)
@@ -362,8 +409,9 @@ void hcMixerSmallDown(half const* x, half const* normWeight, float const* rs, ha
     }
 }
 
-void hcMixerSmallUp(half const* x, half const* normWeight, float const* rs, float const* d, half const* upT,
-    half* mixed, half* inject, HcMixerShape const& shape, cudaStream_t stream)
+template <typename W>
+void launchSmallUp(half const* x, half const* normWeight, float const* rs, float const* d, W const* upT,
+    half const* colScale, half* mixed, half* inject, HcMixerShape const& shape, cudaStream_t stream)
 {
     int32_t const rows = shape.downRows();
     int32_t const blocks = kHidden / 64;
@@ -372,7 +420,8 @@ void hcMixerSmallUp(half const* x, half const* normWeight, float const* rs, floa
     {
 #define HC_UP_CASE(N)                                                                                                      \
     case N:                                                                                                                \
-        smallUpKernel<N><<<blocks, kThreads, 0, stream>>>(x, normWeight, rs, d, upT, mixed, inject, rows, hasInject);      \
+        smallUpKernel<W, N><<<blocks, kThreads, 0, stream>>>(                                                              \
+            x, normWeight, rs, d, upT, colScale, mixed, inject, rows, hasInject);                                          \
         break;
         HC_UP_CASE(1)
         HC_UP_CASE(2)
@@ -385,6 +434,37 @@ void hcMixerSmallUp(half const* x, half const* normWeight, float const* rs, floa
 #undef HC_UP_CASE
     default: break;
     }
+}
+} // namespace
+
+void hcMixerSmallDown(half const* x, half const* normWeight, float const* rs, half const* downInj, float* d,
+    HcMixerShape const& shape, cudaStream_t stream)
+{
+    launchSmallDown<half>(x, normWeight, rs, downInj, nullptr, d, shape, stream);
+}
+
+void hcMixerSmallUp(half const* x, half const* normWeight, float const* rs, float const* d, half const* upT,
+    half* mixed, half* inject, HcMixerShape const& shape, cudaStream_t stream)
+{
+    launchSmallUp<half>(x, normWeight, rs, d, upT, nullptr, mixed, inject, shape, stream);
+}
+
+void hcMixerSmallDownInt8(half const* x, half const* normWeight, float const* rs, int8_t const* downInj,
+    half const* downScale, float* d, HcMixerShape const& shape, cudaStream_t stream)
+{
+    launchSmallDown<int8_t>(x, normWeight, rs, downInj, downScale, d, shape, stream);
+}
+
+void hcMixerSmallUpInt8(half const* x, half const* normWeight, float const* rs, float const* d, int8_t const* upT,
+    half const* upScale, half* mixed, half* inject, HcMixerShape const& shape, cudaStream_t stream)
+{
+    launchSmallUp<int8_t>(x, normWeight, rs, d, upT, upScale, mixed, inject, shape, stream);
+}
+
+void hcMixerDequantInt8(int8_t const* q, half const* scale, half* out, int64_t rows, int64_t cols, bool perRow,
+    cudaStream_t stream)
+{
+    dequantKernel<<<gridFor(rows * cols, 256), 256, 0, stream>>>(q, scale, out, rows, cols, perRow ? 1 : 0);
 }
 
 void hcMixerNormed(half const* x, half const* normWeight, float const* rs, half* normed, HcMixerShape const& shape,

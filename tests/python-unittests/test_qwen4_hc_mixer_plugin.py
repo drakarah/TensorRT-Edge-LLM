@@ -54,9 +54,9 @@ def _inputs(tokens: int, seed: int = 1):
     return x.cuda()
 
 
-def _build(inject: bool, max_tokens: int):
+def _build(repo_root, inject: bool, max_tokens: int):
     norm_w, down, up_t = _weights(inject)
-    runner = PluginRunner()
+    runner = PluginRunner(repo_root)
     outputs = ["mixed", "injection"] if inject else ["mixed"]
     runner.build(input_specs=[("x", trt.float16, (-1, W))],
                  output_names=outputs,
@@ -73,9 +73,9 @@ def _build(inject: bool, max_tokens: int):
 
 
 @pytest.mark.parametrize("inject", [True, False])
-def test_plugin_matches_reference(inject):
+def test_plugin_matches_reference(repo_root, inject):
     from tensorrt_edgellm.models.ops import _qwen4_hc_mixer_eager
-    runner, (norm_w, down, up_t) = _build(inject, max_tokens=1100)
+    runner, (norm_w, down, up_t) = _build(repo_root, inject, max_tokens=1100)
     for tokens in (1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 513, 1100):
         x = _inputs(tokens, seed=tokens)
         mixed = torch.full((tokens, H), float("nan"), dtype=torch.float16, device="cuda")  # poisoned
@@ -118,3 +118,53 @@ def test_eager_op_matches_module_path():
     assert torch.isfinite(got_mixed).all() and torch.isfinite(got_inj).all()
     torch.testing.assert_close(got_mixed.float(), ref_mixed.float(), rtol=2e-2, atol=1e-2)
     torch.testing.assert_close(got_inj.float(), ref_inj.float(), rtol=1e-2, atol=5e-3)
+
+
+def _q8_rows(w):
+    w = w.float()
+    sc = w.abs().amax(1, keepdim=True).clamp(min=1e-8) / 127
+    return torch.clamp(torch.round(w / sc), -127, 127).to(torch.int8), sc.squeeze(1).half()
+
+
+@pytest.mark.parametrize("inject", [True, False])
+def test_int8_plugin_matches_dequantised_reference(repo_root, inject):
+    """weight_bits=8: per-row INT8 down (+ inject) rows and per-column INT8 upT, against the FP32 math on the
+    dequantised weights; small path (T <= 8) and the cuBLAS path that dequantises into workspace."""
+    from tensorrt_edgellm.models.ops import _qwen4_hc_mixer_eager, _dequant_hc_int8
+    norm_w, down, up_t = _weights(inject, seed=5)
+    down_q, down_s = _q8_rows(down)
+    up_q_rows, up_s = _q8_rows(up_t.t())
+    up_t_q = up_q_rows.t().contiguous()
+    runner = PluginRunner(repo_root)
+    outputs = ["mixed", "injection"] if inject else ["mixed"]
+    runner.build(input_specs=[("x", trt.float16, (-1, W))],
+                 output_names=outputs,
+                 plugin_name="Qwen4HcMixerPlugin",
+                 plugin_version="1",
+                 plugin_fields=[pf_int32("hc", HC), pf_int32("hidden", H), pf_int32("rank", R),
+                                pf_int32("inject", int(inject)), pf_float32("eps", EPS), pf_int32("weight_bits", 8)],
+                 profiles={"x": ((1, W), (8, W), (1100, W))},
+                 constant_specs=[("norm_weight", trt.float16, (W, ), norm_w.cpu()),
+                                 ("down_q", trt.int8, tuple(down_q.shape), down_q.cpu()),
+                                 ("down_scale", trt.float16, tuple(down_s.shape), down_s.cpu()),
+                                 ("up_t_q", trt.int8, (R, W), up_t_q.cpu()),
+                                 ("up_scale", trt.float16, (W, ), up_s.cpu())],
+                 plugin_input_order=["x", "norm_weight", "down_q", "down_scale", "up_t_q", "up_scale"])
+    dq_down, dq_up_t = _dequant_hc_int8(down_q.cuda(), down_s.cuda(), up_t_q.cuda(), up_s.cuda())
+    # the quantisation itself is close to the FP16 weights (sanity of the scale layout)
+    assert (dq_down - down.float()).abs().max().item() < down.float().abs().max().item() / 127
+    for tokens in (1, 2, 4, 8, 9, 513, 1100):
+        x = _inputs(tokens, seed=tokens)
+        mixed = torch.full((tokens, H), float("nan"), dtype=torch.float16, device="cuda")
+        tensors = {"x": x, "mixed": mixed}
+        if inject:
+            tensors["injection"] = torch.full((tokens, HC), float("nan"), dtype=torch.float16, device="cuda")
+        runner.execute(tensors)
+        ref_mixed, ref_inj = _qwen4_hc_mixer_eager(x, norm_w, dq_down, dq_up_t, HC, H, R, int(inject), EPS)
+        assert torch.isfinite(mixed).all(), f"T={tokens}: non-finite or unwritten mixed output"
+        err = (mixed.float() - ref_mixed.float()).abs().max().item()
+        assert err < 4e-3 * max(1.0, ref_mixed.float().abs().max().item()), f"T={tokens}: max|err| {err}"
+        if inject:
+            inj = tensors["injection"]
+            assert torch.isfinite(inj).all()
+            assert (inj.float() - ref_inj.float()).abs().max().item() < 4e-3, f"T={tokens}: injection mismatch"

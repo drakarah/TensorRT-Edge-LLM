@@ -36,7 +36,6 @@ namespace
 {
 constexpr char const* kPLUGIN_NAME{"Qwen4HcMixerPlugin"};
 constexpr char const* kPLUGIN_VERSION{"1"};
-constexpr int32_t kNUM_INPUTS{4};
 constexpr int64_t kLargeChunk{512};
 constexpr size_t kCublasWorkspace{4U << 20};
 
@@ -55,28 +54,26 @@ int64_t leadingTokens(Dims const& d)
     return tokens;
 }
 
-bool fp16Linear(PluginTensorDesc const& desc)
-{
-    return desc.type == DataType::kHALF && desc.format == PluginFormat::kLINEAR;
-}
 } // namespace
 
 REGISTER_TENSORRT_PLUGIN(Qwen4HcMixerPluginCreator);
 
-Qwen4HcMixerPlugin::Qwen4HcMixerPlugin(
-    std::string const& name, int32_t hc, int32_t hidden, int32_t rank, int32_t inject, float eps)
+Qwen4HcMixerPlugin::Qwen4HcMixerPlugin(std::string const& name, int32_t hc, int32_t hidden, int32_t rank, int32_t inject,
+    float eps, int32_t weightBits)
     : mLayerName(name)
     , mHc(hc)
     , mHidden(hidden)
     , mRank(rank)
     , mInject(inject ? 1 : 0)
     , mEps(eps)
+    , mWeightBits(weightBits == 8 ? 8 : 16)
 {
     mFieldsToSerialize = {PluginField("hc", &mHc, PluginFieldType::kINT32, 1),
         PluginField("hidden", &mHidden, PluginFieldType::kINT32, 1),
         PluginField("rank", &mRank, PluginFieldType::kINT32, 1),
         PluginField("inject", &mInject, PluginFieldType::kINT32, 1),
-        PluginField("eps", &mEps, PluginFieldType::kFLOAT32, 1)};
+        PluginField("eps", &mEps, PluginFieldType::kFLOAT32, 1),
+        PluginField("weight_bits", &mWeightBits, PluginFieldType::kINT32, 1)};
     mFields.nbFields = static_cast<int32_t>(mFieldsToSerialize.size());
     mFields.fields = mFieldsToSerialize.data();
 }
@@ -106,7 +103,7 @@ IPluginV3* Qwen4HcMixerPlugin::clone() noexcept
 {
     try
     {
-        auto* plugin = new Qwen4HcMixerPlugin(mLayerName, mHc, mHidden, mRank, mInject, mEps);
+        auto* plugin = new Qwen4HcMixerPlugin(mLayerName, mHc, mHidden, mRank, mInject, mEps, mWeightBits);
         plugin->setPluginNamespace(mNamespace.c_str());
         return plugin;
     }
@@ -144,13 +141,13 @@ int32_t Qwen4HcMixerPlugin::getNbOutputs() const noexcept
 int32_t Qwen4HcMixerPlugin::getOutputDataTypes(
     DataType* outputTypes, int32_t nbOutputs, DataType const* inputTypes, int32_t nbInputs) const noexcept
 {
-    if (outputTypes == nullptr || inputTypes == nullptr || nbInputs != kNUM_INPUTS || nbOutputs != getNbOutputs())
+    if (outputTypes == nullptr || inputTypes == nullptr || nbInputs != nbInputsExpected() || nbOutputs != getNbOutputs())
     {
         return -1;
     }
     for (int32_t i = 0; i < nbInputs; ++i)
     {
-        if (inputTypes[i] != DataType::kHALF)
+        if (inputTypes[i] != inputType(i))
         {
             return -1;
         }
@@ -165,7 +162,7 @@ int32_t Qwen4HcMixerPlugin::getOutputDataTypes(
 int32_t Qwen4HcMixerPlugin::getOutputShapes(DimsExprs const* inputs, int32_t nbInputs, DimsExprs const* /*shapeInputs*/,
     int32_t /*nbShapeInputs*/, DimsExprs* outputs, int32_t nbOutputs, IExprBuilder& exprBuilder) noexcept
 {
-    if (inputs == nullptr || outputs == nullptr || nbInputs != kNUM_INPUTS || nbOutputs != getNbOutputs()
+    if (inputs == nullptr || outputs == nullptr || nbInputs != nbInputsExpected() || nbOutputs != getNbOutputs()
         || inputs[0].nbDims < 2 || inputs[0].nbDims > 3)
     {
         return -1;
@@ -192,12 +189,29 @@ int32_t Qwen4HcMixerPlugin::getOutputShapes(DimsExprs const* inputs, int32_t nbI
 bool Qwen4HcMixerPlugin::supportsFormatCombination(
     int32_t pos, DynamicPluginTensorDesc const* inOut, int32_t nbInputs, int32_t nbOutputs) noexcept
 {
-    if (inOut == nullptr || nbInputs != kNUM_INPUTS || nbOutputs != getNbOutputs() || pos < 0
+    if (inOut == nullptr || nbInputs != nbInputsExpected() || nbOutputs != getNbOutputs() || pos < 0
         || pos >= nbInputs + nbOutputs)
     {
         return false;
     }
-    return inOut[pos].desc.type == DataType::kHALF && inOut[pos].desc.format == PluginFormat::kLINEAR;
+    DataType const want = pos < nbInputs ? inputType(pos) : DataType::kHALF;
+    return inOut[pos].desc.type == want && inOut[pos].desc.format == PluginFormat::kLINEAR;
+}
+
+DataType Qwen4HcMixerPlugin::inputType(int32_t i) const noexcept
+{
+    // INT8: x, normWeight, downInj (INT8), downScale, upT (INT8), upScale
+    return mWeightBits == 8 && (i == 2 || i == 4) ? DataType::kINT8 : DataType::kHALF;
+}
+
+bool Qwen4HcMixerPlugin::scalesValid(Dims const* in) const noexcept
+{
+    if (mWeightBits != 8)
+    {
+        return true;
+    }
+    int64_t const width = static_cast<int64_t>(mHc) * mHidden;
+    return in[3].nbDims == 1 && in[3].d[0] == downRows() && in[5].nbDims == 1 && in[5].d[0] == width;
 }
 
 bool Qwen4HcMixerPlugin::shapesValid(Dims const& x, Dims const& normWeight, Dims const& downInj, Dims const& upT) const
@@ -210,15 +224,36 @@ bool Qwen4HcMixerPlugin::shapesValid(Dims const& x, Dims const& normWeight, Dims
         && upT.nbDims == 2 && upT.d[0] == mRank && upT.d[1] == width;
 }
 
+bool Qwen4HcMixerPlugin::allShapesValid(DynamicPluginTensorDesc const* in, bool /*useMax*/) const noexcept
+{
+    Dims d[6];
+    for (int32_t i = 0; i < nbInputsExpected(); ++i)
+    {
+        d[i] = in[i].max;
+    }
+    return shapesValid(d[0], d[1], d[2], d[upIndex()]) && scalesValid(d);
+}
+
+bool Qwen4HcMixerPlugin::allShapesValidRt(PluginTensorDesc const* in) const noexcept
+{
+    Dims d[6];
+    for (int32_t i = 0; i < nbInputsExpected(); ++i)
+    {
+        d[i] = in[i].dims;
+    }
+    return shapesValid(d[0], d[1], d[2], d[upIndex()]) && scalesValid(d);
+}
+
 int32_t Qwen4HcMixerPlugin::configurePlugin(
     DynamicPluginTensorDesc const* in, int32_t nbInputs, DynamicPluginTensorDesc const* out, int32_t nbOutputs) noexcept
 {
-    if (in == nullptr || out == nullptr || nbInputs != kNUM_INPUTS || nbOutputs != getNbOutputs())
+    if (in == nullptr || out == nullptr || nbInputs != nbInputsExpected() || nbOutputs != getNbOutputs())
     {
-        LOG_ERROR("Qwen4HcMixerPlugin %s: expected 4 inputs and %d outputs", mLayerName.c_str(), getNbOutputs());
+        LOG_ERROR("Qwen4HcMixerPlugin %s: expected %d inputs and %d outputs", mLayerName.c_str(), nbInputsExpected(),
+            getNbOutputs());
         return -1;
     }
-    if (!shapesValid(in[0].max, in[1].max, in[2].max, in[3].max))
+    if (!allShapesValid(in, true))
     {
         LOG_ERROR("Qwen4HcMixerPlugin %s: unsupported shapes (needs hc 4, hidden 2048, rank 256; x [.., 8192], "
                   "normWeight [8192], downInj [%d, 8192], upT [256, 8192])",
@@ -229,7 +264,7 @@ int32_t Qwen4HcMixerPlugin::configurePlugin(
 }
 
 size_t Qwen4HcMixerPlugin::workspaceBytes(
-    int64_t maxTokens, int32_t hc, int32_t hidden, int32_t rank, int32_t inject) noexcept
+    int64_t maxTokens, int32_t hc, int32_t hidden, int32_t rank, int32_t inject, int32_t weightBits) noexcept
 {
     int64_t const width = static_cast<int64_t>(hc) * hidden;
     int64_t const rows = rank + (inject ? hc : 0);
@@ -243,17 +278,22 @@ size_t Qwen4HcMixerPlugin::workspaceBytes(
         bytes += align256(static_cast<size_t>(chunk) * width * sizeof(float));         // up
         bytes += kCublasWorkspace;
     }
+    if (weightBits == 8)
+    {   // the large path dequantises both weights to FP16 into workspace
+        bytes += align256(static_cast<size_t>(rows) * width * sizeof(half));
+        bytes += align256(static_cast<size_t>(rank) * width * sizeof(half));
+    }
     return bytes;
 }
 
 size_t Qwen4HcMixerPlugin::getWorkspaceSize(DynamicPluginTensorDesc const* inputs, int32_t nbInputs,
     DynamicPluginTensorDesc const* /*outputs*/, int32_t /*nbOutputs*/) const noexcept
 {
-    if (inputs == nullptr || nbInputs != kNUM_INPUTS)
+    if (inputs == nullptr || nbInputs != nbInputsExpected())
     {
         return 0;
     }
-    return workspaceBytes(leadingTokens(inputs[0].max), mHc, mHidden, mRank, mInject);
+    return workspaceBytes(leadingTokens(inputs[0].max), mHc, mHidden, mRank, mInject, mWeightBits);
 }
 
 int32_t Qwen4HcMixerPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDesc const* outputDesc,
@@ -263,15 +303,15 @@ int32_t Qwen4HcMixerPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTen
     {
         return -1;
     }
-    for (int32_t i = 0; i < kNUM_INPUTS; ++i)
+    for (int32_t i = 0; i < nbInputsExpected(); ++i)
     {
-        if (inputs[i] == nullptr || !fp16Linear(inputDesc[i]))
+        if (inputs[i] == nullptr || inputDesc[i].type != inputType(i) || inputDesc[i].format != PluginFormat::kLINEAR)
         {
-            LOG_ERROR("Qwen4HcMixerPlugin %s: input %d is null or not FP16 linear", mLayerName.c_str(), i);
+            LOG_ERROR("Qwen4HcMixerPlugin %s: input %d is null or of the wrong type/format", mLayerName.c_str(), i);
             return -1;
         }
     }
-    if (!shapesValid(inputDesc[0].dims, inputDesc[1].dims, inputDesc[2].dims, inputDesc[3].dims))
+    if (!allShapesValidRt(inputDesc))
     {
         LOG_ERROR("Qwen4HcMixerPlugin %s: invalid runtime shapes", mLayerName.c_str());
         return -1;
@@ -283,8 +323,13 @@ int32_t Qwen4HcMixerPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTen
     }
     auto const* x = static_cast<half const*>(inputs[0]);
     auto const* normWeight = static_cast<half const*>(inputs[1]);
-    auto const* downInj = static_cast<half const*>(inputs[2]);
-    auto const* upT = static_cast<half const*>(inputs[3]);
+    bool const int8 = mWeightBits == 8;
+    auto const* downInj = int8 ? nullptr : static_cast<half const*>(inputs[2]);
+    auto const* upT = int8 ? nullptr : static_cast<half const*>(inputs[3]);
+    auto const* downQ = int8 ? static_cast<int8_t const*>(inputs[2]) : nullptr;
+    auto const* downScale = int8 ? static_cast<half const*>(inputs[3]) : nullptr;
+    auto const* upQ = int8 ? static_cast<int8_t const*>(inputs[4]) : nullptr;
+    auto const* upScale = int8 ? static_cast<half const*>(inputs[5]) : nullptr;
     auto* mixed = static_cast<half*>(outputs[0]);
     auto* inject = mInject ? static_cast<half*>(outputs[1]) : nullptr;
 
@@ -323,8 +368,16 @@ int32_t Qwen4HcMixerPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTen
     }
     if (tokens <= smallMax && smallAllowed)
     {
-        kernel::hcMixerSmallDown(x, normWeight, rs, downInj, d, shape, stream);
-        kernel::hcMixerSmallUp(x, normWeight, rs, d, upT, mixed, inject, shape, stream);
+        if (int8)
+        {
+            kernel::hcMixerSmallDownInt8(x, normWeight, rs, downQ, downScale, d, shape, stream);
+            kernel::hcMixerSmallUpInt8(x, normWeight, rs, d, upQ, upScale, mixed, inject, shape, stream);
+        }
+        else
+        {
+            kernel::hcMixerSmallDown(x, normWeight, rs, downInj, d, shape, stream);
+            kernel::hcMixerSmallUp(x, normWeight, rs, d, upT, mixed, inject, shape, stream);
+        }
         return cudaPeekAtLastError() == cudaSuccess ? 0 : -1;
     }
 
@@ -335,6 +388,17 @@ int32_t Qwen4HcMixerPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTen
     auto* up = reinterpret_cast<float*>(ws);
     ws += align256(static_cast<size_t>(chunk) * width * sizeof(float));
     void* cublasWs = ws;
+    ws += kCublasWorkspace;
+    if (int8)
+    {
+        auto* downDq = reinterpret_cast<half*>(ws);
+        ws += align256(static_cast<size_t>(rows) * width * sizeof(half));
+        auto* upDq = reinterpret_cast<half*>(ws);
+        kernel::hcMixerDequantInt8(downQ, downScale, downDq, rows, width, true, stream);
+        kernel::hcMixerDequantInt8(upQ, upScale, upDq, mRank, width, false, stream);
+        downInj = downDq;
+        upT = upDq;
+    }
 
     if (mCublas == nullptr && cublasCreate(&mCublas) != CUBLAS_STATUS_SUCCESS)
     {
@@ -384,8 +448,8 @@ int32_t Qwen4HcMixerPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTen
 int32_t Qwen4HcMixerPlugin::onShapeChange(
     PluginTensorDesc const* in, int32_t nbInputs, PluginTensorDesc const* /*out*/, int32_t nbOutputs) noexcept
 {
-    if (in == nullptr || nbInputs != kNUM_INPUTS || nbOutputs != getNbOutputs()
-        || !shapesValid(in[0].dims, in[1].dims, in[2].dims, in[3].dims))
+    if (in == nullptr || nbInputs != nbInputsExpected() || nbOutputs != getNbOutputs()
+        || !allShapesValidRt(in))
     {
         LOG_ERROR("Qwen4HcMixerPlugin %s: invalid shapes at runtime", mLayerName.c_str());
         return -1;
@@ -415,7 +479,8 @@ Qwen4HcMixerPluginCreator::Qwen4HcMixerPluginCreator()
         PluginField("hidden", nullptr, PluginFieldType::kINT32, 1),
         PluginField("rank", nullptr, PluginFieldType::kINT32, 1),
         PluginField("inject", nullptr, PluginFieldType::kINT32, 1),
-        PluginField("eps", nullptr, PluginFieldType::kFLOAT32, 1)};
+        PluginField("eps", nullptr, PluginFieldType::kFLOAT32, 1),
+        PluginField("weight_bits", nullptr, PluginFieldType::kINT32, 1)};
     mFields.nbFields = static_cast<int32_t>(mAttributes.size());
     mFields.fields = mAttributes.data();
 }
@@ -452,7 +517,7 @@ IPluginV3* Qwen4HcMixerPluginCreator::createPlugin(
     {
         return nullptr;
     }
-    int32_t hc = 4, hidden = 2048, rank = 256, inject = 1;
+    int32_t hc = 4, hidden = 2048, rank = 256, inject = 1, weightBits = 16;
     float eps = 1e-6F;
     for (int32_t i = 0; i < fc->nbFields; ++i)
     {
@@ -481,10 +546,14 @@ IPluginV3* Qwen4HcMixerPluginCreator::createPlugin(
         {
             eps = *static_cast<float const*>(f.data);
         }
+        else if (std::strcmp(f.name, "weight_bits") == 0)
+        {
+            weightBits = *static_cast<int32_t const*>(f.data);
+        }
     }
     try
     {
-        auto* plugin = new Qwen4HcMixerPlugin(name, hc, hidden, rank, inject, eps);
+        auto* plugin = new Qwen4HcMixerPlugin(name, hc, hidden, rank, inject, eps, weightBits);
         plugin->setPluginNamespace(mNamespace.c_str());
         return plugin;
     }

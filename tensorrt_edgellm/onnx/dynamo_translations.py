@@ -2374,6 +2374,62 @@ def _qwen4_hc_mixer_final_translation(
                                            eps=eps)
 
 
+@script()
+def _qwen4_hc_mixer_q8_translation(
+    x: onnxscript.FLOAT16,
+    norm_weight: onnxscript.FLOAT16,
+    down_q: onnxscript.INT8,
+    down_scale: onnxscript.FLOAT16,
+    up_t_q: onnxscript.INT8,
+    up_scale: onnxscript.FLOAT16,
+    hc: int,
+    hidden: int,
+    rank: int,
+    eps: float,
+) -> tuple[onnxscript.FLOAT16, onnxscript.FLOAT16]:
+    mixed, inj = _trt_edgellm.Qwen4HcMixerPlugin(x,
+                                                 norm_weight,
+                                                 down_q,
+                                                 down_scale,
+                                                 up_t_q,
+                                                 up_scale,
+                                                 hc=hc,
+                                                 hidden=hidden,
+                                                 rank=rank,
+                                                 inject=1,
+                                                 eps=eps,
+                                                 weight_bits=8,
+                                                 _outputs=2)
+    return mixed, inj
+
+
+@script()
+def _qwen4_hc_mixer_q8_final_translation(
+    x: onnxscript.FLOAT16,
+    norm_weight: onnxscript.FLOAT16,
+    down_q: onnxscript.INT8,
+    down_scale: onnxscript.FLOAT16,
+    up_t_q: onnxscript.INT8,
+    up_scale: onnxscript.FLOAT16,
+    hc: int,
+    hidden: int,
+    rank: int,
+    eps: float,
+) -> onnxscript.FLOAT16:
+    return _trt_edgellm.Qwen4HcMixerPlugin(x,
+                                           norm_weight,
+                                           down_q,
+                                           down_scale,
+                                           up_t_q,
+                                           up_scale,
+                                           hc=hc,
+                                           hidden=hidden,
+                                           rank=rank,
+                                           inject=0,
+                                           eps=eps,
+                                           weight_bits=8)
+
+
 # ---------------------------------------------------------------------------
 # Gemma4 Audio Attention Plugin
 # ---------------------------------------------------------------------------
@@ -2535,6 +2591,10 @@ def build_custom_translation_table() -> dict:
         _qwen4_hc_mixer_translation,
         torch.ops.trt_edgellm.qwen4_hc_mixer_final.default:
         _qwen4_hc_mixer_final_translation,
+        torch.ops.trt_edgellm.qwen4_hc_mixer_q8.default:
+        _qwen4_hc_mixer_q8_translation,
+        torch.ops.trt_edgellm.qwen4_hc_mixer_q8_final.default:
+        _qwen4_hc_mixer_q8_final_translation,
         torch.ops.trt_edgellm.low_rank_candidate_head.default:
         _low_rank_candidate_head_translation,
         # TRT native attention ops (used by Alpamayo)

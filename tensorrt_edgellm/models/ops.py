@@ -3350,6 +3350,52 @@ def _(x, norm_weight, down, up_t, hc, hidden, rank, eps):
     return x.new_empty(*x.shape[:-1], hidden)
 
 
+def _dequant_hc_int8(down_q, down_scale, up_t_q, up_scale):
+    """Per-row INT8 mixer weights -> FP32 (down: one scale per row; upT: one scale per column)."""
+    down = down_q.float() * down_scale.float().unsqueeze(1)
+    up_t = up_t_q.float() * up_scale.float().unsqueeze(0)
+    return down, up_t
+
+
+@torch.library.custom_op("trt_edgellm::qwen4_hc_mixer_q8", mutates_args=())
+def qwen4_hc_mixer_q8(x: torch.Tensor, norm_weight: torch.Tensor,
+                      down_q: torch.Tensor, down_scale: torch.Tensor,
+                      up_t_q: torch.Tensor, up_scale: torch.Tensor, hc: int,
+                      hidden: int, rank: int,
+                      eps: float) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Qwen4 mixer with per-row INT8 weights (Qwen4HcMixerPlugin weight_bits=8)."""
+    down, up_t = _dequant_hc_int8(down_q, down_scale, up_t_q, up_scale)
+    return _qwen4_hc_mixer_eager(x, norm_weight, down, up_t, hc, hidden, rank,
+                                 1, eps)
+
+
+@qwen4_hc_mixer_q8.register_fake
+def _(x, norm_weight, down_q, down_scale, up_t_q, up_scale, hc, hidden, rank,
+      eps):
+    lead = x.shape[:-1]
+    return x.new_empty(*lead, hidden), x.new_empty(*lead, hc)
+
+
+@torch.library.custom_op("trt_edgellm::qwen4_hc_mixer_q8_final",
+                         mutates_args=())
+def qwen4_hc_mixer_q8_final(x: torch.Tensor, norm_weight: torch.Tensor,
+                            down_q: torch.Tensor, down_scale: torch.Tensor,
+                            up_t_q: torch.Tensor, up_scale: torch.Tensor,
+                            hc: int, hidden: int, rank: int,
+                            eps: float) -> torch.Tensor:
+    """Qwen4 final mixer (no injection) with per-row INT8 weights."""
+    down, up_t = _dequant_hc_int8(down_q, down_scale, up_t_q, up_scale)
+    mixed, _ = _qwen4_hc_mixer_eager(x, norm_weight, down, up_t, hc, hidden,
+                                     rank, 0, eps)
+    return mixed
+
+
+@qwen4_hc_mixer_q8_final.register_fake
+def _(x, norm_weight, down_q, down_scale, up_t_q, up_scale, hc, hidden, rank,
+      eps):
+    return x.new_empty(*x.shape[:-1], hidden)
+
+
 @torch.library.custom_op("trt_edgellm::W2A16MoePlugin", mutates_args=())
 def w2a16_moe_plugin(
     hidden_states: torch.Tensor,

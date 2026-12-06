@@ -31,6 +31,7 @@ import itertools
 import math
 from typing import List, Tuple
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -164,6 +165,23 @@ class Qwen4ExpGatedResidual(nn.Module):
             "plugin_up_t",
             self.input_mix_weight_up.weight.detach().to(torch.float16).t().contiguous(),
             persistent=False)
+        # Fork: EDGELLM_QWEN4_HC_INT8=1 stores both mixer weights as per-row symmetric INT8 (absmax / 127) with FP16
+        # scales, halving the mixers' 0.69 GB of weight reads per decode token (fake-quant KLD 0.01412 vs FP32, METRICS 287).
+        self.hc_int8 = os.environ.get("EDGELLM_QWEN4_HC_INT8", "0") == "1"
+        if self.hc_int8:
+            def q8_rows(w):
+                w = w.float()
+                sc = w.abs().amax(1, keepdim=True).clamp(min=1e-8) / 127
+                return torch.clamp(torch.round(w / sc), -127, 127).to(torch.int8), sc.squeeze(1).to(torch.float16)
+            down_q, down_s = q8_rows(self.plugin_down_inj)
+            up_q, up_s = q8_rows(self.plugin_up_t.t())  # rows of the original up weight [hc*hidden, rank]
+            self.plugin_down_inj = None
+            self.plugin_up_t = None
+            del self._buffers["plugin_down_inj"], self._buffers["plugin_up_t"]
+            self.register_buffer("plugin_down_q", down_q.contiguous(), persistent=False)
+            self.register_buffer("plugin_down_scale", down_s.contiguous(), persistent=False)
+            self.register_buffer("plugin_up_t_q", up_q.t().contiguous(), persistent=False)
+            self.register_buffer("plugin_up_scale", up_s.contiguous(), persistent=False)
         self.use_plugin = True
         self.has_inject = self.block_inject_weight is not None
         self.input_mix_weight_down = None
@@ -179,6 +197,14 @@ class Qwen4ExpGatedResidual(nn.Module):
         if getattr(self, "use_plugin", False):
             from ..ops import qwen4_hc_mixer, qwen4_hc_mixer_final
             eps = float(self.hc_norm.variance_epsilon)
+            if getattr(self, "hc_int8", False):
+                from ..ops import qwen4_hc_mixer_q8, qwen4_hc_mixer_q8_final
+                rank = self.plugin_up_t_q.shape[0]
+                args = (hyper_input, self.plugin_norm_weight, self.plugin_down_q, self.plugin_down_scale,
+                        self.plugin_up_t_q, self.plugin_up_scale, self.hc_count, self.hidden_size, rank, eps)
+                if not self.has_inject:
+                    return qwen4_hc_mixer_q8_final(*args)
+                return qwen4_hc_mixer_q8(*args)
             rank = self.plugin_up_t.shape[0]
             if not self.has_inject:
                 return qwen4_hc_mixer_final(hyper_input, self.plugin_norm_weight,
