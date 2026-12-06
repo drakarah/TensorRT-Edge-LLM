@@ -35,15 +35,9 @@ Tensor const& InklingDrafter::w(std::string const& name) const
     return it->second;
 }
 
-Tensor InklingDrafter::make(std::vector<int64_t> const& dims, nvinfer1::DataType type, std::string const& name) const
+Tensor InklingDrafter::make(std::vector<int64_t> const& dims, trt_edgellm::DataType type, std::string const& name) const
 {
-    nvinfer1::Dims shape{};
-    shape.nbDims = static_cast<int32_t>(dims.size());
-    for (size_t i = 0; i < dims.size(); ++i)
-    {
-        shape.d[i] = dims[i];
-    }
-    return Tensor(Coords(shape), DeviceType::kGPU, type, "InklingDrafter::" + name);
+    return Tensor(Coords(dims), DeviceType::kGPU, type, "InklingDrafter::" + name);
 }
 
 InklingDrafter::InklingDrafter(std::filesystem::path const& weightsFile, int32_t capacity, int32_t maxAppendRows, cudaStream_t stream)
@@ -58,7 +52,7 @@ InklingDrafter::InklingDrafter(std::filesystem::path const& weightsFile, int32_t
         mW.emplace(name, std::move(t));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    using DT = nvinfer1::DataType;
+    using DT = trt_edgellm::DataType;
     int64_t const H = kernel::kDrafterHidden;
     mScoreStride = ((mCapacity + kBlock + 7) / 8) * 8;
     for (int32_t i = 0; i < 3; ++i)

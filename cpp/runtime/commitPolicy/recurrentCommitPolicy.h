@@ -98,6 +98,12 @@ public:
     //! @param stateIndices  [activeBatchSize] INT32 GPU active-row to resident-slot map.
     virtual void commitLinear(rt::Tensor const& acceptLengths, rt::Tensor const& stateIndices, cudaStream_t stream) = 0;
 
+    //! Fork (Inkling 2 chain verification): commit only the convolution state of the accepted token per sequence
+    //! (dst[state row] = intermediate[b, acceptLengths[b] - 1]), for models whose recurrent state is a placeholder.
+    //! @param verifySize Row stride of the intermediate buffers (rows of the verify just executed).
+    void commitConvOnly(rt::Tensor const& acceptLengths, rt::Tensor const& stateIndices, int32_t verifySize,
+        cudaStream_t stream);
+
     //! Commit the accepted recurrent/conv state per sequence after tree verification.
     //! @param acceptedNodeIds [activeBatchSize, maxAcceptLen] INT32 GPU verify-node id per accepted token.
     //! @param acceptLengths   [activeBatchSize] INT32 GPU accepted-token count per sequence.

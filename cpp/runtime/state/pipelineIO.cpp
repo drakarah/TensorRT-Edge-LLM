@@ -838,8 +838,8 @@ PipelineIO PipelineIO::createForLLM(LLMEngineConfig const& cfg, cudaStream_t str
     {
         // chain verification returns one logits row per verified token; the taps cover every token of a prefill chunk
         io.outputLogits = Tensor({std::max(cfg.maxSupportedBatchSize, cfg.inklingVerifyTokens), cfg.outputVocabSize},
-            DeviceType::kGPU, nvinfer1::DataType::kFLOAT, "PipelineIO::outputLogits");
-        io.inklingTaps = Tensor({cfg.maxPhysicalTokens, kInklingTapsWidth}, DeviceType::kGPU, nvinfer1::DataType::kFLOAT, "PipelineIO::inklingTaps");
+            DeviceType::kGPU, trt_edgellm::DataType::kFLOAT, "PipelineIO::outputLogits");
+        io.inklingTaps = Tensor({cfg.maxPhysicalTokens, kInklingTapsWidth}, DeviceType::kGPU, trt_edgellm::DataType::kFLOAT, "PipelineIO::inklingTaps");
     }
     allocateRaggedMetadata(
         io, cfg.maxPhysicalTokens, cfg.maxNumSequences, maxLogitsRows, cfg.maxKVCacheCapacity, cfg.hiddenSize);

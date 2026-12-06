@@ -76,9 +76,11 @@ public:
     bool absorbPrefillPass(DecodingInferenceContext& context) override;
     bool initializeForGeneration(DecodingInferenceContext& context) override;
 
-    DecodingKvHeadroom requiredKvHeadroom() const override
+    //! Inkling chain verification reserves its verify window of KV per step.
+    DecodingKvHeadroomPolicy kvHeadroom() const override
     {
-        return {/*.baseExtraTokens=*/std::max(1, mChainWindow), /*.draftExtraTokens=*/0};
+        DecodingKvHeadroom const window{/*.baseExtraTokens=*/std::max(1, mChainWindow), /*.draftExtraTokens=*/0};
+        return {/*.plain=*/window, /*.jumpForward=*/window};
     }
 
     int64_t getRequiredContextMemorySize() const noexcept override

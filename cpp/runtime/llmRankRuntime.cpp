@@ -819,11 +819,10 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, DeploymentOpti
     // engine built for long prefill passes needs a much larger context than a decode step; the caches placed there are invalidated by the plugin at every prefill pass.
     if (char const* overlay = std::getenv("EDGELLM_MOE_EXEC_OVERLAY"); overlay != nullptr && std::atoi(overlay) != 0 && sharedContextMemorySize > 0)
     {
-        auto const& baseEngine = mBaseExecutor->getEngine();
         int64_t smallest = sharedContextMemorySize;
-        for (int32_t profile = 0; profile < baseEngine.getNbOptimizationProfiles(); ++profile)
+        for (int32_t profile = 0; profile < mBaseExecutor->getNumOptimizationProfiles(); ++profile)
         {
-            int64_t const forProfile = static_cast<int64_t>(baseEngine.getDeviceMemorySizeForProfileV2(profile));
+            int64_t const forProfile = mBaseExecutor->getContextMemorySizeForProfile(profile);
             LOG_INFO("Execution context memory of optimization profile %d: %.1f MiB", profile, forProfile / 1048576.0);
             smallest = std::min<int64_t>(smallest, forProfile);
         }
@@ -3312,6 +3311,11 @@ bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& contex
             {
                 context.tokenIds[0].assign(1, successor); // the sampled token, restored below
             }
+        }
+        // Fork (Inkling 2 drafter): a block drafter absorbs the features of every non-final pass.
+        if (!lastPass && strategy.needsPerPassDraftUpdate() && !strategy.absorbPrefillPass(context))
+        {
+            return false;
         }
         if (!lastPass)
         {

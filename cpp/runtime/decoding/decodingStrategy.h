@@ -188,6 +188,19 @@ public:
     virtual DecodingStrategyKind kind() const noexcept = 0;
     virtual char const* name() const noexcept = 0;
     virtual bool isSpeculative() const noexcept = 0;
+    //! Fork (Inkling 2 drafter): true when a prompt longer than one engine pass must feed the draft after every base pass
+    //! (a block drafter reads the target features of every prompt position, and the shared hidden-state buffer holds
+    //! only the current pass).
+    virtual bool needsPerPassDraftUpdate() const noexcept
+    {
+        return false;
+    }
+    //! Fork: feed the draft the target features of the base pass that just ran (context.effectivePrefillLengths rows).
+    //! The proposal it computes is discarded; the final pass goes through initializeForGeneration.
+    virtual bool absorbPrefillPass(DecodingInferenceContext&)
+    {
+        return true;
+    }
     virtual DecodingStrategyCapabilities capabilities() const noexcept
     {
         return {};

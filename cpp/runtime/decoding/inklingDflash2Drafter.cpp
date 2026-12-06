@@ -42,15 +42,9 @@ Tensor const& InklingDflash2Drafter::w(std::string const& name) const
     return it->second;
 }
 
-Tensor InklingDflash2Drafter::make(std::vector<int64_t> const& dims, nvinfer1::DataType type, std::string const& name) const
+Tensor InklingDflash2Drafter::make(std::vector<int64_t> const& dims, trt_edgellm::DataType type, std::string const& name) const
 {
-    nvinfer1::Dims shape{};
-    shape.nbDims = static_cast<int32_t>(dims.size());
-    for (size_t i = 0; i < dims.size(); ++i)
-    {
-        shape.d[i] = dims[i];
-    }
-    return Tensor(Coords(shape), DeviceType::kGPU, type, "InklingDflash2Drafter::" + name);
+    return Tensor(Coords(dims), DeviceType::kGPU, type, "InklingDflash2Drafter::" + name);
 }
 
 InklingDflash2Drafter::InklingDflash2Drafter(std::filesystem::path const& weightsFile, int32_t capacity, int32_t maxAppendRows, cudaStream_t stream)
@@ -65,7 +59,7 @@ InklingDflash2Drafter::InklingDflash2Drafter(std::filesystem::path const& weight
         mW.emplace(name, std::move(t));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    using DT = nvinfer1::DataType;
+    using DT = trt_edgellm::DataType;
     mScoreStride = ((kWindow + kBlock + 7) / 8) * 8;
     // The drafter attends to the last kWindow positions only, so its context K/V caches are rings of window + one update + the block (rounded up) instead of one row per
     // position of the engine's capacity (five layers x 4 KiB per position: 5.4 GB at 262,144); EDGELLM_INKLING_DRAFTER_CTX_RING=0 keeps one row per position.

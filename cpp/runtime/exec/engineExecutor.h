@@ -160,6 +160,16 @@ public:
      * @return Required memory size in bytes
      */
     virtual int64_t getRequiredContextMemorySize() const = 0;
+    //! Fork (MoE execution-memory overlay): optimization profiles of the engine and the context memory one profile needs;
+    //! 0 / -1 for a backend without profiles.
+    virtual int32_t getNumOptimizationProfiles() const
+    {
+        return 0;
+    }
+    virtual int64_t getContextMemorySizeForProfile(int32_t /*profileIndex*/) const
+    {
+        return -1;
+    }
 
     /*!
      * @brief Provide shared device memory for the execution context.

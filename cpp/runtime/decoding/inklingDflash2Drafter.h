@@ -65,7 +65,7 @@ public:
 private:
     void debugDump(Tensor const& t, std::string const& tag, cudaStream_t stream);
     Tensor const& w(std::string const& name) const;
-    Tensor make(std::vector<int64_t> const& dims, nvinfer1::DataType type, std::string const& name) const;
+    Tensor make(std::vector<int64_t> const& dims, trt_edgellm::DataType type, std::string const& name) const;
     //! y[rows, n] = x[rows, k] * W^T (INT8 per-row scales).
     void linear(std::string const& name, void const* x, void* y, int32_t rows, int32_t n, int32_t k, cudaStream_t stream) const;
     //! One convolution side pair on the block: coefficient GEMVs of x, the pre side applied to x (out), the post coefficients left in mCoPost.

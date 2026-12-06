@@ -247,6 +247,14 @@ public:
     bool execute(cudaStream_t stream) override;
     bool captureGraph(cudaStream_t stream) override;
     int64_t getRequiredContextMemorySize() const override;
+    int32_t getNumOptimizationProfiles() const override
+    {
+        return mEngine->getNbOptimizationProfiles();
+    }
+    int64_t getContextMemorySizeForProfile(int32_t profileIndex) const override
+    {
+        return static_cast<int64_t>(mEngine->getDeviceMemorySizeForProfileV2(profileIndex));
+    }
     bool setContextMemory(Tensor& sharedMem) override;
     int32_t getNumIOTensors() const override;
     char const* getIOTensorName(int32_t index) const override;

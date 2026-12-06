@@ -3121,7 +3121,7 @@ int32_t Int4MoePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDe
             {
                 // per-layer unified global scale: any chunk-sized prefix is valid
                 rt::Tensor global(const_cast<void*>(inputs[phase == 0 ? 6 : 7]), {chunkWeights.getShape()[0]}, rt::DeviceType::kGPU,
-                    nvinfer1::DataType::kHALF);
+                    trt_edgellm::DataType::kHALF);
                 moeNvfp4A16MarlinGemm(gemmInput, gemmOutput, chunkWeights, chunkScales, global, chunkSortedIds, chunkExpertIds, chunkNumPost,
                     gemmTopkWeights, marlinWorkspace, moeBlockSize, gemmTopK, mulTopkWeights, stream);
             }
@@ -3202,7 +3202,7 @@ int32_t Int4MoePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDe
         {
             if (mWeightFormat == kWeightFormatNvfp4)
             {
-                rt::Tensor fc1Global(const_cast<void*>(inputs[6]), {mNumExperts}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+                rt::Tensor fc1Global(const_cast<void*>(inputs[6]), {mNumExperts}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
                 moeNvfp4A16MarlinGemm(hiddenStates2D, gateUpOutputTensor, gateUpQWeightsTensor, gateUpScalesTensor, fc1Global,
                     sortedTokenIdsTensor, expertIdsTensor, numTokensPostPaddedTensor, topkWeightsFlatTensor,
                     marlinWorkspaceTensor, moeBlockSize, mTopK, false, stream, fusedRouting);
@@ -3251,7 +3251,7 @@ int32_t Int4MoePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDe
         {
             if (mWeightFormat == kWeightFormatNvfp4)
             {
-                rt::Tensor fc2Global(const_cast<void*>(inputs[7]), {mNumExperts}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
+                rt::Tensor fc2Global(const_cast<void*>(inputs[7]), {mNumExperts}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
                 // after the gate-up GEMM of this call the lock array is zero again (Marlin resets the locks it takes, MarlinLockReset test), so the
                 // fused routing path skips the memset here too
                 moeNvfp4A16MarlinGemm(activationOutputTensor, downOutputTensor, downQWeightsTensor, downScalesTensor, fc2Global,

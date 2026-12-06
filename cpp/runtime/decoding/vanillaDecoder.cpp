@@ -31,6 +31,7 @@
 #include "runtime/decoding/guidedDecoder.h"
 #include "runtime/decoding/logitBias.h"
 #include "runtime/decoding/penalty.h"
+#include "common/counterRng.h"
 #include "runtime/decoding/requestStableRng.h"
 #include "sampler/sampling.h"
 
@@ -87,9 +88,9 @@ VanillaDecoder::VanillaDecoder(DecodingRuntimeContext& runtime)
             }
             mDraftK = std::min(mDraftK, mChainWindow - 1);
             mDrafter = createDraftSource(file, runtime.deployment.base.maxKVCacheCapacity, runtime.deployment.base.maxPhysicalTokens, static_cast<cudaStream_t>(nullptr));
-            mDrafterIds = Tensor({1, 1}, DeviceType::kGPU, nvinfer1::DataType::kINT32, "VanillaDecoder::drafterIds");
-            mDrafterEmb = Tensor({1, 1, runtime.deployment.base.hiddenSize}, DeviceType::kGPU, nvinfer1::DataType::kHALF, "VanillaDecoder::drafterEmb");
-            mDrafterHostTokens = Tensor({8}, DeviceType::kCPU, nvinfer1::DataType::kINT32, "VanillaDecoder::drafterHostTokens");
+            mDrafterIds = Tensor({1, 1}, DeviceType::kGPU, trt_edgellm::DataType::kINT32, "VanillaDecoder::drafterIds");
+            mDrafterEmb = Tensor({1, 1, runtime.deployment.base.hiddenSize}, DeviceType::kGPU, trt_edgellm::DataType::kHALF, "VanillaDecoder::drafterEmb");
+            mDrafterHostTokens = Tensor({8}, DeviceType::kCPU, trt_edgellm::DataType::kINT32, "VanillaDecoder::drafterHostTokens");
         }
         LOG_INFO("Inkling chain verification on: mode=%s, window=%d, fixed=%d, min proposal=%d", mode, mChainWindow,
             mChainFixed, mChainMinProposal);
@@ -99,22 +100,22 @@ VanillaDecoder::VanillaDecoder(DecodingRuntimeContext& runtime)
 void VanillaDecoder::prepareChainTensors()
 {
     int32_t const w = mChainWindow;
-    mChainArgmax = Tensor({w, 1}, DeviceType::kGPU, nvinfer1::DataType::kINT32, "VanillaDecoder::chainArgmax");
-    mChainHostArgmax = Tensor({w}, DeviceType::kCPU, nvinfer1::DataType::kINT32, "VanillaDecoder::chainHostArgmax");
-    mChainUniforms = Tensor({w}, DeviceType::kGPU, nvinfer1::DataType::kFLOAT, "VanillaDecoder::chainUniforms");
-    mChainHostUniforms = Tensor({w}, DeviceType::kCPU, nvinfer1::DataType::kFLOAT, "VanillaDecoder::chainHostUniforms");
-    mChainAcceptLength = Tensor({1}, DeviceType::kGPU, nvinfer1::DataType::kINT32, "VanillaDecoder::chainAcceptLength");
-    mChainAcceptedIds = Tensor({1, w}, DeviceType::kGPU, nvinfer1::DataType::kINT32, "VanillaDecoder::chainAcceptedIds");
+    mChainArgmax = Tensor({w, 1}, DeviceType::kGPU, trt_edgellm::DataType::kINT32, "VanillaDecoder::chainArgmax");
+    mChainHostArgmax = Tensor({w}, DeviceType::kCPU, trt_edgellm::DataType::kINT32, "VanillaDecoder::chainHostArgmax");
+    mChainUniforms = Tensor({w}, DeviceType::kGPU, trt_edgellm::DataType::kFLOAT, "VanillaDecoder::chainUniforms");
+    mChainHostUniforms = Tensor({w}, DeviceType::kCPU, trt_edgellm::DataType::kFLOAT, "VanillaDecoder::chainHostUniforms");
+    mChainAcceptLength = Tensor({1}, DeviceType::kGPU, trt_edgellm::DataType::kINT32, "VanillaDecoder::chainAcceptLength");
+    mChainAcceptedIds = Tensor({1, w}, DeviceType::kGPU, trt_edgellm::DataType::kINT32, "VanillaDecoder::chainAcceptedIds");
     mChainHostAcceptLength
-        = Tensor({1}, DeviceType::kCPU, nvinfer1::DataType::kINT32, "VanillaDecoder::chainHostAcceptLength");
+        = Tensor({1}, DeviceType::kCPU, trt_edgellm::DataType::kINT32, "VanillaDecoder::chainHostAcceptLength");
     mChainHostAcceptedIds
-        = Tensor({1, w}, DeviceType::kCPU, nvinfer1::DataType::kINT32, "VanillaDecoder::chainHostAcceptedIds");
+        = Tensor({1, w}, DeviceType::kCPU, trt_edgellm::DataType::kINT32, "VanillaDecoder::chainHostAcceptedIds");
 }
 
 bool VanillaDecoder::chainApplies(DecodingInferenceContext const& context) const
 {
     return mChainWindow > 1 && context.activeBatchSize == 1 && context.generationRound > 0 && !context.hasGuidedDecoding
-        && context.numLogprobs == 0 && !context.hasLogitBias && context.presencePenalty == 0.0f
+        && context.maxNumLogprobs() == 0 && !context.hasLogitBias && !context.hasPenalty
         && !context.reasoningBudget.enabled();
 }
 
@@ -352,8 +353,8 @@ bool VanillaDecoder::runChainPass(std::vector<int32_t> const& ids, ResidentRef r
     {
         check::check(io.inklingTaps.reshape({window, kInklingTapsWidth}), "Tensor reshape failed");
     }
-    mRuntime.base.cacheManager.getMambaCacheManager().reshapeIntermediateStates(1, window);
-    auto const dims = mRuntime.deployment.base.specVerifyDims(1, window);
+    mRuntime.base.cacheManager.getRecurrentCommitPolicy().reshapeIntermediate(1, window);
+    auto const dims = mRuntime.deployment.base.specVerifyDims(1, window, SpecVerifyLayout::kChain);
     if (captureOnly)
     {
         return mRuntime.base.captureGraph(dims, stream);
@@ -470,7 +471,8 @@ bool VanillaDecoder::decodeStepChain(DecodingInferenceContext& context)
     }
     auto& io = mRuntime.base.pipelineIO;
     check::check(mChainArgmax.reshape({window, 1}), "Tensor reshape failed");
-    if (shouldUseNonGreedySampling(context.temperature, context.topK, context.topP))
+    RowSamplingParams const rowSampling = context.samplingParams.empty() ? context.uniformSamplingParams() : context.samplingParams[0];
+    if (shouldUseNonGreedySampling(rowSampling.temperature, rowSampling.topK, rowSampling.topP))
     {
         // Sampling with a chain draft: the draft distribution is a point mass, so sample the target's token for every row
         // and accept a draft exactly when the sample equals it. The first mismatch commits the sample, which keeps the output
@@ -478,23 +480,31 @@ bool VanillaDecoder::decodeStepChain(DecodingInferenceContext& context)
         constexpr uint64_t kChainSamplingSeed = 0x1E7C4A11U;
         constexpr uint64_t kRandomLane = 0U;
         auto const vocab = static_cast<int32_t>(io.outputLogits.getShape()[1]);
-        SamplingParams params(window, vocab, context.temperature, static_cast<int32_t>(context.topK), context.topP);
-        rt::Tensor const* rowUniforms{nullptr};
-        if (context.useRequestStableSampling)
+        SamplingParams params(window, vocab, rowSampling.temperature, rowSampling.topK, rowSampling.topP);
+        // Row r verifies generated position g + r: give it the uniform plain decoding would draw there (the request's own
+        // stream when request-stable, else the shared counter stream of slot 0, see samplingUniformForSlot), so the chain's
+        // output equals plain decoding token for token.
+        check::check(mChainHostUniforms.reshape({window}), "Tensor reshape failed");
+        check::check(mChainUniforms.reshape({window}), "Tensor reshape failed");
+        uint64_t const generated = static_cast<uint64_t>(context.currentGenerateLengths[0]);
+        for (int32_t row = 0; row < window; ++row)
         {
-            check::check(mChainHostUniforms.reshape({window}), "Tensor reshape failed");
-            check::check(mChainUniforms.reshape({window}), "Tensor reshape failed");
-            uint64_t const first = requestStableNextAbsolutePosition(
-                context.rawBatchedInputIds[0].size(), context.currentGenerateLengths[0]);
-            for (int32_t row = 0; row < window; ++row)
+            float u;
+            if (context.requestStableSampling[0] != 0)
             {
-                mChainHostUniforms.dataPointer<float>()[row]
-                    = requestStableUniform(context.samplingSeeds[0], first + row, SpecRandomPurpose::kTarget, kRandomLane);
+                uint64_t const position
+                    = requestStableNextAbsolutePosition(context.rawBatchedInputIds[0].size(), generated + row);
+                u = requestStableUniform(context.samplingSeeds[0], position, SpecRandomPurpose::kTarget, kRandomLane);
             }
-            CUDA_CHECK(cudaMemcpyAsync(mChainUniforms.rawPointer(), mChainHostUniforms.rawPointer(),
-                window * sizeof(float), cudaMemcpyHostToDevice, stream));
-            rowUniforms = &mChainUniforms;
+            else
+            {
+                u = counter_rng::counterUniform(kDefaultSamplingSeed, generated + row, 0U);
+            }
+            mChainHostUniforms.dataPointer<float>()[row] = u;
         }
+        CUDA_CHECK(cudaMemcpyAsync(mChainUniforms.rawPointer(), mChainHostUniforms.rawPointer(), window * sizeof(float),
+            cudaMemcpyHostToDevice, stream));
+        rt::Tensor const* rowUniforms = &mChainUniforms;
         topKtopPSamplingFromLogits(io.outputLogits, mChainArgmax, params, mRuntime.sampling.workspace, stream,
             kChainSamplingSeed, mChainSamplingOffset++, rowUniforms);
     }
@@ -520,7 +530,7 @@ bool VanillaDecoder::decodeStepChain(DecodingInferenceContext& context)
     CUDA_CHECK(cudaStreamSynchronize(stream)); // the host values live in tensors of this decoder: nothing may read them after this call returns
     decoder_utils::clampAcceptLengthsToRemainingGeneration(context, mChainAcceptLength, stream);
     mRuntime.base.cacheManager.commitSequenceLength(mChainAcceptLength, stream);
-    mRuntime.base.cacheManager.getMambaCacheManager().scatterAcceptedConvStatesOnly(
+    mRuntime.base.cacheManager.getRecurrentCommitPolicy().commitConvOnly(
         mChainAcceptLength, io.stateIndices, window, stream);
     decoder_utils::appendAcceptedTokens(context, mChainHostAcceptLength, mChainHostAcceptedIds, mChainAcceptLength,
         mChainAcceptedIds, window, mRuntime.tokenizer, stream, window - 1);
