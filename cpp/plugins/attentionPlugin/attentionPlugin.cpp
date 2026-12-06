@@ -549,10 +549,13 @@ bool hasConcretePagedKVContract(Dims const& qkv, Dims const& sequenceLengths, Di
     bool const validExecutionShape = qkv.nbDims == 2 && (qkv.d[0] > 0 || (allowEmptyQKV && qkv.d[0] == 0))
         && sequenceLengths.nbDims == 1 && sequenceLengths.d[0] > 0;
     int32_t const batchSize = sequenceLengths.d[0];
+    // Fork: upstream also required pool pages >= table width unless the layer is bounded (sparse logical table). A
+    // DFlash draft built with --draft-kv-ring-pages keeps a full-width table over a smaller pool (logical page j ->
+    // pool page j % ring) and the kernels follow the table, so the table may be wider than the pool here too.
+    static_cast<void>(allowSparseLogicalTable);
     return validExecutionShape && isPagedPoolShape(kvCacheInput, numKVHeads, headSize, false)
         && haveSameShape(kvCacheInput, kvCacheOutput) && kvPageTable.nbDims == 3 && kvPageTable.d[0] == batchSize
-        && kvPageTable.d[1] == 2 && kvPageTable.d[2] > 0
-        && (allowSparseLogicalTable || kvCacheInput.d[1] >= kvPageTable.d[2]);
+        && kvPageTable.d[1] == 2 && kvPageTable.d[2] > 0;
 }
 
 bool hasConcretePagedKVContract(PluginTensorDesc const* in, PluginTensorDesc const* out, int32_t numKVHeads,
@@ -1938,8 +1941,9 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
     check::check(!kvPageTableTensor.isEmpty(), "AttentionPlugin: kv_page_table input is required for paged attention.");
     int32_t const* const pageTable = kvPageTableTensor.dataPointer<int32_t>();
     int32_t const maxPagesPerSeq = static_cast<int32_t>(kvPageTableInputDesc.dims.d[2]);
-    check::check(useBoundedSwaCache || numPages >= maxPagesPerSeq,
-        "AttentionPlugin full-cache mode requires at least one physical page per logical page-table column.");
+    // Fork: a draft KV ring (--draft-kv-ring-pages) maps a full-width table onto fewer pool pages (j -> j % ring).
+    check::check(useBoundedSwaCache || numPages > 0,
+        "AttentionPlugin full-cache mode requires a non-empty page pool.");
     // Padded per-slot token capacity spanned by the page table (each page holds kTOKENS_PER_PAGE).
     int32_t const kvCacheCapacity = maxPagesPerSeq * rt::kTOKENS_PER_PAGE;
 
@@ -3021,8 +3025,9 @@ int32_t AttentionPlugin::enqueueCompactImpl(PluginTensorDesc const* inputDesc, P
         kvCachePtr, rt::toCoords(kvCacheDesc.dims), rt::DeviceType::kGPU, fromTrt(kvCacheDesc.type));
     int32_t const numPages = static_cast<int32_t>(kvCacheDesc.dims.d[1]);
     int32_t const maxPagesPerSeq = static_cast<int32_t>(inputDesc[kIN_KV_PAGE_TABLE_IDX].dims.d[2]);
-    check::check(useBoundedSwaCache || numPages >= maxPagesPerSeq,
-        "AttentionPlugin full-cache mode requires at least one physical page per logical page-table column.");
+    // Fork: a draft KV ring (--draft-kv-ring-pages) maps a full-width table onto fewer pool pages (j -> j % ring).
+    check::check(useBoundedSwaCache || numPages > 0,
+        "AttentionPlugin full-cache mode requires a non-empty page pool.");
     int32_t const kvCacheCapacity = maxPagesPerSeq * rt::kTOKENS_PER_PAGE;
     int32_t const* const pageTable = static_cast<int32_t const*>(inputs[kIN_KV_PAGE_TABLE_IDX]);
 
