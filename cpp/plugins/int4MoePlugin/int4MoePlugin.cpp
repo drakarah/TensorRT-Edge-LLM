@@ -2269,6 +2269,21 @@ int32_t Int4MoePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDe
             {tokens, mHiddenSize}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
 
         // ==================== Step 2: Prepare Marlin GEMM Indices ====================
+        // Fork: decode / verify tiles build every routing array in one kernel (EDGELLM_MOE_FUSED_ROUTING=0 restores the chain).
+        static bool const fusedRoutingEnabled = []() {
+            char const* value = std::getenv("EDGELLM_MOE_FUSED_ROUTING");
+            return value == nullptr || std::atoi(value) != 0;
+        }();
+        bool const fusedRouting = fusedRoutingEnabled && !routedMode && kernel::fusedSmallRoutingSupported(tileSlots, mNumExperts);
+        if (fusedRouting)
+        {
+            kernel::launchFusedSmallRouting(tileTopkIdx, tileTopkW, tileSlots, mNumExperts, moeBlockSize, tilePadded,
+                slotsPerExpertWorkspace, paddedCountsPtr, paddedOffsetsPtr, numTokensPostPaddedPtr, sortedTokenIdsPtr,
+                topkWeightsFlatPtr, expertIdsPtr, topkWeightsPaddedPtr, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        else
+        {
         CUDA_CHECK(cudaMemsetAsync(slotsPerExpertWorkspace, 0, mNumExperts * sizeof(int32_t), stream));
         kernel::launchCountSlotsPerExpertKernel(
             tileTopkIdx, slotsPerExpertWorkspace, tokens, mTopK, mNumExperts, stream);
@@ -2293,6 +2308,7 @@ int32_t Int4MoePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDe
         kernel::launchBuildSlotListsKernel(
             tileTopkIdx, slotsByExpertWorkspace, slotsPerExpertWorkspace, tokens, mTopK, mNumExperts, stream);
         CUDA_CHECK(cudaGetLastError());
+        }
 
         rt::Tensor sortedTokenIdsTensor(
             sortedTokenIdsPtr, {tilePadded}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
@@ -2304,9 +2320,12 @@ int32_t Int4MoePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDe
         rt::Tensor marlinWorkspaceTensor(
             marlinWorkspacePtr, {marlinWorkspaceSize}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
 
-        kernel::launchBuildMarlinIndicesKernel(slotsByExpertWorkspace, slotsPerExpertWorkspace, paddedCountsPtr,
-            paddedOffsetsPtr, tileTopkW, sortedTokenIdsPtr, topkWeightsFlatPtr, expertIdsPtr, tokens, mTopK,
-            mNumExperts, moeBlockSize, stream);
+        if (!fusedRouting)
+        {
+            kernel::launchBuildMarlinIndicesKernel(slotsByExpertWorkspace, slotsPerExpertWorkspace, paddedCountsPtr,
+                paddedOffsetsPtr, tileTopkW, sortedTokenIdsPtr, topkWeightsFlatPtr, expertIdsPtr, tokens, mTopK,
+                mNumExperts, moeBlockSize, stream);
+        }
 
         // ==================== Step 3: Gate-Up Projection (Marlin INT4 GEMM) ====================
         rt::Tensor gateUpOutputTensor(
@@ -2402,10 +2421,13 @@ int32_t Int4MoePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDe
         rt::Tensor downOutputTensor(
             downOutputPtr, {tileSlots, mHiddenSize}, rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
 
-        // Routing weights in padded slot order for down GEMM (mulTopkWeights=true)
-        cudaMemsetAsync(topkWeightsPaddedPtr, 0, tilePadded * sizeof(float), stream);
-        cudaMemcpyAsync(
-            topkWeightsPaddedPtr, tileTopkW, tileSlots * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        // Routing weights in padded slot order for down GEMM (mulTopkWeights=true); the fused routing kernel wrote them
+        if (!fusedRouting)
+        {
+            cudaMemsetAsync(topkWeightsPaddedPtr, 0, tilePadded * sizeof(float), stream);
+            cudaMemcpyAsync(
+                topkWeightsPaddedPtr, tileTopkW, tileSlots * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        }
         rt::Tensor topkWeightsPaddedTensor(
             topkWeightsPaddedPtr, {tilePadded}, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
 

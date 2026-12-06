@@ -48,6 +48,22 @@ void launchBuildSlotListsKernel(int32_t const* topkIndices, int32_t* slotsByExpe
 void launchBuildStableSlotListsKernel(int32_t const* topkIndices, int32_t* slotsByExpertWorkspace,
     int32_t* slotsPerExpertWorkspace, int32_t numTokens, int32_t topK, int32_t numExperts, cudaStream_t stream);
 
+//! Fork: largest routed-slot count (tokens x top-k) of the fused small-batch routing kernel.
+constexpr int32_t kFusedSmallRoutingMaxSlots = 64;
+
+//! Fork: whether launchFusedSmallRouting covers this shape (1..64 slots, at most 1024 experts).
+bool fusedSmallRoutingSupported(int32_t totalSlots, int32_t numExperts) noexcept;
+
+/** Fork: one-block fused Marlin routing for decode / speculative verify. Replaces memset + countSlotsPerExpert +
+ *  computePaddedOffsets + memset + buildSlotLists + buildMarlinIndices and the padded routing-weight memset + copy:
+ *  writes slotsPerExpert, paddedCounts, paddedOffsets, numTokensPostPadded, sortedTokenIds / topkWeightsFlat /
+ *  expertIds (slots ascending within an expert, as the stable slot lists) and topkWeightsPadded[0, tilePadded)
+ *  (routing weight by slot, 0 past totalSlots). Invalid expert ids (< 0 or >= numExperts) are skipped. */
+void launchFusedSmallRouting(int32_t const* topkIndices, float const* topkWeights, int32_t totalSlots, int32_t numExperts,
+    int32_t moeBlockSize, int32_t tilePadded, int32_t* slotsPerExpert, int32_t* paddedCounts, int32_t* paddedOffsets,
+    int32_t* numTokensPostPadded, int32_t* sortedTokenIds, float* topkWeightsFlat, int32_t* expertIds,
+    float* topkWeightsPadded, cudaStream_t stream);
+
 /** Return whether the measured grouped stable-list kernel applies to this architecture and expert count. */
 bool shouldUseGroupedStableSlotLists(int32_t smVersion, int32_t numExperts);
 

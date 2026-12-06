@@ -399,5 +399,101 @@ void launchBuildSlotListsKernel(int32_t const* topkIndices, int32_t* slotsByExpe
         topkIndices, slotsByExpertWorkspace, slotsPerExpertWorkspace, numTokens, topK, numExperts);
 }
 
+
+// ---- Fork: fused small-batch Marlin routing (decode / speculative verify) ----
+namespace
+{
+constexpr int32_t kFusedRoutingThreads = 1024;
+
+// One block. Replaces memset + countSlotsPerExpert + computePaddedOffsets + memset + buildSlotLists +
+// buildMarlinIndices + memset/memcpy of the padded routing weights. Slot order within an expert is ascending
+// (deterministic; the atomic-based chain gives an arbitrary order, every slot row is computed independently).
+__global__ void __launch_bounds__(kFusedRoutingThreads) fusedSmallRoutingKernel(int32_t const* __restrict__ topkIndices,
+    float const* __restrict__ topkWeights, int32_t totalSlots, int32_t numExperts, int32_t moeBlockSize, int32_t tilePadded,
+    int32_t* __restrict__ slotsPerExpert, int32_t* __restrict__ paddedCounts, int32_t* __restrict__ paddedOffsets,
+    int32_t* __restrict__ numTokensPostPadded, int32_t* __restrict__ sortedTokenIds, float* __restrict__ topkWeightsFlat,
+    int32_t* __restrict__ expertIds, float* __restrict__ topkWeightsPadded)
+{
+    using BlockScan = cub::BlockScan<int32_t, kFusedRoutingThreads>;
+    __shared__ typename BlockScan::TempStorage scanStorage;
+    __shared__ int32_t sIdx[kFusedSmallRoutingMaxSlots];
+    __shared__ float sW[kFusedSmallRoutingMaxSlots];
+
+    int32_t const tid = threadIdx.x;
+    if (tid < totalSlots)
+    {
+        sIdx[tid] = topkIndices[tid];
+        sW[tid] = topkWeights[tid];
+    }
+    __syncthreads();
+
+    int32_t const e = tid;
+    int32_t count = 0;
+    if (e < numExperts)
+    {
+        for (int32_t s = 0; s < totalSlots; ++s)
+        {
+            count += sIdx[s] == e ? 1 : 0;
+        }
+    }
+    int32_t const padded = count > 0 ? ((count + moeBlockSize - 1) / moeBlockSize) * moeBlockSize : 0;
+    int32_t offset = 0;
+    BlockScan(scanStorage).ExclusiveSum(padded, offset);
+
+    if (e < numExperts)
+    {
+        slotsPerExpert[e] = count;
+        paddedCounts[e] = padded;
+        paddedOffsets[e] = offset;
+        if (count > 0)
+        {
+            int32_t j = 0;
+            for (int32_t s = 0; s < totalSlots; ++s)
+            {
+                if (sIdx[s] == e)
+                {
+                    sortedTokenIds[offset + j] = s;
+                    topkWeightsFlat[offset + j] = sW[s];
+                    ++j;
+                }
+            }
+            for (; j < padded; ++j)
+            {
+                sortedTokenIds[offset + j] = totalSlots;
+                topkWeightsFlat[offset + j] = 0.0F;
+            }
+            for (int32_t b = 0; b < padded / moeBlockSize; ++b)
+            {
+                expertIds[offset / moeBlockSize + b] = e;
+            }
+        }
+    }
+    if (e == numExperts - 1)
+    {
+        numTokensPostPadded[0] = offset + padded;
+    }
+    for (int32_t i = tid; i < tilePadded; i += kFusedRoutingThreads)
+    {
+        topkWeightsPadded[i] = i < totalSlots ? sW[i] : 0.0F;
+    }
+}
+} // namespace
+
+bool fusedSmallRoutingSupported(int32_t totalSlots, int32_t numExperts) noexcept
+{
+    return totalSlots >= 1 && totalSlots <= kFusedSmallRoutingMaxSlots && numExperts >= 1
+        && numExperts <= kFusedRoutingThreads;
+}
+
+void launchFusedSmallRouting(int32_t const* topkIndices, float const* topkWeights, int32_t totalSlots, int32_t numExperts,
+    int32_t moeBlockSize, int32_t tilePadded, int32_t* slotsPerExpert, int32_t* paddedCounts, int32_t* paddedOffsets,
+    int32_t* numTokensPostPadded, int32_t* sortedTokenIds, float* topkWeightsFlat, int32_t* expertIds,
+    float* topkWeightsPadded, cudaStream_t stream)
+{
+    fusedSmallRoutingKernel<<<1, kFusedRoutingThreads, 0, stream>>>(topkIndices, topkWeights, totalSlots, numExperts,
+        moeBlockSize, tilePadded, slotsPerExpert, paddedCounts, paddedOffsets, numTokensPostPadded, sortedTokenIds,
+        topkWeightsFlat, expertIds, topkWeightsPadded);
+}
+
 } // namespace kernel
 } // namespace trt_edgellm
