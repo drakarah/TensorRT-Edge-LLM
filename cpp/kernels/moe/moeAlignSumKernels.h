@@ -64,6 +64,21 @@ void launchFusedSmallRouting(int32_t const* topkIndices, float const* topkWeight
     int32_t* numTokensPostPadded, int32_t* sortedTokenIds, float* topkWeightsFlat, int32_t* expertIds,
     float* topkWeightsPadded, cudaStream_t stream);
 
+//! Fork: largest token count of the fused top-k + routing kernel (one 128-thread group per token).
+constexpr int32_t kFusedTopkMaxTokens = 8;
+
+//! Fork: whether launchFusedSmallTopkRouting covers this shape.
+bool fusedSmallTopkSupported(int32_t numTokens, int32_t topK, int32_t numExperts) noexcept;
+
+/** Fork: launchFusedSmallRouting with the top-k softmax folded in: from FP32 router logits [numTokens, numExperts]
+ *  computes softmax, top-k (lower index wins ties) and renormalised weights exactly as topkGatingSoftmaxKernel
+ *  (renormalize, no softcapping, no correction bias), writes them to topkIndices / topkWeights and builds the routing
+ *  arrays from them. */
+void launchFusedSmallTopkRouting(float const* routerLogits, int32_t numTokens, int32_t topK, int32_t numExperts,
+    int32_t moeBlockSize, int32_t tilePadded, int32_t* topkIndices, float* topkWeights, int32_t* slotsPerExpert,
+    int32_t* paddedCounts, int32_t* paddedOffsets, int32_t* numTokensPostPadded, int32_t* sortedTokenIds,
+    float* topkWeightsFlat, int32_t* expertIds, float* topkWeightsPadded, cudaStream_t stream);
+
 /** Return whether the measured grouped stable-list kernel applies to this architecture and expert count. */
 bool shouldUseGroupedStableSlotLists(int32_t smVersion, int32_t numExperts);
 

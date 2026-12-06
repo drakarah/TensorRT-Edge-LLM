@@ -2203,7 +2203,21 @@ int32_t Int4MoePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDe
         rt::Tensor topkIndicesTensor(
             topkIndicesPtr, {numTokens, mTopK}, rt::DeviceType::kGPU, trt_edgellm::DataType::kINT32);
 
-        if (useCache && (cacheBiasFromEnv() > 0.0f || tailSkipFromEnv() > 0) && inputDesc[0].type == nvinfer1::DataType::kFLOAT)
+        // Fork: on the plain decode path the top-k softmax runs inside the fused routing kernel (one launch per layer for
+        // top-k + all routing arrays); EDGELLM_MOE_FUSED_TOPK=0 or EDGELLM_MOE_FUSED_ROUTING=0 keeps the separate kernel.
+        static bool const fusedTopkEnabled = []() {
+            char const* value = std::getenv("EDGELLM_MOE_FUSED_TOPK");
+            char const* routing = std::getenv("EDGELLM_MOE_FUSED_ROUTING");
+            return (value == nullptr || std::atoi(value) != 0) && (routing == nullptr || std::atoi(routing) != 0);
+        }();
+        bool const fusedTopk = fusedTopkEnabled && !useCache && !stageNow && !chunkMode && !routedMode
+            && tileTokens == numTokens && inputDesc[0].type == nvinfer1::DataType::kFLOAT
+            && kernel::fusedSmallTopkSupported(numTokens, mTopK, mNumExperts);
+        if (fusedTopk)
+        {
+            // computed in runTile by launchFusedSmallTopkRouting
+        }
+        else if (useCache && (cacheBiasFromEnv() > 0.0f || tailSkipFromEnv() > 0) && inputDesc[0].type == nvinfer1::DataType::kFLOAT)
         {
             kernel::ExpertCacheState const biasState{mCacheState, mCacheState + mNumExperts, mCacheState + mNumExperts + mCacheSlots,
                 mCacheState + mNumExperts + 2 * mCacheSlots, mCacheState + mNumExperts + 2 * mCacheSlots + 1, mCacheSlots, mCacheTally.load()};
@@ -2274,8 +2288,16 @@ int32_t Int4MoePlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensorDe
             char const* value = std::getenv("EDGELLM_MOE_FUSED_ROUTING");
             return value == nullptr || std::atoi(value) != 0;
         }();
-        bool const fusedRouting = fusedRoutingEnabled && !routedMode && kernel::fusedSmallRoutingSupported(tileSlots, mNumExperts);
-        if (fusedRouting)
+        bool const fusedRouting
+            = fusedTopk || (fusedRoutingEnabled && !routedMode && kernel::fusedSmallRoutingSupported(tileSlots, mNumExperts));
+        if (fusedTopk)
+        {
+            kernel::launchFusedSmallTopkRouting(static_cast<float const*>(inputs[0]), tokens, mTopK, mNumExperts, moeBlockSize,
+                tilePadded, tileTopkIdx, tileTopkW, slotsPerExpertWorkspace, paddedCountsPtr, paddedOffsetsPtr,
+                numTokensPostPaddedPtr, sortedTokenIdsPtr, topkWeightsFlatPtr, expertIdsPtr, topkWeightsPaddedPtr, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        else if (fusedRouting)
         {
             kernel::launchFusedSmallRouting(tileTopkIdx, tileTopkW, tileSlots, mNumExperts, moeBlockSize, tilePadded,
                 slotsPerExpertWorkspace, paddedCountsPtr, paddedOffsetsPtr, numTokensPostPaddedPtr, sortedTokenIdsPtr,

@@ -18,6 +18,7 @@
 #include "common/cudaUtils.h"
 #include "moeAlignSumKernels.h"
 #include <algorithm>
+#include <cmath>
 #include <cub/cub.cuh>
 
 namespace trt_edgellm
@@ -408,11 +409,13 @@ constexpr int32_t kFusedRoutingThreads = 1024;
 // One block. Replaces memset + countSlotsPerExpert + computePaddedOffsets + memset + buildSlotLists +
 // buildMarlinIndices + memset/memcpy of the padded routing weights. Slot order within an expert is ascending
 // (deterministic; the atomic-based chain gives an arbitrary order, every slot row is computed independently).
-__global__ void __launch_bounds__(kFusedRoutingThreads) fusedSmallRoutingKernel(int32_t const* __restrict__ topkIndices,
-    float const* __restrict__ topkWeights, int32_t totalSlots, int32_t numExperts, int32_t moeBlockSize, int32_t tilePadded,
-    int32_t* __restrict__ slotsPerExpert, int32_t* __restrict__ paddedCounts, int32_t* __restrict__ paddedOffsets,
-    int32_t* __restrict__ numTokensPostPadded, int32_t* __restrict__ sortedTokenIds, float* __restrict__ topkWeightsFlat,
-    int32_t* __restrict__ expertIds, float* __restrict__ topkWeightsPadded)
+template <int32_t kPer>
+__global__ void __launch_bounds__(kFusedRoutingThreads) fusedSmallRoutingKernel(float const* __restrict__ routerLogits,
+    int32_t numTokens, int32_t topK, int32_t* __restrict__ topkIndices, float* __restrict__ topkWeights, int32_t totalSlots,
+    int32_t numExperts, int32_t moeBlockSize, int32_t tilePadded, int32_t* __restrict__ slotsPerExpert,
+    int32_t* __restrict__ paddedCounts, int32_t* __restrict__ paddedOffsets, int32_t* __restrict__ numTokensPostPadded,
+    int32_t* __restrict__ sortedTokenIds, float* __restrict__ topkWeightsFlat, int32_t* __restrict__ expertIds,
+    float* __restrict__ topkWeightsPadded)
 {
     using BlockScan = cub::BlockScan<int32_t, kFusedRoutingThreads>;
     __shared__ typename BlockScan::TempStorage scanStorage;
@@ -420,7 +423,108 @@ __global__ void __launch_bounds__(kFusedRoutingThreads) fusedSmallRoutingKernel(
     __shared__ float sW[kFusedSmallRoutingMaxSlots];
 
     int32_t const tid = threadIdx.x;
-    if (tid < totalSlots)
+    if (routerLogits != nullptr)
+    {
+        // Top-k softmax with renormalisation, the math of topkGatingSoftmaxKernel in its order: softmax over the row
+        // (max, expf(x - max), times 1 / sum), k rounds of argmax over the probabilities (lower expert index wins ties),
+        // weights divided by the sum of the selected probabilities. One warp per token, shuffles only.
+        // kPer experts per lane: 8 (numExperts <= 256) keeps the row in registers under the 64-register budget of a
+        // 1024-thread block; 32 covers up to 1024 experts.
+        int32_t const t = tid / 32;
+        int32_t const lane = tid % 32;
+        if (t < numTokens)
+        {
+            float const* row = routerLogits + static_cast<int64_t>(t) * numExperts;
+            int32_t const per = (numExperts + 31) / 32;
+            float p[kPer];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int32_t j = 0; j < kPer; ++j)
+            {
+                int32_t const ex = lane + 32 * j;
+                p[j] = j < per && ex < numExperts ? row[ex] : -INFINITY;
+                mx = fmaxf(mx, p[j]);
+            }
+            for (int32_t o = 16; o > 0; o >>= 1)
+            {
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffU, mx, o));
+            }
+            float sum = 0.F;
+#pragma unroll
+            for (int32_t j = 0; j < kPer; ++j)
+            {
+                int32_t const ex = lane + 32 * j;
+                p[j] = j < per && ex < numExperts ? expf(p[j] - mx) : -1.F;
+                sum += p[j] > 0.F ? p[j] : 0.F;
+            }
+            for (int32_t o = 16; o > 0; o >>= 1)
+            {
+                sum += __shfl_xor_sync(0xffffffffU, sum, o);
+            }
+            float const inv = 1.F / sum;
+#pragma unroll
+            for (int32_t j = 0; j < kPer; ++j)
+            {
+                if (p[j] >= 0.F)
+                {
+                    p[j] *= inv;
+                }
+            }
+            float renorm = 0.F;
+            for (int32_t k = 0; k < topK; ++k)
+            {
+                float bv = -2.F;
+                int32_t bi = 0x7fffffff;
+#pragma unroll
+                for (int32_t j = 0; j < kPer; ++j)
+                {
+                    int32_t const ex = lane + 32 * j;
+                    if (p[j] > bv || (p[j] == bv && ex < bi))
+                    {
+                        bv = p[j];
+                        bi = ex;
+                    }
+                }
+                for (int32_t o = 16; o > 0; o >>= 1)
+                {
+                    float const ov = __shfl_xor_sync(0xffffffffU, bv, o);
+                    int32_t const oi = __shfl_xor_sync(0xffffffffU, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi))
+                    {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                renorm += bv;
+                if (lane == 0)
+                {
+                    sIdx[t * topK + k] = bi;
+                    sW[t * topK + k] = bv;
+                }
+                if ((bi % 32) == lane)
+                {
+#pragma unroll
+                    for (int32_t j = 0; j < kPer; ++j)
+                    {
+                        if (j == bi / 32)
+                        {
+                            p[j] = -1.F;
+                        }
+                    }
+                }
+            }
+            __syncwarp();
+            float const rinv = 1.F / renorm;
+            for (int32_t k = lane; k < topK; k += 32)
+            {
+                float const wgt = sW[t * topK + k] * rinv;
+                sW[t * topK + k] = wgt;
+                topkIndices[t * topK + k] = sIdx[t * topK + k];
+                topkWeights[t * topK + k] = wgt;
+            }
+        }
+    }
+    else if (tid < totalSlots)
     {
         sIdx[tid] = topkIndices[tid];
         sW[tid] = topkWeights[tid];
@@ -485,14 +589,31 @@ bool fusedSmallRoutingSupported(int32_t totalSlots, int32_t numExperts) noexcept
         && numExperts <= kFusedRoutingThreads;
 }
 
+bool fusedSmallTopkSupported(int32_t numTokens, int32_t topK, int32_t numExperts) noexcept
+{
+    return numTokens >= 1 && numTokens <= kFusedTopkMaxTokens && topK >= 1 && numExperts >= topK
+        && fusedSmallRoutingSupported(numTokens * topK, numExperts);
+}
+
 void launchFusedSmallRouting(int32_t const* topkIndices, float const* topkWeights, int32_t totalSlots, int32_t numExperts,
     int32_t moeBlockSize, int32_t tilePadded, int32_t* slotsPerExpert, int32_t* paddedCounts, int32_t* paddedOffsets,
     int32_t* numTokensPostPadded, int32_t* sortedTokenIds, float* topkWeightsFlat, int32_t* expertIds,
     float* topkWeightsPadded, cudaStream_t stream)
 {
-    fusedSmallRoutingKernel<<<1, kFusedRoutingThreads, 0, stream>>>(topkIndices, topkWeights, totalSlots, numExperts,
-        moeBlockSize, tilePadded, slotsPerExpert, paddedCounts, paddedOffsets, numTokensPostPadded, sortedTokenIds,
-        topkWeightsFlat, expertIds, topkWeightsPadded);
+    fusedSmallRoutingKernel<8><<<1, kFusedRoutingThreads, 0, stream>>>(nullptr, 0, 0, const_cast<int32_t*>(topkIndices),
+        const_cast<float*>(topkWeights), totalSlots, numExperts, moeBlockSize, tilePadded, slotsPerExpert, paddedCounts,
+        paddedOffsets, numTokensPostPadded, sortedTokenIds, topkWeightsFlat, expertIds, topkWeightsPadded);
+}
+
+void launchFusedSmallTopkRouting(float const* routerLogits, int32_t numTokens, int32_t topK, int32_t numExperts,
+    int32_t moeBlockSize, int32_t tilePadded, int32_t* topkIndices, float* topkWeights, int32_t* slotsPerExpert,
+    int32_t* paddedCounts, int32_t* paddedOffsets, int32_t* numTokensPostPadded, int32_t* sortedTokenIds,
+    float* topkWeightsFlat, int32_t* expertIds, float* topkWeightsPadded, cudaStream_t stream)
+{
+    auto kernel = numExperts <= 256 ? fusedSmallRoutingKernel<8> : fusedSmallRoutingKernel<32>;
+    kernel<<<1, kFusedRoutingThreads, 0, stream>>>(routerLogits, numTokens, topK, topkIndices, topkWeights,
+        numTokens * topK, numExperts, moeBlockSize, tilePadded, slotsPerExpert, paddedCounts, paddedOffsets,
+        numTokensPostPadded, sortedTokenIds, topkWeightsFlat, expertIds, topkWeightsPadded);
 }
 
 } // namespace kernel
