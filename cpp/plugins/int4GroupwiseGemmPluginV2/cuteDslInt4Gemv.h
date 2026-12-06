@@ -40,6 +40,9 @@ constexpr int32_t kGemvMaxM = 8;
 bool cuteDslInt4GemvLoadModules();
 
 //! True if a compiled GEMV variant exists for this M (1 <= M <= kGemvMaxM).
+//! The GEMV artifacts are compiled for one group size (128); other group sizes take the GEMM path.
+bool cuteDslInt4GemvGroupSupported(int32_t groupSize);
+
 bool cuteDslInt4GemvSupported(int32_t M);
 
 //! Launch the M-variant GEMV. A: [M,K] fp16; fragW: fragment-order uint32 weights

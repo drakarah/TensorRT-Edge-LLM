@@ -68,11 +68,17 @@ std::mutex gLoadMutex;
 
 constexpr int32_t kBN = 128; // fragment N-block (shared with the GEMM)
 constexpr int32_t kBK = 64;  // fragment K-tile
+constexpr int32_t kGemvGroupSize = 128; // baked into the artifacts
 } // namespace
 
 bool cuteDslInt4GemvSupported(int32_t M)
 {
     return M >= 1 && M <= kGemvMaxM;
+}
+
+bool cuteDslInt4GemvGroupSupported(int32_t groupSize)
+{
+    return groupSize == kGemvGroupSize;
 }
 
 bool cuteDslInt4GemvLoadModules()
@@ -111,7 +117,9 @@ bool cuteDslInt4GemvLoadModules()
 int32_t cuteDslInt4GemvLaunch(int32_t M, void const* A, void const* fragW, void const* scales, void* Out, int32_t N,
     int32_t K, int32_t groupSize, cudaStream_t stream)
 {
-    if (!gLoaded || groupSize < kBK || groupSize % kBK != 0 || K % groupSize != 0)
+    // The artifacts bake the group size in (kernelSrcs/int4_fp16_gemm_cutedsl/int4_fp16_gemv_ampere.py: compile-time G,
+    // build_cutedsl.py _INT4_FP16_GEMV_GROUP_SIZE); any other group size must take another path.
+    if (!gLoaded || groupSize != kGemvGroupSize || K % groupSize != 0)
     {
         return -1;
     }

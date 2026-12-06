@@ -456,7 +456,8 @@ int32_t Int4GroupwiseGemmPluginV2::enqueue(PluginTensorDesc const* inputDesc, Pl
             char const* value = std::getenv("EDGELLM_INT4_GEMV_MAX_M");
             return value != nullptr ? std::atoi(value) : 4;
         }();
-        if (M >= 1 && M <= kGemvDispatchMaxM && cuteDslInt4GemvSupported(M) && cuteDslInt4GemvLoadModules())
+        if (M >= 1 && M <= kGemvDispatchMaxM && cuteDslInt4GemvSupported(M) && cuteDslInt4GemvGroupSupported(mGroupSize)
+            && cuteDslInt4GemvLoadModules())
         {
             if (!materializeGated())
             {

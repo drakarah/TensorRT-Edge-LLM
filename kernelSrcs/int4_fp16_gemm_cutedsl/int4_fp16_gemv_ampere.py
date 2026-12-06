@@ -228,7 +228,11 @@ class Int4Fp16GemvAmpere:
         cg = bx % Int32(4)
 
         M = self.M
-        G = group_size
+        # Fork: the group size is a compile-time constant (the runtime argument is kept for the C ABI; the C++ launcher
+        # rejects any other value).  Upstream 0.12.1 made it runtime, which turns the per-tile scale-row index
+        # (kt * 64 + 16 r) // G into an integer division in the mainloop: 20-29% slower per call on the Orin
+        # (METRICS 293).
+        G = Int32(self.group_size)
         N = mOut.shape[1]
         K = mA.shape[1]
         num_k_tiles = K // Int32(self.BK)
