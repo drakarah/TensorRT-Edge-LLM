@@ -1515,9 +1515,18 @@ void parseLayerSpecs(Json const& configJson, LLMEngineConfig& cfg)
 {
     auto const& layersJson = configJson.at("layers");
     ELLM_CHECK(layersJson.is_array() && !layersJson.empty(), "parseEngineConfig: 'layers' must be a non-empty array.");
-    ELLM_CHECK(static_cast<int32_t>(layersJson.size()) == cfg.numDecoderLayers,
+    // Looped models (Inkling 2, SenseNova-Loop) execute their stored layers several times; each
+    // execution owns its cache, so the table is dense over layer executions (= `layer_types` length).
+    int32_t layerExecutions = cfg.numDecoderLayers;
+    if (configJson.contains("layer_types") && configJson["layer_types"].is_array())
+    {
+        layerExecutions = std::max(layerExecutions, static_cast<int32_t>(configJson["layer_types"].size()));
+    }
+    ELLM_CHECK(static_cast<int32_t>(layersJson.size()) == cfg.numDecoderLayers
+            || static_cast<int32_t>(layersJson.size()) == layerExecutions,
         "parseEngineConfig: 'layers' length (" + std::to_string(layersJson.size()) + ") must equal num_hidden_layers ("
-            + std::to_string(cfg.numDecoderLayers) + ")");
+            + std::to_string(cfg.numDecoderLayers) + ") or the layer executions (" + std::to_string(layerExecutions)
+            + ")");
 
     cfg.layers.clear();
     cfg.layers.reserve(layersJson.size());

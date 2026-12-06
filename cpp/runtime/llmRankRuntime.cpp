@@ -3955,7 +3955,9 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
         return nullptr;
     }
 
-    if (managedRequest != nullptr && !decodingStrategy.initializeForGeneration(context))
+    // Fork (Inkling drafter): without a managed request (no context cache) the drafter still needs the prompt's taps.
+    if ((managedRequest != nullptr || decodingStrategy.needsPerPassDraftUpdate())
+        && !decodingStrategy.initializeForGeneration(context))
     {
         LOG_ERROR("Failed to initialize generation state for %s decoding strategy.", decodingStrategy.name());
         return nullptr;

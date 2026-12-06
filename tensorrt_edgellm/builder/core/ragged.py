@@ -95,9 +95,12 @@ def bounded_swa_capacity(window: int, max_input_len: int,
 
 
 def swa_pool_pages(max_num_sequences: int, capacity: int) -> int:
-    """Pages of the bounded sliding-window pool (the C++ ``computeMinimumSwaPoolPages``)."""
-    retained = -(-int(capacity) // _KV_PAGE_SIZE) + 1
-    return int(max_num_sequences) * (2 * retained + 1)
+    """Pages of the bounded sliding-window pool (the C++ ``computeMinimumSwaPoolPages``).
+
+    Delegates to the shared policy so the replay-halo page upstream added to the retained images is counted."""
+    from ... import kv_cache_policy
+    return kv_cache_policy.bounded_pool_pages(int(capacity),
+                                              int(max_num_sequences), 1)
 
 
 def _role_generation_query_length(args) -> int:
