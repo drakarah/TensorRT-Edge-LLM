@@ -1177,8 +1177,9 @@ TEST_F(DFlash2TreeAssemblyTest, AcceptsABranchOffTheGreedyChain)
 
 // Given a DFlash2 tree deployment,
 // When a request samples (temperature 1, topK 2),
-// Then it is decoded by vanilla before the draft engine runs, because a DDTree verifies greedily.
-TEST_F(DFlash2TreeAssemblyTest, RoutesSampledRequestsToVanilla)
+// Then the draft engine runs and the tree is verified with lossless "sample and match" acceptance (fork), not routed to
+// vanilla.
+TEST_F(DFlash2TreeAssemblyTest, DecodesSampledRequestsThroughTheTree)
 {
     mVerificationPlans.push_back({1});
     auto runtime = makeRuntime();
@@ -1188,11 +1189,9 @@ TEST_F(DFlash2TreeAssemblyTest, RoutesSampledRequestsToVanilla)
     request.topK = 2;
     rt::LLMGenerationResponse response;
     ASSERT_TRUE(runtime->handleRequest(request, response, mStream));
-    EXPECT_EQ(mDraftTrace.executions, 0);
-    for (auto const& dims : baseDecodePrepares())
-    {
-        EXPECT_EQ(dims.seqLen, dims.batch) << "a vanilla decode step feeds one token per request";
-    }
+    EXPECT_GT(mDraftTrace.executions, 0);
+    ASSERT_EQ(response.outputIds.size(), 1U);
+    EXPECT_GE(response.outputIds[0].size(), 1U);
 }
 
 // Given a DFlash2 tree deployment,
@@ -1222,8 +1221,8 @@ protected:
 
 // Given a DFlash2 tree deployment whose base verifies kDFlash2BlockSize - 1 rows more than its 16-node tree,
 // When the decoding CUDA graphs are captured,
-// Then the base has a graph at the tree width, at the grafting width and at the one-token step of the vanilla decoder
-// (which serves sampled requests) for every batch size, and a greedy request still decodes afterwards.
+// Then the base has a graph at the tree width and at the grafting width for every batch size (sampled requests run
+// through the tree, so no one-token vanilla graph is needed), and a greedy request still decodes afterwards.
 TEST_F(DFlash2TreeJumpHeadroomTest, CapturesTheGraftingWidthBesideTheTreeWidth)
 {
     auto runtime = makeRuntime(/*captureSucceeds=*/true);
@@ -1237,7 +1236,6 @@ TEST_F(DFlash2TreeJumpHeadroomTest, CapturesTheGraftingWidthBesideTheTreeWidth)
     std::set<std::pair<int64_t, int64_t>> expectedBaseShapes;
     for (int64_t batch = 1; batch <= kMaxBatchSize; ++batch)
     {
-        expectedBaseShapes.emplace(batch, batch);
         expectedBaseShapes.emplace(batch, batch * kDFlash2TreeVerifySize);
         expectedBaseShapes.emplace(batch, batch * kDFlash2TreeJumpVerifySize);
     }
