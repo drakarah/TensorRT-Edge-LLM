@@ -597,8 +597,20 @@ rt::Tensor const& KVCacheManager::getCombinedKVCache(int32_t attnLayerIdx) const
 
 void KVCacheManager::clear(cudaStream_t stream)
 {
-    for (rt::Tensor& cache : mLayerCaches)
+    for (size_t i = 0; i < mLayerCaches.size(); ++i)
     {
+        rt::Tensor& cache = mLayerCaches[i];
+        if (i < mRegions.size() && mRegions[i] != nullptr)
+        {
+            // Fork: a growable (on-demand mapped) layer backs only mMappedPages per half; the rest of its virtual
+            // range is unmapped, so zero the mapped K and V spans only.
+            auto* const base = static_cast<std::byte*>(cache.rawPointer());
+            int32_t const attnLayerIdx = static_cast<int32_t>(i);
+            CUDA_CHECK(cudaMemsetAsync(base, 0, kPageBytes(attnLayerIdx) * static_cast<size_t>(mMappedPages), stream));
+            CUDA_CHECK(cudaMemsetAsync(base + mRegions[i]->halfBytes(), 0,
+                vPageBytes(attnLayerIdx) * static_cast<size_t>(mMappedPages), stream));
+            continue;
+        }
         CUDA_CHECK(cudaMemsetAsync(cache.rawPointer(), 0, cache.getMemoryCapacity(), stream));
     }
 }
