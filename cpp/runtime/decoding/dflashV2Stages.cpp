@@ -47,6 +47,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <vector>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -239,6 +241,8 @@ void DFlashDecoder::initializeDFlash2(
                 "UBTree supports at most 64 candidates per row and a 64-node verify tree.");
             mUbtreeEdgeLogProbs = Tensor({maxBatch, ubProposalLen, ubTopK, ubTopK}, DeviceType::kGPU,
                 trt_edgellm::DataType::kFLOAT, "UBTree::edgeLogProbs");
+            LOG_INFO("DFlashDecoder: UBTree verify tree enabled (candidates per row=%d, verify nodes=%d, depths=%d).",
+                ubTopK, mBlockDraft.verifyTokenCount, ubProposalLen);
         }
         check::check(selectorTensors.empty(), "DFlash2 selector sidecar contains unexpected tensors");
         validateSelectorCodebook(
@@ -458,6 +462,7 @@ bool DFlashDecoder::runV2Acceptance(
         spec_decode::commitAcceptedTargetPath(mRuntime, context,
             SpecAcceptResult{mAcceptedTokenIds, mAcceptLength, &mAcceptedTokenIndices, maxAcceptLength},
             verifyTokenCount);
+        dumpV2Accepted(context, maxAcceptLength);
         return true;
     }
     if (useDenseTarget)
@@ -550,6 +555,45 @@ void DFlashDecoder::applyV2ReasoningBudget(DecodingInferenceContext& context, in
             forceTokenInRow(logits, row, budget.firstForced(), context.stream);
         }
     }
+}
+
+namespace
+{
+FILE* v2DumpFile()
+{
+    static FILE* file = []() -> FILE* {
+        char const* path = std::getenv("EDGELLM_DFLASH2_DUMP");
+        return (path != nullptr && path[0] != '\0') ? std::fopen(path, "a") : nullptr;
+    }();
+    return file;
+}
+} // namespace
+
+void DFlashDecoder::dumpV2Accepted(DecodingInferenceContext& context, int32_t maxAcceptLength)
+{
+    FILE* file = v2DumpFile();
+    if (file == nullptr || context.activeBatchSize != 1)
+    {
+        return;
+    }
+    int32_t length{0};
+    CUDA_CHECK(cudaMemcpyAsync(&length, mAcceptLength.rawPointer(), sizeof(int32_t), cudaMemcpyDeviceToHost, context.stream));
+    CUDA_CHECK(cudaStreamSynchronize(context.stream));
+    int32_t const n = std::max(0, std::min(length, maxAcceptLength));
+    std::vector<int32_t> tokens(static_cast<size_t>(n));
+    if (n > 0)
+    {
+        CUDA_CHECK(cudaMemcpyAsync(tokens.data(), mAcceptedTokenIds.rawPointer(), static_cast<size_t>(n) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, context.stream));
+        CUDA_CHECK(cudaStreamSynchronize(context.stream));
+    }
+    std::fprintf(file, "{\"t\":\"A\",\"n\":%d,\"tokens\":[", n);
+    for (int32_t i = 0; i < n; ++i)
+    {
+        std::fprintf(file, "%s%d", i ? "," : "", tokens[static_cast<size_t>(i)]);
+    }
+    std::fprintf(file, "]}\n");
+    std::fflush(file);
 }
 
 } // namespace rt

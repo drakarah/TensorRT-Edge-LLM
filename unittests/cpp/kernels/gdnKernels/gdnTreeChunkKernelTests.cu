@@ -765,6 +765,84 @@ TEST(GdnTreeChunkReplayTest, VerifyThenReplayMatchesReference)
     cudaFree(dInfos);
 }
 
+//! The register-resident replay commit (default; EDGELLM_GDN_REPLAY_TILE 32 or 64) is bit-identical to the
+//! shared-memory kernel (EDGELLM_GDN_REPLAY_V1=1) on the same stash and the same starting state.
+TEST(GdnTreeChunkReplayTest, RegisterKernelIsBitIdenticalToSharedMemoryKernel)
+{
+    constexpr int32_t kStatePoolRows = 2;
+    constexpr int32_t kH = 2;
+    constexpr int32_t kHv = 6;
+    float const scale = 1.f / std::sqrt(static_cast<float>(kDk));
+    for (int32_t accepted : {1, 2, 3, 5, 8, 16})
+    {
+        ChunkProblem p;
+        p.batch = 1;
+        p.numNodes = 32;
+        p.h = kH;
+        p.hv = kHv;
+        p.addInvalidNode = false;
+        p.generate(/*seed=*/900 + accepted);
+        std::vector<int32_t> path(static_cast<size_t>(accepted));
+        for (int32_t i = 0; i < accepted; ++i)
+        {
+            path[static_cast<size_t>(i)] = 2 * i;
+            if (i > 0)
+            {
+                p.parents[path[static_cast<size_t>(i)]] = path[static_cast<size_t>(i - 1)];
+            }
+        }
+        DeviceRun dev;
+        dev.run(p, scale, /*useL2Norm=*/true);
+        size_t const rowElements = p.h0.size();
+        std::vector<float> start(static_cast<size_t>(kStatePoolRows) * rowElements, 0.25F);
+        std::copy(p.h0.begin(), p.h0.end(), start.begin() + rowElements);
+        std::vector<int32_t> hostIndices(kGDN_TREE_CHUNK_MAX_ACCEPT, 0);
+        std::copy(path.begin(), path.end(), hostIndices.begin());
+        std::vector<int32_t> const hostLens{accepted};
+        std::vector<int32_t> const hostStateIndices{1};
+        int32_t* dIndices = uploadVec(hostIndices);
+        int32_t* dLens = uploadVec(hostLens);
+        int32_t* dStateIndices = uploadVec(hostStateIndices);
+        float* dState = uploadVec(start);
+        MtpLayerInfo info{};
+        info.recurrentDst = dState;
+        info.recurrentSrc = dev.dStash;
+        MtpLayerInfo* dInfos = uploadVec(std::vector<MtpLayerInfo>{info});
+
+        auto runMode = [&](char const* v1, char const* tile)
+        {
+            cudaMemcpy(dState, start.data(), start.size() * sizeof(float), cudaMemcpyHostToDevice);
+            setenv("EDGELLM_GDN_REPLAY_V1", v1, 1);
+            if (tile != nullptr)
+            {
+                setenv("EDGELLM_GDN_REPLAY_TILE", tile, 1);
+            }
+            EXPECT_EQ(gdnTreeReplayCommitBatched(dInfos, 1, stashRowBytes(kH, kHv), dIndices, dLens, dStateIndices, 1,
+                          kStatePoolRows, kGDN_TREE_CHUNK_MAX_ACCEPT, p.numNodes, kH, kHv, nullptr),
+                cudaSuccess);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            unsetenv("EDGELLM_GDN_REPLAY_TILE");
+            unsetenv("EDGELLM_GDN_REPLAY_V1");
+            return downloadVec(dState, start.size());
+        };
+        std::vector<float> const shared = runMode("1", nullptr);
+        EXPECT_NE(std::memcmp(shared.data(), start.data(), shared.size() * sizeof(float)), 0)
+            << "replay left the state unchanged for accepted length " << accepted;
+        for (char const* tile : {"64", "32"})
+        {
+            std::vector<float> const registers = runMode("0", tile);
+            EXPECT_EQ(std::memcmp(shared.data(), registers.data(), shared.size() * sizeof(float)), 0)
+                << "register kernel (tile " << tile << ") differs from the shared-memory kernel for accepted length "
+                << accepted;
+        }
+        cudaFree(dIndices);
+        cudaFree(dLens);
+        cudaFree(dStateIndices);
+        cudaFree(dState);
+        cudaFree(dInfos);
+    }
+}
+
 TEST(GdnTreeChunkReplayTest, ZeroAcceptLengthLeavesStateUnchanged)
 {
     ChunkProblem p{};

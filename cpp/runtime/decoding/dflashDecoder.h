@@ -117,6 +117,8 @@ private:
     void finishVerifyInput(DecodingInferenceContext& context);
     bool runBaseVerification(DecodingInferenceContext& context);
     bool runV2Acceptance(DecodingInferenceContext& context, int32_t verifyTokenCount, int32_t maxAcceptLength);
+    //! Debug dump for offline tree-acceptance studies (EDGELLM_DFLASH2_DUMP=<file>, batch 1): accepted tokens per round.
+    void dumpV2Accepted(DecodingInferenceContext& context, int32_t maxAcceptLength);
     //! Hard reasoning budget on the verify logits of a DFlash2 round (single request, fork): forces the end of the
     //! thinking block in the rows whose root path reaches the budget (chain or tree).
     void applyV2ReasoningBudget(DecodingInferenceContext& context, int32_t verifySize);
