@@ -1839,7 +1839,8 @@ void commitSpecTargetKV(rt::Tensor const& acceptedIndices, rt::Tensor const& acc
     check::check(acceptedIndices.getDataType() == DataType::kINT32 && acceptLengths.getDataType() == DataType::kINT32
             && kvCacheLengths.getDataType() == DataType::kINT32 && stateIndices.getDataType() == DataType::kINT32,
         "acceptedIndices, acceptLengths, kvCacheLengths, and stateIndices should be INT32.");
-    check::check(kvCacheType == DataType::kHALF || kvCacheType == DataType::kFP8, "kvCacheType should be HALF or FP8.");
+    check::check(kvCacheType == DataType::kHALF || kvCacheType == DataType::kFP8 || kvCacheType == DataType::kINT8,
+        "kvCacheType should be HALF, FP8 or INT8.");
     check::check(deviceLayerInfos != nullptr, "deviceLayerInfos must not be null.");
     check::check(pageTable != nullptr, "pageTable must not be null.");
     check::check(numPages > 0, "numPages must be positive.");
@@ -1890,6 +1891,14 @@ void commitSpecTargetKV(rt::Tensor const& acceptedIndices, rt::Tensor const& acc
     if (kvCacheType == DataType::kHALF)
     {
         commitSpecTargetKVBatchedKernel<kSpecMaxAcceptedPathLength, half><<<gridDim1, blockDim1, 0, stream>>>(
+            acceptedIndicesPtr, acceptLengthsPtr, kvCacheLengthsPtr, stateIndicesPtr, deviceLayerInfos, activeBatchSize,
+            residentPoolRows, maxDepth, pageTable, numPages, maxPagesPerSeq, headDim);
+    }
+    else if (kvCacheType == DataType::kINT8)
+    {
+        // One-byte elements are moved as raw bytes, like FP8; no conversion happens here. The packed-V layout (K8V4)
+        // has half-size V rows and is refused by the caller.
+        commitSpecTargetKVBatchedKernel<kSpecMaxAcceptedPathLength, int8_t><<<gridDim1, blockDim1, 0, stream>>>(
             acceptedIndicesPtr, acceptLengthsPtr, kvCacheLengthsPtr, stateIndicesPtr, deviceLayerInfos, activeBatchSize,
             residentPoolRows, maxDepth, pageTable, numPages, maxPagesPerSeq, headDim);
     }

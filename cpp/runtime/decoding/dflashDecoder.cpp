@@ -32,6 +32,7 @@
 #include "kernels/speculative/lilicorrChainWalk.h"
 #include "kernels/speculative/requestStableRngKernels.h"
 #include "kernels/speculative/speculativeKernels.h"
+#include "kernels/speculative/ubtreeKernels.h"
 #include "profiling/metrics.h"
 #include "profiling/nvtx_wrapper.h"
 #include "profiling/timer.h"
@@ -752,6 +753,25 @@ bool DFlashDecoder::buildTreeVerifyInputs(DecodingInferenceContext& context)
         mRuntime.base.pipelineIO.specTreeParentIds, mTreeNodeScores, mValidCounts, mVerifyTokenIds,
         mRuntime.base.pipelineIO.specDecodePositionIds, mRuntime.base.pipelineIO.packedAttentionMask,
         mRuntime.base.pipelineIO.contextLengths, mRuntime.base.pipelineIO.selectTokenIndices};
+    if (isV2() && mRuntime.deployment.draft->specUbtree)
+    {
+        // UBTree: bigram edge scores over the candidate lattice, then a best-first tree; same outputs as ddtreeAssemble.
+        int32_t const proposalLen = mBlockDraft.proposalLen;
+        int32_t const columns = mRuntime.deployment.draft->specSelectorTopK;
+        check::check(mProposalUnaryValues.reshape({activeBatchSize, proposalLen, columns})
+                && mProposalSupportIds.reshape({activeBatchSize, proposalLen, columns})
+                && mProposalProjectedHidden.reshape(
+                    {activeBatchSize, proposalLen, mRuntime.deployment.draft->specSelectorRank})
+                && mUbtreeEdgeLogProbs.reshape({activeBatchSize, proposalLen, columns, columns})
+                && mLastAcceptedTokens.reshape({activeBatchSize}),
+            "Tensor reshape failed");
+        kernel::launchUBTreeEdgeScores(mProposalSupportIds, mProposalUnaryValues, mProposalProjectedHidden,
+            mLastAcceptedTokens, mSelectorPredecessorCodebook, mSelectorSuccessorCodebook, mUbtreeDepthAlpha,
+            mUbtreeDepthLambda, mUbtreeEdgeLogProbs, context.stream);
+        kernel::ubtreeBuild(mProposalSupportIds, mUbtreeEdgeLogProbs, mLastAcceptedTokens, baseKVCacheLengths, outputs,
+            context.stream);
+        return true;
+    }
     if (isV2())
     {
         selectDFlash2TreeCandidates(activeBatchSize, context.stream);

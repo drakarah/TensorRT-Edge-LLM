@@ -27,11 +27,13 @@
 #include "kernels/embeddingKernels/embeddingKernels.h"
 #include "kernels/posEncoding/applyRopeWriteKV.h"
 #include "kernels/speculative/dflash2CandidateSelector.h"
+#include "kernels/speculative/dflash2TreeAccept.h"
 #include "kernels/speculative/dflashRuntimeKernels.h"
 #include "kernels/speculative/dsparkKernels.h"
 #include "kernels/speculative/requestStableRngKernels.h"
 #include "kernels/speculative/speculativeKernels.h"
 #include "kernels/speculative/speculativeSampling.h"
+#include "kernels/speculative/ubtreeKernels.h"
 #include "profiling/metrics.h"
 #include "profiling/nvtx_wrapper.h"
 #include "profiling/timer.h"
@@ -219,6 +221,25 @@ void DFlashDecoder::initializeDFlash2(
             "Failed to load DFlash2 selector sidecar from " + selectorPath.string());
         mSelectorPredecessorCodebook = takeRequiredSelectorTensor(selectorTensors, "predecessor_codebook");
         mSelectorSuccessorCodebook = takeRequiredSelectorTensor(selectorTensors, "successor_codebook");
+        if (draftCfg.specUbtree)
+        {
+            // UBTree: the per-depth scales ride in the sidecar next to the precomputed token factor tables.
+            ELLM_CHECK(tree, "UBTree requires the tree policy (draft-top-k >= 2 and a verify tree larger than draft-top-k).");
+            int32_t const ubProposalLen = mBlockDraft.proposalLen;
+            int32_t const ubTopK = draftCfg.specSelectorTopK;
+            mUbtreeDepthAlpha = takeRequiredSelectorTensor(selectorTensors, "depth_alpha");
+            mUbtreeDepthLambda = takeRequiredSelectorTensor(selectorTensors, "depth_lambda");
+            for (Tensor const* scale : {&mUbtreeDepthAlpha, &mUbtreeDepthLambda})
+            {
+                ELLM_CHECK(scale->getDataType() == trt_edgellm::DataType::kFLOAT && scale->getShape().getNumDims() == 1
+                        && scale->getShape()[0] == ubProposalLen,
+                    "UBTree depth scale tensors must be FP32 [block_size - 1].");
+            }
+            ELLM_CHECK(ubTopK <= kernel::kUBTreeMaxCandidates && mBlockDraft.verifyTokenCount <= kernel::kUBTreeMaxVerifySize,
+                "UBTree supports at most 64 candidates per row and a 64-node verify tree.");
+            mUbtreeEdgeLogProbs = Tensor({maxBatch, ubProposalLen, ubTopK, ubTopK}, DeviceType::kGPU,
+                trt_edgellm::DataType::kFLOAT, "UBTree::edgeLogProbs");
+        }
         check::check(selectorTensors.empty(), "DFlash2 selector sidecar contains unexpected tensors");
         validateSelectorCodebook(
             mSelectorPredecessorCodebook, "predecessor_codebook", draftCfg.outputVocabSize, selectorRank);
@@ -271,9 +292,8 @@ void DFlashDecoder::initializeDFlash2(
     mHostRemainingGenerationLengths = Tensor(
         {maxBatch}, DeviceType::kCPU, trt_edgellm::DataType::kINT32, "DFlash2::hostRemainingGenerationLengths");
 
-    // Lossless chain acceptance only: a DDTree verifies greedily, and the dense target probabilities alone would
-    // take B * N * vocab * 4 bytes.
-    if (!tree)
+    // Lossless acceptance (chain and sampled DDTree): the bounded target support, plus the dense target probabilities
+    // (B * N * vocab * 4 bytes) for a chain request without top-k.
     {
         constexpr int32_t kMaxTargetTopK{128};
         mTargetTopKValues = Tensor({maxBatch * mBlockDraft.verifyTokenCount, kMaxTargetTopK}, DeviceType::kGPU,
@@ -421,6 +441,25 @@ bool DFlashDecoder::runV2Acceptance(
     CUDA_CHECK(cudaMemcpyAsync(mRemainingGenerationLengths.rawPointer(), hostRemainingGenerationLengths,
         activeBatchSize * sizeof(int32_t), cudaMemcpyHostToDevice, context.stream));
 
+    if (useTreeVerification())
+    {
+        // Fork: lossless sampled acceptance over the draft tree (sample the target token at every visited node and
+        // follow the child carrying it); greedy rows take the arg-max. Needs a bounded sampling support.
+        ELLM_CHECK(!useDenseTarget,
+            "DFlash2 DDTree needs a bounded sampling support: set top_k (1..128) or sample greedily.");
+        kernel::dflash2TreeSampleAccept(mTargetTopKProbs, mTargetTopKIds, mTreeTokenIds,
+            mRuntime.base.pipelineIO.specTreeParentIds, mValidCounts, mAcceptUniforms, mBlockDraft.proposalLen,
+            !targetNonGreedy, &mRemainingGenerationLengths, mAcceptedTokenIds, mAcceptedTokenIndices, mAcceptLength,
+            context.stream);
+        if (!checkCudaLastError("DFlash2 DDTree accept"))
+        {
+            return false;
+        }
+        spec_decode::commitAcceptedTargetPath(mRuntime, context,
+            SpecAcceptResult{mAcceptedTokenIds, mAcceptLength, &mAcceptedTokenIndices, maxAcceptLength},
+            verifyTokenCount);
+        return true;
+    }
     if (useDenseTarget)
     {
         spec_decode::accept(

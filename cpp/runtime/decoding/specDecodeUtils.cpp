@@ -102,6 +102,8 @@ void commitAcceptedTargetPath(DecodingRuntimeContext& runtime, DecodingInference
     ELLM_CHECK(layout == SpecVerifyLayout::kTree, "Unknown target commit layout");
     ELLM_CHECK(accepted.acceptedRowIndices != nullptr, "Indexed target commit requires predictor rows");
     auto& kv = cache.getKVCacheManager();
+    ELLM_CHECK(!kv.getConfig().packedV,
+        "Tree verification does not support the packed-V (K8V4) KV cache: the accepted-path commit copies full rows.");
     for (auto const& group : cache.getTreeKVCommitGroups())
     {
         auto const* table = group.storage == KVCacheStorageKind::kReducedSwa

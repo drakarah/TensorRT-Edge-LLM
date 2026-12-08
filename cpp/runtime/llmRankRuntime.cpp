@@ -492,8 +492,9 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, DeploymentOpti
     size_t const draftTopKWorkspaceSize = isDFlash2Draft
         ? 0
         : getSelectAllTopKWorkspaceSize(draftSamplingRows, mDeployment.draft->outputVocabSize, draftSamplingTopK);
-    // Only the DFlash2 chain verifies with target sparse/dense probabilities.
-    bool const isDFlash2ChainDraft = isDFlash2Draft && mDeployment.specConfig->draftTopK == 1;
+    // DFlash2 verifies with target sparse/dense probabilities, on the chain and (fork: sampled DDTree/UBTree accept) on
+    // the tree.
+    bool const isDFlash2ChainDraft = isDFlash2Draft;
     size_t const dsparkBaseTopKWorkspaceSize = (isDSparkDraft || isDFlash2ChainDraft)
         ? getSelectAllTopKWorkspaceSize(mMaxRuntimeBatchSize * mDeployment.specConfig->verifyTokenCount,
               mDeployment.base.outputVocabSize, kDSparkMaxSparseTopK)

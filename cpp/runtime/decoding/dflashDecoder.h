@@ -133,10 +133,11 @@ private:
     {
         return mBlockDraft.treePolicy == dflash_utils::BlockDraftTreePolicy::kDDTree;
     }
-    //! Only the DFlash2 linear chain verifies with the lossless sparse-probability acceptor.
+    //! DFlash2 verifies with a lossless acceptor: the sparse-probability acceptor on the linear chain, "sample and
+    //! match" over the tree (dflash2TreeSampleAccept). Only V1 is greedy-only.
     bool greedyOnlyAcceptance() const noexcept
     {
-        return !isV2() || useTreeVerification();
+        return !isV2();
     }
     void selectDFlash2TreeCandidates(int32_t activeBatchSize, cudaStream_t stream);
     bool causalProposalMask() const noexcept
@@ -231,6 +232,9 @@ protected:
     Tensor mProposalProjectedHidden;        //!< [B, proposalLen, selectorRank] FP16; selector only
     Tensor mSelectorPredecessorCodebook;    //!< [vocabSize, selectorRank] FP16; selector only
     Tensor mSelectorSuccessorCodebook;      //!< [vocabSize, selectorRank] FP16; selector only
+    Tensor mUbtreeDepthAlpha;               //!< [proposalLen] FP32, UBTree per-depth unary score scale (UBTree only)
+    Tensor mUbtreeDepthLambda;              //!< [proposalLen] FP32, UBTree per-depth bigram correction scale
+    Tensor mUbtreeEdgeLogProbs;             //!< [B, proposalLen, K, K] FP32, UBTree normalised edge scores
     Tensor mLiLiCorrTransitionScores;       //!< [B, proposalLen, K, K] FP32 [b, s, prev, next]; LiLiCorr only
     Tensor mTargetTopKValues;               //!< [B * verifyTokenCount, maxTargetTopK] FP32
     Tensor mTargetTopKIds;                  //!< [B * verifyTokenCount, maxTargetTopK] INT32

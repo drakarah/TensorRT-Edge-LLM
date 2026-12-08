@@ -335,6 +335,8 @@ void parseDFlashFields(
                 = dflashConfig.value("selector_file", std::string(binding_names::kDFlash2SelectorFileName));
         }
         cfg.specSupportsProbabilistic = dflashConfig.value("supports_probabilistic_sampling", false);
+        cfg.specUbtree = dflashConfig.value("ubtree", false);
+        ELLM_CHECK(!(cfg.specUbtree && isLiLiCorr), "parseEngineConfig: DFlash V2 UBTree cannot use projector_type 'lilicorr'");
         ELLM_CHECK(cfg.specDraftBlockSize >= 2 && cfg.specDraftBlockSize <= 16,
             "parseEngineConfig: DFlash V2 block_size must be in [2, 16]");
         if (isLiLiCorr)
@@ -342,8 +344,11 @@ void parseDFlashFields(
             ELLM_CHECK(!cfg.specDraftCausalHead,
                 "parseEngineConfig: DFlash V2 projector_type 'lilicorr' requires is_causal=false");
         }
-        ELLM_CHECK(cfg.specConvKernelSize == 2, "parseEngineConfig: DFlash V2 conv_kernel_size must be 2");
-        ELLM_CHECK(cfg.specConvGroupSize == 16, "parseEngineConfig: DFlash V2 conv_group_size must be 16");
+        // The UBTree draft has a plain DFlash backbone (no dynamic convolution) and up to 64 candidates per row.
+        ELLM_CHECK(cfg.specConvKernelSize == (cfg.specUbtree ? 0 : 2),
+            "parseEngineConfig: DFlash V2 conv_kernel_size must be 2 (0 for UBTree)");
+        ELLM_CHECK(cfg.specConvGroupSize == (cfg.specUbtree ? 0 : 16),
+            "parseEngineConfig: DFlash V2 conv_group_size must be 16 (0 for UBTree)");
         if (isLiLiCorr)
         {
             int32_t const topK = cfg.specLiLiCorrTopK;
@@ -354,7 +359,9 @@ void parseDFlashFields(
         else
         {
             ELLM_CHECK(cfg.specSelectorRank == 256, "parseEngineConfig: DFlash V2 selector_rank must be 256");
-            ELLM_CHECK(cfg.specSelectorTopK == 16, "parseEngineConfig: DFlash V2 selector_top_k must be 16");
+            ELLM_CHECK(cfg.specUbtree ? (cfg.specSelectorTopK >= 2 && cfg.specSelectorTopK <= 64)
+                                      : cfg.specSelectorTopK == 16,
+                "parseEngineConfig: DFlash V2 selector_top_k must be 16 (2 to 64 for UBTree)");
         }
         ELLM_CHECK(
             cfg.specSupportsProbabilistic, "parseEngineConfig: DFlash V2 requires probabilistic sampling support");

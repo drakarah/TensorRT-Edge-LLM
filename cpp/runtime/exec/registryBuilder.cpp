@@ -484,8 +484,9 @@ TensorRegistry buildRegistryForDFlashDraft(DeploymentConfig const& bundle)
     {
         int32_t const proposalLen = bundle.specConfig->draftBlockSize - 1;
         int32_t const selectorTopK = cfg.specSelectorTopK;
-        check::check(proposalLen >= 1 && proposalLen <= 15 && selectorTopK == 16,
-            "DFlash2 draft registry requires runtime block_size in [2, 16] and selector_top_k=16");
+        check::check(proposalLen >= 1 && proposalLen <= 15
+                && (cfg.specUbtree ? (selectorTopK >= 2 && selectorTopK <= 64) : selectorTopK == 16),
+            "DFlash2 draft registry requires runtime block_size in [2, 16] and selector_top_k=16 (2 to 64 for UBTree)");
         reg.addTensor({binding_names::kSpecProposalSupportIds, TensorIO::kOutput, trt_edgellm::DataType::kINT32,
             {sym(&InferenceDims::batch), fixed(proposalLen), fixed(selectorTopK)}});
         reg.addTensor({binding_names::kSpecProposalUnaryValues, TensorIO::kOutput, trt_edgellm::DataType::kFLOAT,
