@@ -22,15 +22,17 @@ supports the routing; the MTP draft's bank can be FP8 or BF16.
 """
 
 import logging
+from functools import partial
 
 from ...core import quantization
 from ...core.weights import Weights
 from ...ops import (BuildContext, GatedExperts, GatedMLP, Linear, Module,
                     Tensor, TopKRouter)
 from ...ops import functional as F
-from ...ops import (gated_w4a16_group_size, prepare_gated_nvfp4_weights,
-                    prepare_gated_w4a16_weights)
+from ...ops import (gated_w4a16_group_size, prepare_gated_int4_weights,
+                    prepare_gated_nvfp4_weights, prepare_gated_w4a16_weights)
 from ...weight_packing import nvfp4 as nvfp4_pack
+from ..qwen3_5_moe import weights as qwen3_5_moe_weights
 from . import weights as weight_conversion
 
 LOGGER = logging.getLogger("builder.qwen4_exp")
@@ -75,6 +77,10 @@ class Qwen4ExpSparseMoeBlock(Module):
             self._reject_quantized_storage()
             return self._fp16_routed(
                 router_logits, hidden_states) + self._shared(hidden_states)
+        if expert_quant == quantization.QUANT_INT4_GPTQ:
+            return self._int4_gptq_routed(router_logits,
+                                          hidden_states) + self._shared(
+                                              hidden_states)
         if expert_quant != quantization.QUANT_NVFP4:
             raise ValueError(
                 "Qwen4-Exp routed experts require NVFP4, or FP16 routing the "
@@ -109,6 +115,38 @@ class Qwen4ExpSparseMoeBlock(Module):
                              weight_prefix=self.experts.prefix,
                              weight_bindings=bindings)
         return routed + self._shared(hidden_states)
+
+    def _int4_gptq_routed(self, router_logits: Tensor,
+                          hidden_states: Tensor) -> Tensor:
+        """GPTQ INT4 experts (the Qwen4 INT4 checkpoint) on the Marlin INT4 MoE plugin."""
+        cfg = self.cfg
+
+        def materialize_int4():
+            load_projection = partial(self.weights.gptq_expert_projection,
+                                      self.experts.prefix)
+            return prepare_gated_int4_weights(self.ctx, load_projection)
+
+        moe_weights = self.weights.parameter_value(
+            "int4_moe",
+            self.experts.prefix,
+            lambda: qwen3_5_moe_weights.int4_expert_specs(
+                self.weights, self.experts.prefix, cfg.num_experts),
+            materialize_int4,
+        )
+        bindings = qwen3_5_moe_weights.int4_expert_bindings(
+            self.weights, self.experts.prefix, cfg.num_experts,
+            cfg.group_size, cfg.quant.gptq_zero_point_offset)
+        return F.int4_moe(router_logits,
+                          hidden_states,
+                          moe_weights,
+                          cfg.num_experts,
+                          cfg.num_experts_per_tok,
+                          cfg.hidden_size,
+                          cfg.moe_intermediate_size,
+                          cfg.group_size,
+                          weight_prefix=self.experts.prefix,
+                          weight_bindings=bindings,
+                          zero_point_offset=cfg.quant.gptq_zero_point_offset)
 
     def _floating_routed(self, router_logits: Tensor,
                          hidden_states: Tensor) -> Tensor:

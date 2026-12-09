@@ -27,7 +27,8 @@ import math
 
 import numpy as np
 
-from tensorrt_edgellm.checkpoint.ple_source import NGRAM_TABLE_DTYPES
+from tensorrt_edgellm.checkpoint.ple_source import (NGRAM_TABLE_DTYPES,
+                                                    ngram_pool_f16_requested)
 
 from ...ops import BuildContext, Linear, Module, RaggedDecoderInputs, Tensor
 from ...ops import functional as F
@@ -64,7 +65,10 @@ class Qwen4ExpPle(Module):
         table_dtype = self.weights.dtype(table)
         if table_dtype not in NGRAM_TABLE_DTYPES:
             raise ValueError(f"Unsupported n-gram table dtype: {table_dtype}")
-        self.table_fp8 = table_dtype == "F8_E4M3"
+        # EDGELLM_NGRAM_POOL_F16=1 (pre-Blackwell: an FP8 pool gather next to INT8 tensors needs a strongly typed
+        # network): the pool is F16 and the runtime dequantizes the FP8 rows, with the checkpoint scale, when it fills it.
+        self.table_fp8 = (table_dtype == "F8_E4M3"
+                          and not ngram_pool_f16_requested())
         self.conv_kernel = cfg.ple_conv_kernel_size
         # Adjacent n-grams overlap, so dilating by the n-gram order samples
         # non-overlapping windows.
