@@ -104,6 +104,11 @@ class Linear(Module):
 
     def _project(self, hidden_states, rank: int, tp_mode: str, out_dtype):
         quant_type = self.quant_type()
+        if (quant_type == quantization.QUANT_FP16 and self._q8_0_enabled() and self.cfg.tp_size == 1
+                and not self.has_adapter() and not self._uses_lora()):
+            q8 = self._q8_0_linear(hidden_states, rank, out_dtype)
+            if q8 is not None:
+                return q8
         if (quant_type == quantization.QUANT_NVFP4_A16
                 or self.weights.uses_w4a16_fallback(quant_type)):
             full_descriptor = self._full_descriptor(quant_type, False)
@@ -198,6 +203,82 @@ class Linear(Module):
         memory bandwidth, tensor-core GEMM for prefill) instead of TensorRT's FP8 matmul; "all" takes every FP8 linear (the LM head already runs at bandwidth)."""
         mode = os.environ.get("EDGELLM_FP8_GEMV", "")
         return mode == "all" or (mode == "attn" and "attn" in self.prefix)
+
+    def _q8_0_enabled(self) -> bool:
+        """EDGELLM_Q8_0_PROJ at build: comma-separated name fragments; an FP16-checkpoint projection whose name contains one runs as llama.cpp Q8_0
+        (blocks of 32, FP16 scale) on Q8_0LinearPlugin, activations quantized to Q8_1. Qwen4: "key_proj,value_proj,index_qk_proj" (PLE and QSA indexer, -0.22 ms
+        per token); the router as Q8_0 is slower."""
+        return any(x and x in self.prefix for x in os.environ.get("EDGELLM_Q8_0_PROJ", "").split(","))
+
+    def q8_0_blocks(self):
+        """Q8_0 packing of this FP16 checkpoint projection: int8 [N, K/32, 34] (FP16 scale bytes then 32 values per block) or None when it cannot take it."""
+        descriptor = self.weights.linear(self.prefix, quantization.QUANT_FP16)
+        weight = descriptor.weight
+        if (descriptor.bias is not None or not isinstance(weight, np.ndarray) or weight.ndim != 2 or weight.dtype.kind not in "fV"
+                or weight.shape[1] % 32 != 0):
+            print(f"Q8_0: {self.prefix} stays FP16 (bias {descriptor.bias is not None}, weight {type(weight).__name__} "
+                  f"{getattr(weight, 'dtype', None)} {getattr(weight, 'shape', None)})", flush=True)
+            return None
+        n, k = weight.shape
+        print(f"Q8_0: {self.prefix} {weight.shape} -> q8_0", flush=True)
+        blocks = np.empty((n, k // 32, 34), np.int8)
+        for start in range(0, n, 4096):
+            block = weight[start:start + 4096].astype(np.float32).reshape(-1, k // 32, 32)
+            scale = (np.abs(block).max(axis=2, keepdims=True) / 127.0).astype(np.float16)
+            safe = np.where(scale == 0, 1.0, scale.astype(np.float32))
+            q = np.clip(np.rint(block / safe), -127, 127).astype(np.int8)
+            blocks[start:start + 4096, :, :2] = scale.view(np.int8).reshape(-1, k // 32, 2)
+            blocks[start:start + 4096, :, 2:] = q
+        return blocks
+
+    def _q8_0_linear(self, hidden_states, rank, out_dtype):
+        blocks = self.q8_0_blocks()
+        if blocks is None:
+            return None
+        n, blocks_k, _ = blocks.shape
+        weights = LinearWeights(quantization.QUANT_Q8_0, blocks, None, logical_out_features=n, logical_in_features=blocks_k * 32)
+        return F.linear_from_weights(hidden_states, weights, rank, name=self.prefix, out_dtype=out_dtype)
+
+    def fused_pair(self, other: "Linear", hidden_states, rank: Optional[int] = None):
+        """EDGELLM_FUSE_PAIRS=1 at build: two INT4 projections of the same input run as one Int4GroupwiseGemmPluginV2 of twice the width, split afterwards.
+
+        The V2 fragment layout puts the 128-wide N block outermost, so two weights with N a multiple of 128 stacked along rows are the packing of the
+        concatenated matrix, and the [K/group, N] scales concatenate along N. Returns (self(x), other(x)) or None when the pair cannot be fused (the
+        caller then projects them separately). Qwen4: shared expert gate+up and attention k+v, -0.26 ms per token."""
+        if os.environ.get("EDGELLM_FUSE_PAIRS", "0") != "1" or self.cfg.tp_size > 1:
+            return None
+        rank = (self.rank if self.rank is not None else hidden_states.ndim) if rank is None else rank
+        qt = self.quant_type()
+        if os.environ.get("EDGELLM_FUSE_PAIRS_DEBUG"):
+            print(f"FUSE_PAIRS?: {self.prefix} qt={qt} {other.quant_type()} ver={self.weights.int4_gemm_plugin_version}", flush=True)
+        if (qt != other.quant_type() or qt not in (quantization.QUANT_INT4_GPTQ, quantization.QUANT_INT4_AWQ)
+                or self.weights.int4_gemm_plugin_version != 2 or self.has_adapter() or other.has_adapter()
+                or self._uses_lora() or other._uses_lora()):
+            return None
+        a, b = self.weights.linear(self.prefix, qt), other.weights.linear(other.prefix, qt)
+        for d in (a, b):
+            if os.environ.get("EDGELLM_FUSE_PAIRS_DEBUG"):
+                print(f"FUSE_PAIRS dbg: bias={d.bias is not None} zc={d.zero_correction is not None} pq={d.pre_quant_scale is not None} perm={d.activation_permutation is not None} "
+                      f"aff={d.affine_bias is not None} w={type(d.weight).__name__} s={type(d.weight_scale).__name__} out={d.out_features}", flush=True)
+            if (d.bias is not None or d.zero_correction is not None or d.pre_quant_scale is not None
+                    or d.affine_bias is not None or not isinstance(d.weight, np.ndarray) or not isinstance(d.weight_scale, np.ndarray)
+                    or d.out_features % 128 != 0):
+                return None
+        if (a.in_features != b.in_features or a.group_size != b.group_size or a.weight.shape[1:] != b.weight.shape[1:]
+                or a.weight_scale.ndim != 2 or a.weight_scale.shape[0] != b.weight_scale.shape[0]):
+            return None
+        pa, pb = a.activation_permutation, b.activation_permutation
+        if (pa is None) != (pb is None) or (pa is not None and not (isinstance(pa, np.ndarray) and isinstance(pb, np.ndarray)
+                                                                    and np.array_equal(pa, pb))):
+            return None  # same input, so GPTQ act-order normally gives both the same permutation; otherwise they cannot share one gather
+        print(f"FUSE_PAIRS: {self.prefix} + {other.prefix} -> one GEMM of N={a.out_features + b.out_features}", flush=True)
+        fused = LinearWeights(qt, np.concatenate([a.weight, b.weight], axis=0), None,
+                              weight_scale=np.concatenate([a.weight_scale, b.weight_scale], axis=1), group_size=a.group_size,
+                              activation_permutation=pa,
+                              logical_out_features=a.out_features + b.out_features, logical_in_features=a.in_features)
+        out = F.linear_from_weights(hidden_states, fused, rank, name=self.prefix + "+" + other.prefix.rsplit(".", 1)[-1])
+        n = a.out_features
+        return out.slice_last_dim(0, n, rank), out.slice_last_dim(n, b.out_features, rank)
 
     def _int8_gemv_enabled(self) -> bool:
         """EDGELLM_INT8_GEMV at build: FP16-checkpoint projections run as INT8 weight-only (per-row scale, round-to-nearest) on the FP8-linear plugin's

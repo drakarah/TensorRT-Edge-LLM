@@ -49,6 +49,9 @@ class GatedMLP(Module):
                                            descriptor,
                                            hidden_states.ndim,
                                            name=self.down_proj.prefix)
+        pair = self.gate_proj.fused_pair(self.up_proj, hidden_states)
+        if pair is not None:
+            return self.down_proj(pair[0].activation(self.activation) * pair[1])
         gate = self.gate_proj(hidden_states).activation(self.activation)
         return self.down_proj(gate * self.up_proj(hidden_states))
 

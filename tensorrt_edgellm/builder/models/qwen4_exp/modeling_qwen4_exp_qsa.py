@@ -78,8 +78,10 @@ class Qwen4ExpQsaAttention(Module):
         projected = self.q_proj(hyper_states).reshape((0, heads, head_dim * 2))
         query = projected.slice_last_dim(0, head_dim, 3)
         gate = projected.slice_last_dim(head_dim, head_dim, 3)
-        qkv = pack_qkv(query.reshape((0, heads * head_dim)),
-                       self.k_proj(hyper_states), self.v_proj(hyper_states),
+        kv = self.k_proj.fused_pair(self.v_proj, hyper_states)
+        key, value = kv if kv is not None else (self.k_proj(hyper_states),
+                                                 self.v_proj(hyper_states))
+        qkv = pack_qkv(query.reshape((0, heads * head_dim)), key, value,
                        self.v_proj)
 
         output, present = F.qsa_attention(
