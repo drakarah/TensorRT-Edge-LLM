@@ -34,7 +34,6 @@
 #include <utility>
 #include <vector>
 
-using namespace nvinfer1;
 using namespace trt_edgellm;
 using namespace trt_edgellm::rt;
 
@@ -45,6 +44,43 @@ constexpr int32_t kMAX_SEQUENCE_LENGTH{4096}; // 32 pages
 constexpr int32_t kMAX_INPUT_LENGTH{128};
 constexpr int32_t kHIDDEN_SIZE{64};
 constexpr int32_t kRING_PAGES{20}; // 16 window pages + 1 prefill pass page + 2 margin, below the 32-page full pool
+
+LayerSpec makeAttentionLayerSpec(int32_t absIdx, KVLayerConfig const& kv)
+{
+    LayerSpec spec;
+    spec.absLayerIdx = absIdx;
+    spec.kv = kv;
+    return spec;
+}
+
+LayerSpec makeRecurrentLayerSpec(int32_t absIdx, LLMEngineConfig const& config)
+{
+    LayerSpec spec;
+    spec.absLayerIdx = absIdx;
+    spec.states.push_back(StateSpec{StateKind::kMamba2, absIdx,
+        Coords{config.recurrentStateNumHeads, config.recurrentStateHeadDim, config.recurrentStateSize},
+        config.recurrentStateDtype});
+    spec.states.push_back(
+        StateSpec{StateKind::kConv, absIdx, Coords{config.convDim, config.convKernel}, config.convStateDtype});
+    return spec;
+}
+
+std::vector<bool> compactLayerIsAttention(LLMEngineConfig const& config)
+{
+    std::vector<bool> flags;
+    for (LayerSpec const& spec : config.layers)
+    {
+        if (spec.isAttention())
+        {
+            flags.push_back(true);
+        }
+        else if (!spec.states.empty())
+        {
+            flags.push_back(false);
+        }
+    }
+    return flags;
+}
 
 std::vector<int32_t> makeTokens(int32_t count)
 {
@@ -69,7 +105,6 @@ LLMEngineConfig makeBaseConfig()
     config.maxKVCacheCapacity = kMAX_SEQUENCE_LENGTH;
     config.kvPoolPages = computeMinimumKvPoolPages(1, kMAX_SEQUENCE_LENGTH);
     config.kvCacheDtype = DataType::kHALF;
-    config.layerTypes = {HybridCacheManager::LayerType::kAttention, HybridCacheManager::LayerType::kMamba};
     config.kvLayerConfigs = {KVLayerConfig{config.numKVHeads, config.headDim}};
     config.recurrentStateNumHeads = 2;
     config.recurrentStateHeadDim = 3;
@@ -80,6 +115,7 @@ LLMEngineConfig makeBaseConfig()
     config.convStateDtype = DataType::kHALF;
     config.specDecodeType = SpecDecodeMode::kDFlash;
     config.isSpecDecodeBase = true;
+    config.layers = {makeAttentionLayerSpec(0, config.kvLayerConfigs[0]), makeRecurrentLayerSpec(1, config)};
     return config;
 }
 
@@ -99,10 +135,10 @@ LLMEngineConfig makeDraftConfig(int32_t poolPages)
     config.maxKVCacheCapacity = kMAX_SEQUENCE_LENGTH;
     config.kvPoolPages = poolPages;
     config.kvCacheDtype = DataType::kHALF;
-    config.layerTypes = {HybridCacheManager::LayerType::kAttention};
     config.kvLayerConfigs = {KVLayerConfig{config.numKVHeads, config.headDim}};
     config.specDecodeType = SpecDecodeMode::kDFlash;
     config.isSpecDecodeBase = false;
+    config.layers = {makeAttentionLayerSpec(0, config.kvLayerConfigs[0])};
     return config;
 }
 
@@ -112,10 +148,10 @@ DeploymentConfig makeDeployment(int32_t draftPoolPages)
     deployment.base = makeBaseConfig();
     deployment.draft = makeDraftConfig(draftPoolPages);
     SpecDecodeConfig spec;
-    spec.draftingTopK = 1;
-    spec.draftingStep = 1;
-    spec.verifySize = 8;
-    spec.dflashBlockSize = 8;
+    spec.draftTopK = 1;
+    spec.draftSteps = 1;
+    spec.verifyTokenCount = 8;
+    spec.draftBlockSize = 8;
     deployment.specConfig = spec;
     return deployment;
 }
@@ -129,13 +165,13 @@ HybridCacheManager::Config makeCacheConfig(LLMEngineConfig const& engine, int32_
         kvConfig.ringPages = ringPages;
         kvConfig.useBoundedSwaKVCache = false;
     }
-    MambaCacheManager::Config mambaConfig = engine.numLinearAttnLayers > 0
-        ? MambaCacheManager::Config{engine.numLinearAttnLayers, engine.maxSupportedBatchSize,
+    RecurrentCommitPolicy::Config mambaConfig = engine.numLinearAttnLayers > 0
+        ? RecurrentCommitPolicy::Config{engine.numLinearAttnLayers, engine.maxSupportedBatchSize,
               engine.recurrentStateNumHeads, engine.recurrentStateHeadDim, engine.recurrentStateSize, engine.convDim,
               engine.convKernel, 0, engine.recurrentStateDtype, engine.convStateDtype}
-        : MambaCacheManager::Config{/*.numRecurrentLayers=*/0, engine.maxSupportedBatchSize};
-    return HybridCacheManager::Config{
-        engine.layerTypes, std::move(kvConfig), std::move(mambaConfig), engine.maxSupportedBatchSize};
+        : RecurrentCommitPolicy::Config{/*.numRecurrentLayers=*/0, engine.maxSupportedBatchSize};
+    return HybridCacheManager::Config{compactLayerIsAttention(engine), /*.layerIsRecurrent=*/{}, std::move(kvConfig),
+        std::move(mambaConfig), engine.maxSupportedBatchSize};
 }
 
 //! A DFlash hybrid deployment whose draft KV is a 20-page static ring.
@@ -149,6 +185,8 @@ protected:
         mBaseCache = std::make_unique<HybridCacheManager>(makeCacheConfig(mDeployment.base, 0), mStream);
         mDraftCache = std::make_unique<HybridCacheManager>(makeCacheConfig(*mDeployment.draft, kRING_PAGES), mStream);
         KVCacheManager const& baseKv = mBaseCache->getKVCacheManager();
+        mHidden = std::make_unique<Tensor>(Coords{kMAX_INPUT_LENGTH, kHIDDEN_SIZE}, trt_edgellm::rt::DeviceType::kGPU,
+            DataType::kHALF, "RingDraftTests::hidden");
         mBasePageTable = std::make_unique<KVPageTable>(1, pagesPerSlot(baseKv.maxCapPadded()), baseKv.numPages());
         mBasePageTable->setIdentity();
         mBasePageTable->upload(mStream);
@@ -179,7 +217,7 @@ protected:
     //! the whole draft ring.
     size_t recurrentBytesPerSlot() const
     {
-        return HybridSnapshotStorage::recurrentBytesPerSlot(mBaseCache->getMambaCacheManager().getConfig())
+        return HybridSnapshotStorage::recurrentBytesPerSlot(mBaseCache->getConfig())
             + HybridSnapshotStorage::boundaryHiddenBytesPerSlot(kHIDDEN_SIZE, DataType::kHALF)
             + HybridSnapshotStorage::draftRingBytesPerSlot(mDraftCache->getKVCacheManager());
     }
@@ -192,14 +230,8 @@ protected:
 
     void createCoordinator(int32_t snapshotSlots = 4)
     {
-        createCoordinatorWithBudgets(static_cast<int64_t>(static_cast<size_t>(snapshotSlots) * recurrentBytesPerSlot()),
-            static_cast<int64_t>(static_cast<size_t>(snapshotSlots) * partialKvBytesPerSlot()));
-    }
-
-    void createCoordinatorWithBudgets(int64_t recurrentPoolBytes, int64_t partialKvPoolBytes)
-    {
         ContextCachePhysicalResources resources{*mBaseCache, *mBasePageTable, mDraftCache.get(), mDraftPageTable.get()};
-        ContextCacheConfig config{/*.enabled=*/true, /*.maxRecords=*/16, recurrentPoolBytes, partialKvPoolBytes};
+        ContextCacheConfig config{/*.enabled=*/true, /*.maxRecords=*/16, /*.maxSnapshots=*/snapshotSlots};
         mCoordinator = std::make_unique<ContextCacheCoordinator>(
             config, mDeployment, validateContextCacheDeployment(mDeployment), resources, mStream);
     }
@@ -211,8 +243,9 @@ protected:
         admission.speculativeRequest = speculativeRequest;
         // The DFlash decoder asks for draft headroom; with a ring there is no page pool to reserve it in.
         DecodingKvHeadroom const headroom = speculativeRequest ? DecodingKvHeadroom{8, 8} : DecodingKvHeadroom{1, 0};
-        admission.lookupPolicy = lookupPolicy;
-        admission.sequences.push_back(ContextCacheSequenceAdmission{std::move(tokens), {}, {}, ResidentRef{0, 1}});
+        ContextCacheSequenceAdmission sequence{std::move(tokens), {}, {}, ResidentRef{0, 1}};
+        sequence.lookupPolicy = lookupPolicy;
+        admission.sequences.push_back(std::move(sequence));
         ContextCacheCoordinator::BeginRequestResult result = mCoordinator->beginRequest(admission, headroom, mStream);
         EXPECT_EQ(result.status, ContextCacheCoordinatorStatus::kOk);
         EXPECT_TRUE(result.admission.has_value());
@@ -221,25 +254,23 @@ protected:
 
     void seedRecurrent(uint8_t recurrentPattern, uint8_t convPattern)
     {
-        MambaCacheManager& mamba = mBaseCache->getMambaCacheManager();
-        MambaCacheManager::Config const& config = mamba.getConfig();
+        RecurrentCommitPolicy::Config const& config = mBaseCache->getConfig().recurrentConfig;
         size_t const recurrentBytes = static_cast<size_t>(config.recurrentStateNumHeads * config.recurrentStateHeadDim
                                           * config.recurrentStateSize)
             * sizeof(half);
         size_t const convBytes = static_cast<size_t>(config.convDim * config.convKernel) * sizeof(half);
-        CUDA_CHECK(cudaMemsetAsync(mamba.getRecurrentState(0).rawPointer(), recurrentPattern, recurrentBytes, mStream));
-        CUDA_CHECK(cudaMemsetAsync(mamba.getConvState(0).rawPointer(), convPattern, convBytes, mStream));
+        CUDA_CHECK(cudaMemsetAsync(mBaseCache->getRecurrentState(/*absLayerIdx=*/1).rawPointer(), recurrentPattern, recurrentBytes, mStream));
+        CUDA_CHECK(cudaMemsetAsync(mBaseCache->getConvState(/*absLayerIdx=*/1).rawPointer(), convPattern, convBytes, mStream));
     }
 
     void expectRecurrent(uint8_t recurrentPattern)
     {
-        MambaCacheManager& mamba = mBaseCache->getMambaCacheManager();
-        MambaCacheManager::Config const& config = mamba.getConfig();
+        RecurrentCommitPolicy::Config const& config = mBaseCache->getConfig().recurrentConfig;
         size_t const bytes = static_cast<size_t>(config.recurrentStateNumHeads * config.recurrentStateHeadDim
                                  * config.recurrentStateSize)
             * sizeof(half);
         std::vector<uint8_t> host(bytes);
-        ASSERT_EQ(cudaMemcpy(host.data(), mamba.getRecurrentState(0).rawPointer(), bytes, cudaMemcpyDeviceToHost),
+        ASSERT_EQ(cudaMemcpy(host.data(), mBaseCache->getRecurrentState(/*absLayerIdx=*/1).rawPointer(), bytes, cudaMemcpyDeviceToHost),
             cudaSuccess);
         EXPECT_TRUE(
             std::all_of(host.begin(), host.end(), [recurrentPattern](uint8_t value) { return value == recurrentPattern; }));
@@ -294,7 +325,7 @@ protected:
         seedRecurrent(recurrent, 0x61);
         seedRing(ring);
         ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
-        ASSERT_EQ(mCoordinator->publishHybridEndpoint(producer.request, 0, length), ContextCacheCoordinatorStatus::kOk);
+        ASSERT_EQ(mCoordinator->publishHybridSpecEndpoint(producer.request, 0, length, *mHidden, 0), ContextCacheCoordinatorStatus::kOk);
         ASSERT_EQ(mCoordinator->finish(producer.request), ContextCacheCoordinatorStatus::kOk);
     }
 
@@ -304,6 +335,7 @@ protected:
     std::unique_ptr<HybridCacheManager> mDraftCache;
     std::unique_ptr<KVPageTable> mBasePageTable;
     std::unique_ptr<KVPageTable> mDraftPageTable;
+    std::unique_ptr<Tensor> mHidden;
     std::unique_ptr<ContextCacheCoordinator> mCoordinator;
 };
 
@@ -336,7 +368,9 @@ TEST_F(ContextCacheRingDraftCoordinatorTests, DecodeStepWithDraftHeadroomGrowsOn
     ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
     int32_t const firstToken = 1;
     std::vector<ContextCacheSequenceAdvance> progress{ContextCacheSequenceAdvance{&firstToken, 1, kTOKENS_PER_PAGE - 1}};
-    ASSERT_EQ(mCoordinator->finalizePrefillPublication(request.request, progress), ContextCacheCoordinatorStatus::kOk);
+    std::vector<int32_t> commonLengths{kTOKENS_PER_PAGE - 1};
+    ASSERT_EQ(mCoordinator->finalizePrefillPublication(request.request, progress, &commonLengths),
+        ContextCacheCoordinatorStatus::kOk);
     // The working set crosses a page boundary: the base lease grows, the draft ring does not change.
     EXPECT_EQ(mCoordinator->prepareDecodeStep(request.request, DecodingKvHeadroom{8, 8}),
         ContextCacheCoordinatorStatus::kOk);
@@ -433,20 +467,20 @@ TEST_F(ContextCacheRingDraftCoordinatorTests, PublishGuardsSkipEmptyBypassAndRep
     auto request = begin(makeTokens(kTOKENS_PER_PAGE + 5));
     ASSERT_EQ(mCoordinator->preparePrefill(request.request), ContextCacheCoordinatorStatus::kOk);
     ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
-    EXPECT_EQ(mCoordinator->publishHybridEndpoint(request.request, 0, 0), ContextCacheCoordinatorStatus::kOk);
+    EXPECT_EQ(mCoordinator->publishHybridSpecEndpoint(request.request, 0, 0, *mHidden, 0), ContextCacheCoordinatorStatus::kOk);
     EXPECT_EQ(mCoordinator->manager().records().size(), 0U);
-    EXPECT_EQ(mCoordinator->publishHybridEndpoint(request.request, 0, kTOKENS_PER_PAGE + 5),
+    EXPECT_EQ(mCoordinator->publishHybridSpecEndpoint(request.request, 0, kTOKENS_PER_PAGE + 5, *mHidden, 0),
         ContextCacheCoordinatorStatus::kOk);
     EXPECT_EQ(mCoordinator->manager().records().size(), 1U);
     // The same boundary again is idempotent.
-    EXPECT_EQ(mCoordinator->publishHybridEndpoint(request.request, 0, kTOKENS_PER_PAGE + 5),
+    EXPECT_EQ(mCoordinator->publishHybridSpecEndpoint(request.request, 0, kTOKENS_PER_PAGE + 5, *mHidden, 0),
         ContextCacheCoordinatorStatus::kOk);
     EXPECT_EQ(mCoordinator->manager().records().size(), 1U);
     EXPECT_EQ(mCoordinator->finish(request.request), ContextCacheCoordinatorStatus::kOk);
 
     auto bypass = begin(makeTokens(2 * kTOKENS_PER_PAGE), ContextCacheLookupPolicy::kBypass);
     ASSERT_EQ(mCoordinator->preparePrefill(bypass.request), ContextCacheCoordinatorStatus::kOk);
-    EXPECT_EQ(mCoordinator->publishHybridEndpoint(bypass.request, 0, 2 * kTOKENS_PER_PAGE),
+    EXPECT_EQ(mCoordinator->publishHybridSpecEndpoint(bypass.request, 0, 2 * kTOKENS_PER_PAGE, *mHidden, 0),
         ContextCacheCoordinatorStatus::kOk);
     EXPECT_EQ(mCoordinator->manager().records().size(), 1U);
     EXPECT_EQ(mCoordinator->finish(bypass.request), ContextCacheCoordinatorStatus::kOk);
@@ -480,31 +514,12 @@ TEST_F(ContextCacheRingDraftCoordinatorTests, VanillaRequestOnARingedDeploymentS
     EXPECT_EQ(mCoordinator->finish(vanilla.request), ContextCacheCoordinatorStatus::kOk);
 }
 
-// The slot budget prices the ring: a budget one byte under a slot gives no slot (construction refuses), exactly one
-// slot's bytes gives one slot.
-TEST_F(ContextCacheRingDraftCoordinatorTests, RecurrentBudgetCountsTheRingBytesPerSlot)
-{
-    mCoordinator->shutdown();
-    mCoordinator.reset();
-    int64_t const slot = static_cast<int64_t>(recurrentBytesPerSlot());
-    int64_t const partial = static_cast<int64_t>(partialKvBytesPerSlot());
-    EXPECT_THROW(createCoordinatorWithBudgets(slot - 1, partial), std::runtime_error);
-    createCoordinatorWithBudgets(slot, partial);
-    EXPECT_EQ(mCoordinator->manager().pools().capacity(ResourceType::kRecurrentSnapshot), 1);
-    mCoordinator->shutdown();
-    mCoordinator.reset();
-    createCoordinatorWithBudgets(2 * slot - 1, partial);
-    EXPECT_EQ(mCoordinator->manager().pools().capacity(ResourceType::kRecurrentSnapshot), 1);
-    createCoordinator(); // TearDown expects a coordinator to shut down
-}
-
 TEST_F(ContextCacheRingDraftCoordinatorTests, RingedDeploymentNeedsTheDraftCacheBound)
 {
     mCoordinator->shutdown();
     mCoordinator.reset();
     ContextCachePhysicalResources withoutDraft{*mBaseCache, *mBasePageTable, nullptr, nullptr};
-    ContextCacheConfig config{/*.enabled=*/true, /*.maxRecords=*/16, static_cast<int64_t>(recurrentBytesPerSlot()),
-        static_cast<int64_t>(partialKvBytesPerSlot())};
+    ContextCacheConfig config{/*.enabled=*/true, /*.maxRecords=*/16, /*.maxSnapshots=*/4};
     EXPECT_THROW(ContextCacheCoordinator(config, mDeployment, validateContextCacheDeployment(mDeployment),
                      withoutDraft, mStream),
         std::runtime_error);

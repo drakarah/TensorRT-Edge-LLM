@@ -200,7 +200,7 @@ ContextCacheDeploymentProfile validateContextCacheDeployment(DeploymentConfig co
 
     if (deployment.base.numLinearAttnLayers > 0)
     {
-        ELLM_CHECK(contract->ownsPagedSpecState && deployment.base.numAttentionLayers > 0,
+        ELLM_CHECK((contract->ownsPagedSpecState || contract->ringedDraftKv) && deployment.base.numAttentionLayers > 0,
             "Hybrid speculative context reuse requires a mode with independent draft pages "
             "and both attention and recurrent layers.");
         ELLM_CHECK(deployment.draft->hasOwnKVCache && !deployment.draft->sharesTargetKV,

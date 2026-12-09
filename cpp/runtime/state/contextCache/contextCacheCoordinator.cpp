@@ -918,21 +918,100 @@ public:
 //! A block drafter (DFlash) over a hybrid base whose draft KV is a static ring: the cache record is the plain hybrid
 //! checkpoint (recurrent state + the base partial page); the ring is copied into the recurrent snapshot slot by
 //! HybridSnapshotStorage, so nothing draft-specific is leased, paired or published.
-class ContextCacheCoordinator::HybridBlockDraftPolicy : public ContextCacheCoordinator::HybridSnapshotPolicy
+class ContextCacheCoordinator::HybridBlockDraftPolicy : public ContextCacheCoordinator::HybridSpecPolicy
 {
 public:
-    using HybridSnapshotPolicy::HybridSnapshotPolicy;
+    using HybridSpecPolicy::HybridSpecPolicy;
     char const* name() const noexcept override
     {
         return "hybrid-block-draft";
     }
 
-protected:
-    void validateDecodeAdvances(RequestHandle::Impl const& request,
-        std::vector<ContextCacheSequenceAdvance> const& advances,
-        std::vector<int32_t> const* commonStateLengths) const override
+    //! Published during the prefill like the paged flavor, but the record is the plain hybrid checkpoint: the recurrent
+    //! state (with the whole draft ring riding in its snapshot slot) plus the base partial page. No boundary hidden row
+    //! (a block drafter has no successor dependency) and no paired draft page.
+    ContextCacheCoordinatorStatus publishMtpBoundary(RequestHandle& request, int32_t slot, int32_t residentStateLength,
+        Tensor const& /*baseHiddenStates*/, int32_t /*boundaryHiddenRow*/) override
     {
-        mCoordinator.validateMtpDecodeAdvances(request, advances, commonStateLengths);
+        auto& impl = mCoordinator.checkedImpl(request);
+        ELLM_CHECK(slot >= 0 && slot < static_cast<int32_t>(impl.sequences.size()),
+            "Hybrid block-draft endpoint publication slot is outside the active batch");
+        auto& sequence = impl.sequences[static_cast<size_t>(slot)];
+        bool const requestWorkPending = impl.hasPendingRequestWork();
+        if (sequence.lookupPolicy == ContextCacheLookupPolicy::kBypass || residentStateLength <= 0
+            || residentStateLength <= sequence.publishedExactLength)
+        {
+            return ContextCacheCoordinatorStatus::kOk;
+        }
+        ELLM_CHECK(static_cast<size_t>(residentStateLength) <= sequence.tokenIds.size(),
+            "Hybrid block-draft endpoint length exceeds the logical token history");
+        size_t const fullBlockCount = static_cast<size_t>(residentStateLength / kTOKENS_PER_PAGE);
+        if (fullBlockCount == 0)
+        {
+            return ContextCacheCoordinatorStatus::kOk;
+        }
+        int32_t const partialTokenCount = residentStateLength - static_cast<int32_t>(fullBlockCount) * kTOKENS_PER_PAGE;
+        bool const needsPartialKv = partialTokenCount > 0;
+
+        mCoordinator.mManager.releaseRestoredHybridSnapshots(sequence.lease);
+        std::optional<HybridSnapshotReservation> const reservation
+            = mCoordinator.mManager.reserveHybridSnapshots(sequence.lease, needsPartialKv);
+        if (!reservation.has_value())
+        {
+            ++mCoordinator.mMetrics.hybridSnapshotPressureSkips;
+            logHybridSnapshotPressureSkip(mCoordinator.mManager, mCoordinator.mMetrics.hybridSnapshotPressureSkips,
+                slot, sequence.resident.slot, residentStateLength);
+            return ContextCacheCoordinatorStatus::kOk;
+        }
+        ELLM_CHECK(reservation->partialKvSnapshotSlot.has_value() == needsPartialKv,
+            "Hybrid block-draft endpoint partial-KV reservation does not match the page alignment");
+        ELLM_CHECK(fullBlockCount < sequence.lease.basePages().size() || !needsPartialKv,
+            "Hybrid block-draft endpoint has no live partial base page");
+
+        // captureRecurrent also copies the whole draft ring (HybridSnapshotStorage, ring mode).
+        mCoordinator.mHybridSnapshots->captureRecurrent(
+            reservation->recurrentSnapshotSlot, sequence.resident.slot, impl.stream);
+        if (needsPartialKv)
+        {
+            mCoordinator.mHybridSnapshots->capturePartialKv(*reservation->partialKvSnapshotSlot,
+                sequence.lease.basePages()[fullBlockCount], partialTokenCount, impl.stream);
+        }
+        impl.markDeviceWorkEnqueued();
+
+        size_t const fullTokenCount = fullBlockCount * static_cast<size_t>(kTOKENS_PER_PAGE);
+        Hash128 const* seqMediaPtr
+            = sequence.perPositionMediaHash.empty() ? nullptr : sequence.perPositionMediaHash.data();
+        std::vector<BlockHash> hashes
+            = hashRequestFullBlocks(sequence.tokenIds.data(), fullTokenCount, sequence.keyExtras, seqMediaPtr);
+        HybridCheckpointKey const checkpoint{
+            hashRequestExactPrefix(
+                sequence.tokenIds.data(), static_cast<size_t>(residentStateLength), sequence.keyExtras, seqMediaPtr),
+            residentStateLength};
+
+        ++mCoordinator.mMetrics.hybridCaptureSynchronizations;
+        ContextCacheCoordinatorStatus const syncStatus = mCoordinator.synchronizeRequest(request);
+        if (syncStatus != ContextCacheCoordinatorStatus::kOk)
+        {
+            return syncStatus;
+        }
+        PublishResult const result = mCoordinator.mManager.publishHybrid(
+            sequence.lease, HybridPublishRequest{std::move(hashes), checkpoint, *reservation});
+        mCoordinator.recordPublication(result.status);
+        mCoordinator.mManager.retireHybridSnapshotReservation(sequence.lease, *reservation);
+        sequence.publishedExactLength = residentStateLength;
+        sequence.publishedFullBlockCount = result.publishedBaseFullBlockCount;
+        if (requestWorkPending)
+        {
+            impl.markDeviceWorkEnqueued();
+        }
+        return ContextCacheCoordinatorStatus::kOk;
+    }
+
+    //! Nothing to restore: no boundary hidden row is saved.
+    ContextCacheCoordinatorStatus restoreMtpBoundary(
+        RequestHandle& /*request*/, int32_t /*slot*/, Tensor& /*hidden*/, int32_t /*row*/) override
+    {
+        return ContextCacheCoordinatorStatus::kOk;
     }
 };
 
