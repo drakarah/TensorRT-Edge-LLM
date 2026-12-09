@@ -146,6 +146,19 @@ int64_t kvShrinkSlackTokens()
     return rt::kvEnvInteger("EDGELLM_KV_SHRINK_SLACK_TOKENS", 16384, 0);
 }
 
+//! Pages mapped beyond a request's own need while the context cache holds records (pages shared with a retained record
+//! are counted once in its high-water mark). A page is 128 tokens, so 128 pages of INT8 KV are 512 MiB on a 27B model.
+int64_t kvCacheSlackPages()
+{
+    return rt::kvEnvInteger("EDGELLM_KV_CACHE_SLACK_PAGES", 128, 0);
+}
+
+//! Newest context-cache records the KV trim spares even when they hold pages above the recent peak.
+size_t kvTrimProtectedRecords()
+{
+    return static_cast<size_t>(rt::kvEnvInteger("EDGELLM_KV_TRIM_PROTECT_RECORDS", 2, 0));
+}
+
 } // namespace
 
 namespace rt
@@ -740,6 +753,14 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, DeploymentOpti
         ELLM_CHECK(contextCacheDeploymentProfile.has_value(), "Context-cache deployment was not validated");
         mContextCache = std::make_unique<ContextCacheCoordinator>(
             contextCacheConfig, mDeployment, *contextCacheDeploymentProfile, cacheResources, stream);
+        {
+            // Fork: with a growable (VMM-mapped) KV pool the cache leases pages lowest-ID-first below the mapped range.
+            KVCacheManager const& kv = mSharedResources->cacheManagers[0]->getKVCacheManager();
+            if (kv.isGrowable())
+            {
+                mContextCache->limitBasePages(kv.mappedTokens() / kTOKENS_PER_PAGE);
+            }
+        }
 
         mHybridSpecContextReuseDeployment
             = contextCacheDeploymentProfile->isHybrid() && contextCacheDeploymentProfile->isSpeculative();
@@ -3237,7 +3258,9 @@ bool LLMRankRuntime::canChunkPrompt(std::vector<int32_t> const& prompt, Decoding
         return value == nullptr || value[0] != '0';
     }();
     bool const perPassDraft = strategy.isSpeculative() && strategy.kind() == DecodingStrategyKind::kMTP;
-    if (!enabled || (strategy.isSpeculative() && !perPassDraft) || mContextCache != nullptr
+    // A context-cache lease may chunk (fork): the coordinator's prefill limit is the KV capacity for a plain,
+    // non-bounded-SWA deployment, and the passes continue from the reused prefix's KV and recurrent state.
+    if (!enabled || (strategy.isSpeculative() && !perPassDraft) || (mContextCache != nullptr && strategy.isSpeculative())
         || mBoundedSwaKVPageManager != nullptr || mDeployment.base.isDiffusionBackbone)
     {
         return false;
@@ -3345,13 +3368,33 @@ int32_t LLMRankRuntime::ensureKvForRequest(
     int64_t const wanted = static_cast<int64_t>(longestInput) + std::max<int64_t>(maxGenerateLength, 0)
         + kvHeadroom.baseExtraTokens;
     int64_t const wantedCapped = std::min<int64_t>(mDeployment.base.maxKVCacheCapacity, wanted);
-    int64_t const wantedPages = (wantedCapped + kTOKENS_PER_PAGE - 1) / kTOKENS_PER_PAGE;
-    int32_t const needed
+    // With the context cache a request's pages are leased lowest-ID-first below the mapped range; the slack covers pages
+    // the request shares with a retained record, which are counted once in the high-water mark.
+    int64_t const wantedPages = (wantedCapped + kTOKENS_PER_PAGE - 1) / kTOKENS_PER_PAGE
+        + (mContextCache != nullptr && kv.isGrowable() ? kvCacheSlackPages() : 0);
+    int32_t needed
         = static_cast<int32_t>(std::min<int64_t>(mDeployment.base.maxKVCacheCapacity, wantedPages * kTOKENS_PER_PAGE));
     int32_t const recentPeak = mKvNeedWindow.record(KvNeedWindow::Clock::now(), needed);
 
     if (kv.isGrowable())
     {
+        if (mContextCache != nullptr)
+        {
+            // Records older than the recent-need window go, so their pages do not keep the mapping (and the expert
+            // cache that pays for it) large; the mapping always covers every page still held.
+            int32_t const peakPages = (recentPeak + kTOKENS_PER_PAGE - 1) / kTOKENS_PER_PAGE;
+            if (mContextCache->baseHighWaterPages() > peakPages)
+            {
+                size_t const evicted = mContextCache->trimBasePagesTo(peakPages, kvTrimProtectedRecords());
+                if (evicted > 0)
+                {
+                    LOG_INFO("Evicted %zu context-cache records to keep the retained KV within %d pages.", evicted,
+                        peakPages);
+                }
+            }
+            needed = std::max(needed,
+                std::min(mDeployment.base.maxKVCacheCapacity, mContextCache->baseHighWaterPages() * kTOKENS_PER_PAGE));
+        }
         if (!kv.ensureTokens(needed))
         {
             size_t const bytesNeeded = kv.bytesToMap(needed);
@@ -3391,6 +3434,11 @@ int32_t LLMRankRuntime::ensureKvForRequest(
             LOG_INFO("Trimmed the KV cache to %d tokens, the peak need of the last %zu requests (%.1f MiB freed); the "
                      "expert cache took %.1f MiB.",
                 kv.mappedTokens(), mKvNeedWindow.size(), freed / 1048576.0, taken / 1048576.0);
+        }
+        if (mContextCache != nullptr)
+        {
+            // Whatever the mapping is now, the cache may lease only pages inside it.
+            mContextCache->limitBasePages(kv.mappedTokens() / kTOKENS_PER_PAGE);
         }
     }
     // A draft that owns its KV pool maps it the same way (EDGELLM_DRAFT_KV_GROWABLE): the draft positions never exceed
@@ -3745,6 +3793,19 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
             && (jumpForwardKvHeadroom.draftExtraTokens == 0) == (kvHeadroom.draftExtraTokens == 0),
         "Decoder returned invalid jump-forward KV headroom");
 
+    // Fork: on-demand KV mapping, before the cache leases pages (a lowest-first pool leases only inside the mapped
+    // range) and before prefill touches one: the identity page layout of a single-slot pool uses a dense prefix of
+    // pages, which this maps. The context cache's usable limit follows the mapping.
+    int32_t kvLimit = mDeployment.base.maxKVCacheCapacity;
+    {
+        int32_t longestInput = 0;
+        for (std::vector<int32_t> const& tokenIds : context.rawBatchedInputIds)
+        {
+            longestInput = std::max(longestInput, static_cast<int32_t>(tokenIds.size()));
+        }
+        kvLimit = ensureKvForRequest(longestInput, request.maxGenerateLength, kvHeadroom);
+    }
+
     std::optional<ManagedKVCacheRequest>& managedKVCacheRequest = generation->managedKVCacheRequest;
     // The deployment's media placeholder list keys media runs in the cache and locates the media tail below.
     std::vector<int32_t> const mediaTokens = mediaTokenIds();
@@ -3765,18 +3826,6 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
         return nullptr;
     }
     ManagedKVCacheRequest* const managedRequest = managedKVCacheRequest.has_value() ? &*managedKVCacheRequest : nullptr;
-
-    // Fork: on-demand KV mapping. Before prefill touches a page: the identity page layout of a single-slot pool uses a
-    // dense prefix of pages, which this maps (a pool with retained context-cache pages is never on-demand).
-    int32_t kvLimit = mDeployment.base.maxKVCacheCapacity;
-    {
-        int32_t longestInput = 0;
-        for (std::vector<int32_t> const& tokenIds : context.rawBatchedInputIds)
-        {
-            longestInput = std::max(longestInput, static_cast<int32_t>(tokenIds.size()));
-        }
-        kvLimit = ensureKvForRequest(longestInput, request.maxGenerateLength, kvHeadroom);
-    }
 
     // Conduct the preparation work to handle a new set of sequences, including inputIds packing, input/output tensor
     // preparation, reset the KVCache state, and apply reused prefix KVCache if available.

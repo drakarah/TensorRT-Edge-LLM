@@ -1144,6 +1144,18 @@ ContextCacheCoordinator::ContextCacheCoordinator(ContextCacheConfig const& confi
     , mMaxPrefillLength(deployment.base.maxSupportedInputLength)
 {
     ELLM_CHECK(config.enabled, "ContextCacheCoordinator requires an enabled ContextCacheConfig");
+    // Fork: a non-speculative deployment without bounded SWA prefills an uncached suffix longer than one engine pass in
+    // passes (LLMRankRuntime::runChunkedBaseModelPrefill), so its limit is the KV capacity. EDGELLM_CHUNKED_PREFILL=0
+    // keeps the one-pass limit. A prompt with media still fails in the runtime (media is spliced per pass).
+    {
+        char const* const chunkedEnv = std::getenv("EDGELLM_CHUNKED_PREFILL");
+        bool const chunkedEnabled = chunkedEnv == nullptr || chunkedEnv[0] != '0';
+        if (chunkedEnabled && !deployment.draft.has_value() && !deployment.base.isDiffusionBackbone
+            && !mProfile.usesBoundedSwa())
+        {
+            mMaxChunkedPrefillLength = std::max(mMaxPrefillLength, deployment.base.maxKVCacheCapacity);
+        }
+    }
     if (isSpecDeployment())
     {
         bool const pagedSpecState = ownsPagedSpecState();
@@ -1312,7 +1324,12 @@ ContextCacheCoordinator::AcquireSequenceResult ContextCacheCoordinator::acquireS
 
     // Refused before acquire(), which would evict other records for a prefill the engine cannot run.
     int32_t const prefillLength = inputTokenCount - plan.reuseTokenLength;
-    if (prefillLength > mMaxPrefillLength)
+    // A text-only prompt may exceed one engine pass when the deployment chunks (the passes continue from the earlier
+    // ones); a prompt with media may not (media embeddings are spliced per pass by absolute index).
+    int32_t const prefillLimit = admission.perPositionMediaHash.empty() && mMaxChunkedPrefillLength > 0
+        ? mMaxChunkedPrefillLength
+        : mMaxPrefillLength;
+    if (prefillLength > prefillLimit)
     {
         AcquireSequenceResult refused;
         refused.plan = std::move(plan);
@@ -1624,6 +1641,21 @@ bool ContextCacheCoordinator::supportsLiveSequenceAdmission() const noexcept
 int32_t ContextCacheCoordinator::maxPrefillLength() const noexcept
 {
     return mMaxPrefillLength;
+}
+
+void ContextCacheCoordinator::limitBasePages(int32_t pages)
+{
+    mManager.limitBasePages(pages);
+}
+
+int32_t ContextCacheCoordinator::baseHighWaterPages() const noexcept
+{
+    return mManager.baseHighWater();
+}
+
+size_t ContextCacheCoordinator::trimBasePagesTo(int32_t pages, size_t protectMostRecent)
+{
+    return mManager.evictToBaseHighWater(pages, protectMostRecent);
 }
 
 void ContextCacheCoordinator::clearSequenceRows(RequestHandle::Impl& request, int32_t residentSlot)

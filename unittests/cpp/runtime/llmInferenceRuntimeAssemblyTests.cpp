@@ -2518,6 +2518,18 @@ protected:
 //      turn still skips both pages
 TEST_F(ShortInputContextReuseTest, AnOverlongPromptIsRefusedBeforeEvictingAnotherConversation)
 {
+    // The refusal belongs to a deployment that cannot chunk: EDGELLM_CHUNKED_PREFILL=0 keeps the one-pass limit.
+    struct ChunkedPrefillOff
+    {
+        ChunkedPrefillOff()
+        {
+            setenv("EDGELLM_CHUNKED_PREFILL", "0", 1);
+        }
+        ~ChunkedPrefillOff()
+        {
+            unsetenv("EDGELLM_CHUNKED_PREFILL");
+        }
+    } const chunkedPrefillOff;
     auto artifacts = makeVanillaArtifacts(mModelDir, makeEngine(), mStream);
     rt::LLMInferenceRuntime runtime{std::move(artifacts), mModelDir.string(), /*multimodalEngineDir=*/"", {},
         std::nullopt, mStream, makeCacheConfig()};
@@ -2555,6 +2567,30 @@ TEST_F(ShortInputContextReuseTest, AnOverlongPromptIsRefusedBeforeEvictingAnothe
         = std::find_if(calls().begin() + static_cast<std::ptrdiff_t>(callsBeforeReturn), calls().end(), isPrefill);
     ASSERT_NE(returnPrefill, calls().end());
     EXPECT_EQ(returnPrefill->dims.seqLen, 7) << "conversation 1's published pages were evicted";
+}
+
+// Given a context cache on a deployment that can chunk a prefill (plain attention, no media, no bounded SWA),
+// When a cold prompt whose uncached part exceeds the input limit is served on the blocking path,
+// Then it is admitted under a lease and prefilled in more than one pass, each pass within the input limit.
+TEST_F(ShortInputContextReuseTest, AnOverlongPromptIsPrefilledInPassesUnderALease)
+{
+    auto artifacts = makeVanillaArtifacts(mModelDir, makeEngine(), mStream);
+    rt::LLMInferenceRuntime runtime{std::move(artifacts), mModelDir.string(), /*multimodalEngineDir=*/"", {},
+        std::nullopt, mStream, makeCacheConfig()};
+    constexpr int64_t kPage{rt::kTOKENS_PER_PAGE};
+    size_t const callsBefore = calls().size();
+    rt::LLMGenerationResponse response;
+    ASSERT_TRUE(runtime.handleRequest(
+        makeGreedyRequest(makePrompt(3 * kPage + 16, 3), /*maxGenerateLength=*/1), response, mStream));
+    int32_t prefillPasses = 0;
+    for (auto it = calls().begin() + static_cast<std::ptrdiff_t>(callsBefore); it != calls().end(); ++it)
+    {
+        if (isPrefill(*it))
+        {
+            ++prefillPasses;
+        }
+    }
+    EXPECT_GE(prefillPasses, 2) << "the uncached part of the prompt was not split into passes";
 }
 
 } // namespace

@@ -256,6 +256,21 @@ private:
     bool growPages(CacheRequestLease& lease, ResourceDemand const& demand);
     PublishResult commitPreparedPublication(PreparedPublication publication);
     void evictRecord(RecordId id);
+
+public:
+    //! Fork: with a growable (VMM-mapped) KV pool, base pages are allocated lowest-ID-first below the mapped range so
+    //! every leased page is mapped. The first call switches the pool (nothing may be allocated yet); later calls move
+    //! the usable limit.
+    void limitBasePages(int32_t pages);
+    //! One past the highest base page held by a request or a record, 0 when none.
+    int32_t baseHighWater() const noexcept;
+    //! Evict records (least recently used first, sparing the @p protectMostRecent newest) that hold a base page at or
+    //! above @p pages, until the high-water mark is within it. Returns the number evicted.
+    size_t evictToBaseHighWater(int32_t pages, size_t protectMostRecent);
+
+private:
+    bool mBasePagesLowestFirst{false};
+
     void applyTreeEviction(TreeEvictionPlan const& plan, std::vector<PageId> const& excludePages,
         std::optional<RecordId> protectedRecord = std::nullopt);
     void releaseLeaseResource(CacheRequestLease& lease, ResourceId resource);

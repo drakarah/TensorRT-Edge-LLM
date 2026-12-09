@@ -1172,6 +1172,18 @@ TEST_F(RuntimeSessionShortInputContextReuseTest, InputLimitBindsUncachedPrompt)
 //      conversation's next turn still skips both pages
 TEST_F(RuntimeSessionShortInputContextReuseTest, AnOverlongPromptIsRefusedBeforeEvictingAnotherConversation)
 {
+    // The refusal belongs to a deployment that cannot chunk: EDGELLM_CHUNKED_PREFILL=0 keeps the one-pass limit.
+    struct ChunkedPrefillOff
+    {
+        ChunkedPrefillOff()
+        {
+            setenv("EDGELLM_CHUNKED_PREFILL", "0", 1);
+        }
+        ~ChunkedPrefillOff()
+        {
+            unsetenv("EDGELLM_CHUNKED_PREFILL");
+        }
+    } const chunkedPrefillOff;
     constexpr int32_t kPage = rt::kTOKENS_PER_PAGE;
     auto artifacts = makeVanillaArtifacts(mModelDir, makeFakeEngine(makeShortInputContextReuseConfig()), mStream);
     rt::LLMInferenceRuntime runtime{std::move(artifacts), mModelDir.string(), /*multimodalEngineDir=*/"", {},

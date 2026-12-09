@@ -319,6 +319,14 @@ public:
     bool supportsLiveSequenceAdmission() const noexcept;
     //! The longest uncached suffix an admitted sequence may leave to prefill: the engine's maximum input length.
     int32_t maxPrefillLength() const noexcept;
+
+    //! Fork (growable KV): restrict base page leases to the first @p pages pages (the mapped range), and read the
+    //! high-water mark of the pages still held. See ContextCacheManager::limitBasePages.
+    void limitBasePages(int32_t pages);
+    int32_t baseHighWaterPages() const noexcept;
+    //! Evict the records that hold a page at or above @p pages (sparing the @p protectMostRecent newest); returns the
+    //! number evicted. The caller unmaps the freed pages afterwards.
+    size_t trimBasePagesTo(int32_t pages, size_t protectMostRecent);
     //! Requests begun and not yet finished or abandoned, quarantined ones included.
     int32_t activeRequests() const noexcept;
 
@@ -437,6 +445,8 @@ private:
     cudaStream_t mStream{};
     StreamSynchronizer mSynchronizer;
     int32_t mMaxPrefillLength{};
+    //! Prefill limit of a text-only prompt when the deployment chunks a prefill into passes; 0 = one pass.
+    int32_t mMaxChunkedPrefillLength{};
     ContextCacheMetrics mMetrics;
     std::unique_ptr<Tensor> mHostReuseLengths;
     int32_t mActiveRequests{};
