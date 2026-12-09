@@ -96,6 +96,25 @@ def pixel_unshuffle(input: Tensor, side: int, scale: int,
         _pixel_unshuffle(current_net(), input, side, scale, hidden_size))
 
 
+def qwen4_hc_mixer(inputs, *, hc: int, hidden: int, rank: int, inject: int,
+                   eps: float, weight_bits: int):
+    """Qwen4 hyper-connection read half as one plugin: ``mixed [T, hidden]`` and, with ``inject``, ``injection [T, hc]``.
+
+    Inputs: ``x [T, hc*hidden]``, the folded norm gain ``1 + w``, then FP16 ``down(+inject) rows`` and ``up^T``, or with
+    ``weight_bits=8`` INT8 rows, their FP16 row scales, INT8 ``up^T`` and its FP16 column scales.
+    """
+    from ._operation import operation
+    return operation("qwen4_hc_mixer",
+                     inputs,
+                     output_count=2 if inject else 1,
+                     hc=hc,
+                     hidden=hidden,
+                     rank=rank,
+                     inject=inject,
+                     eps=eps,
+                     weight_bits=weight_bits)
+
+
 def ple_pool_lookup(pool: Tensor, row_map: Tensor) -> Tensor:
     """Gather native PLE pool rows without changing their storage dtype."""
     from ._operation import operation

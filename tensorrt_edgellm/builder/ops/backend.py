@@ -96,6 +96,7 @@ _OPERATION_CREATORS = {
     "nvfp4_moe_sm12x": "NvFP4MoEPluginGeforce",
     "w2a16_moe": "W2A16MoePlugin",
     "q8_0_linear": "Q8_0LinearPlugin",
+    "qwen4_hc_mixer": "Qwen4HcMixerPlugin",
     "w2a16_gemm": "W2A16GemmPlugin",
     "qsa_attention": "QsaAttentionPlugin",
     "sparse_attention": "SparseAttentionPlugin",

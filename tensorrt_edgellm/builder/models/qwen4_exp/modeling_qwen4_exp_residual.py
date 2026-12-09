@@ -20,6 +20,7 @@ only normalization on the residual path: the architecture has no per-layer
 input/post norms and no final ``model.norm``.
 """
 
+import os
 from typing import Tuple, Union
 
 import numpy as np
@@ -27,8 +28,28 @@ import tensorrt as trt
 
 from ...ops import BuildContext, Linear, Module, Tensor
 from ...ops import functional as F
+from ...ops.functional._operation import operation_available
 
 __all__ = ["Qwen4ExpGroupedRMSNorm", "Qwen4ExpGatedResidual"]
+
+
+def _hc_plugin_enabled() -> bool:
+    """EDGELLM_QWEN4_HC_PLUGIN=0 keeps the mixer as a graph of TensorRT operations."""
+    return os.environ.get("EDGELLM_QWEN4_HC_PLUGIN", "1") != "0"
+
+
+def _hc_weight_bits() -> int:
+    """EDGELLM_QWEN4_HC_INT8=0 keeps the mixer weights FP16 (default INT8: per-row symmetric, KLD 0.10579 vs 0.10725)."""
+    return 16 if os.environ.get("EDGELLM_QWEN4_HC_INT8", "1") == "0" else 8
+
+
+def _int8_rows(weight: np.ndarray):
+    """Per-row symmetric INT8 (scale = absmax / 127, FP16 scales)."""
+    w = weight.astype(np.float32)
+    scale = np.maximum(np.abs(w).max(axis=1, keepdims=True), 1e-8) / 127.0
+    q = np.clip(np.rint(w / scale), -127, 127).astype(np.int8)
+    return np.ascontiguousarray(q), np.ascontiguousarray(
+        scale[:, 0].astype(np.float16))
 
 
 class Qwen4ExpGroupedRMSNorm(Module):
@@ -92,9 +113,55 @@ class Qwen4ExpGatedResidual(Module):
             ctx, self.key("block_inject_weight"), tensor_parallel=False)
                                     if use_combine else None)
 
+    def _plugin_forward(self, hyper_states: Tensor):
+        """The whole read half as one Qwen4HcMixerPlugin call (norm, down/inject GEMV, SiLU, up GEMV, sigmoid, stream mean)."""
+        cfg = self.cfg
+        hc, hidden = cfg.hc_count, cfg.hidden_size
+        norm_gain = (1.0 + self.weights.f16(self.hc_norm.key("weight")).astype(
+            np.float32)).astype(np.float16)
+        down = self.weights.f16(self.key("input_mix_weight_down.weight"))
+        up_t = np.ascontiguousarray(
+            self.weights.f16(self.key("input_mix_weight_up.weight")).T)
+        rank = int(down.shape[0])
+        inject = self.block_inject_weight is not None
+        rows = down
+        if inject:
+            rows = np.concatenate([
+                down,
+                self.weights.f16(self.key("block_inject_weight.weight"))
+            ], axis=0)
+        bits = _hc_weight_bits()
+        inputs = [hyper_states, F.constant(norm_gain, "hc_norm_gain")]
+        if bits == 8:
+            rows_q, rows_s = _int8_rows(rows)
+            # the up weight is [hc*hidden, rank]: one scale per output row = per column of up_t
+            up_q, up_s = _int8_rows(up_t.T)
+            inputs += [
+                F.constant(rows_q, "hc_down_inj_q"),
+                F.constant(rows_s, "hc_down_inj_scale"),
+                F.constant(np.ascontiguousarray(up_q.T), "hc_up_t_q"),
+                F.constant(up_s, "hc_up_scale")
+            ]
+        else:
+            inputs += [
+                F.constant(np.ascontiguousarray(rows), "hc_down_inj"),
+                F.constant(up_t, "hc_up_t")
+            ]
+        outputs = F.qwen4_hc_mixer(inputs,
+                                   hc=hc,
+                                   hidden=hidden,
+                                   rank=rank,
+                                   inject=int(inject),
+                                   eps=float(cfg.rms_norm_eps),
+                                   weight_bits=bits)
+        return outputs
+
     def forward(self,
                 hyper_states: Tensor) -> Union[Tensor, Tuple[Tensor, Tensor]]:
         cfg = self.cfg
+        if (_hc_plugin_enabled() and operation_available("qwen4_hc_mixer")
+                and self.weights.has(self.key("input_mix_weight_down.weight"))):
+            return self._plugin_forward(hyper_states)
         normed = self.hc_norm(hyper_states)
         # The /hc_count temperature keeps the gates off saturation at init. It
         # stays in the graph because the projections it would fold into are

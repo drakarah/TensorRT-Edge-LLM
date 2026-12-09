@@ -33,7 +33,7 @@ from .core import (
     gather_elements, gather_last_tokens, gather_nd, gather_token_rows,
     kv_cache_update, layer_norm, linear, linear_f32, linear_f32_from_weights,
     linear_from_weights, nvfp4_a16_linear_from_weights, linear_with_weights,
-    q8_0_packed_linear, matmul, normalization, pad_last_dim, pixel_unshuffle,
+    q8_0_packed_linear, qwen4_hc_mixer, matmul, normalization, pad_last_dim, pixel_unshuffle,
     ple_pool_gather, ple_pool_lookup, reduce, reshape, rms_norm, add_rms_norm,
     gated_silu_linear, rotary_embedding, scaled_dot_product_attention, select, shape_of,
     slice_last_dim, tensor, topk, unwrap)
@@ -116,6 +116,7 @@ __all__ = [
     "pixel_unshuffle",
     "ple_pool_gather",
     "ple_pool_lookup",
+    "qwen4_hc_mixer",
     "reduce",
     "reshape",
     "rms_norm",
