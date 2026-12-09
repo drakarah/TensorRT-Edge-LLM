@@ -202,7 +202,9 @@ ContextCacheDeploymentProfile validateContextCacheDeployment(DeploymentConfig co
     {
         ELLM_CHECK((contract->ownsPagedSpecState || contract->ringedDraftKv) && deployment.base.numAttentionLayers > 0,
             "Hybrid speculative context reuse requires a mode with independent draft pages "
-            "and both attention and recurrent layers.");
+            "and both attention and recurrent layers (draft kvPoolPages=" + std::to_string(deployment.draft->kvPoolPages)
+                + ", maxKVCacheCapacity=" + std::to_string(deployment.draft->maxKVCacheCapacity) + ", batch="
+                + std::to_string(deployment.draft->maxSupportedBatchSize) + ").");
         ELLM_CHECK(deployment.draft->hasOwnKVCache && !deployment.draft->sharesTargetKV,
             "Hybrid speculative context reuse requires a draft engine with its own independent KV cache.");
         return ContextCacheDeploymentProfile{ContextCacheModelStateKind::kHybrid, *contract, std::nullopt};
