@@ -29,7 +29,7 @@ namespace trt_edgellm::rt
 namespace
 {
 
-void validateStateContract(LLMEngineConfig const& config, char const* label)
+void validateStateContract(LLMEngineConfig const& config, char const* label, bool allowKvRing = false)
 {
     int32_t attentionCount = 0;
     int32_t recurrentCount = 0;
@@ -65,13 +65,17 @@ void validateStateContract(LLMEngineConfig const& config, char const* label)
 
     if (config.numAttentionLayers > 0)
     {
-        // Snapshot byte copies and page-table rebinds preserve both supported KV storage layouts.
-        ELLM_CHECK(
-            config.kvCacheDtype == trt_edgellm::DataType::kHALF || config.kvCacheDtype == trt_edgellm::DataType::kFP8,
-            std::string(label) + " uses a KV dtype outside the supported context-reuse boundary (FP16 or FP8 KV).");
+        // Snapshot byte copies and page-table rebinds preserve every supported KV storage layout (INT8 included: fork).
+        ELLM_CHECK(config.kvCacheDtype == trt_edgellm::DataType::kHALF
+                || config.kvCacheDtype == trt_edgellm::DataType::kFP8
+                || config.kvCacheDtype == trt_edgellm::DataType::kINT8,
+            std::string(label) + " uses a KV dtype outside the supported context-reuse boundary (FP16, FP8 or INT8 KV).");
         int64_t const minimumActivePages
             = computeMinimumKvPoolPages(config.maxSupportedBatchSize, config.maxKVCacheCapacity);
-        ELLM_CHECK(config.kvPoolPages >= minimumActivePages && config.kvPoolPages <= kMAX_KV_POOL_PAGES,
+        // A ringed DFlash draft declares the 2,048-token window plus one prefill pass (fork).
+        int64_t const ringFloorPages = 16 + (config.maxSupportedInputLength + 127) / 128 + 2;
+        int64_t const requiredPages = allowKvRing ? std::min(minimumActivePages, ringFloorPages) : minimumActivePages;
+        ELLM_CHECK(config.kvPoolPages >= requiredPages && config.kvPoolPages <= kMAX_KV_POOL_PAGES,
             std::string(label) + " has invalid context-cache pool geometry.");
     }
 
@@ -150,7 +154,7 @@ void validateSpecDeploymentTuple(DeploymentConfig const& deployment)
             && deployment.draft->specDecodeType == deployment.base.specDecodeType
             && !deployment.draft->isSpecDecodeBase,
         "Speculative context-cache deployment requires matching base-role/draft-role engines and configuration.");
-    validateStateContract(*deployment.draft, "draft engine");
+    validateStateContract(*deployment.draft, "draft engine", deployment.base.specDecodeType == SpecDecodeMode::kDFlash);
     ELLM_CHECK(deployment.specConfig->verifyTokenCount > 0 && deployment.specConfig->draftSteps > 0
             && deployment.specConfig->draftTopK > 0,
         "Speculative context reuse has invalid execution geometry.");

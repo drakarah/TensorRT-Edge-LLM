@@ -1150,8 +1150,11 @@ ContextCacheCoordinator::ContextCacheCoordinator(ContextCacheConfig const& confi
     {
         char const* const chunkedEnv = std::getenv("EDGELLM_CHUNKED_PREFILL");
         bool const chunkedEnabled = chunkedEnv == nullptr || chunkedEnv[0] != '0';
-        if (chunkedEnabled && !deployment.draft.has_value() && !deployment.base.isDiffusionBackbone
-            && !mProfile.usesBoundedSwa())
+        // Plain deployments chunk through the base prefill; a hybrid deployment with a DFlash block drafter chunks through
+        // the hybrid+spec prefill (the draft takes each pass's features). Other drafters keep the one-pass limit.
+        bool const draftChunks = !deployment.draft.has_value()
+            || (deployment.base.specDecodeType == SpecDecodeMode::kDFlash && deployment.base.numLinearAttnLayers > 0);
+        if (chunkedEnabled && draftChunks && !deployment.base.isDiffusionBackbone && !mProfile.usesBoundedSwa())
         {
             mMaxChunkedPrefillLength = std::max(mMaxPrefillLength, deployment.base.maxKVCacheCapacity);
         }

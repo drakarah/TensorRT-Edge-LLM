@@ -3260,7 +3260,12 @@ bool LLMRankRuntime::canChunkPrompt(std::vector<int32_t> const& prompt, Decoding
     bool const perPassDraft = strategy.isSpeculative() && strategy.kind() == DecodingStrategyKind::kMTP;
     // A context-cache lease may chunk (fork): the coordinator's prefill limit is the KV capacity for a plain,
     // non-bounded-SWA deployment, and the passes continue from the reused prefix's KV and recurrent state.
-    if (!enabled || (strategy.isSpeculative() && !perPassDraft) || (mContextCache != nullptr && strategy.isSpeculative())
+    // A DFlash block drafter over a hybrid base under a context-cache lease chunks through runHybridSpecPrefill, whose
+    // passes feed the draft one by one (runBasePasses).
+    bool const dflashHybridLease = strategy.isSpeculative() && strategy.kind() == DecodingStrategyKind::kDFlash
+        && mContextCache != nullptr && mHybridSpecContextReuseDeployment;
+    if (!enabled || (strategy.isSpeculative() && !perPassDraft && !dflashHybridLease)
+        || (mContextCache != nullptr && strategy.isSpeculative() && !dflashHybridLease)
         || mBoundedSwaKVPageManager != nullptr || mDeployment.base.isDiffusionBackbone)
     {
         return false;
@@ -4983,6 +4988,56 @@ bool LLMRankRuntime::runHybridSpecPrefill(DecodingInferenceContext& context, Dec
             sequenceIndex(slot), mPipelineIO->baseHiddenStates, slotStartRow);
     };
 
+    // Fork: the base prefill of the stable chunk (or of the whole prompt) may exceed one engine pass. It then runs in
+    // passes, each continuing from the KV and the recurrent/conv state the earlier one left in the resident slot (a
+    // reused prefix included), and the draft takes every non-final pass's target features at once (the block drafter
+    // keeps its own context K/V). Afterwards the context describes the LAST pass, which the callers' draft prefill and
+    // endpoint publication expect; chunkedSuffix/chunkedTotal let the no-tail path restore the whole suffix.
+    std::vector<int32_t> chunkedSuffix;
+    int32_t chunkedTotal = 0;
+    auto runBasePasses = [&](bool sampleOutput) -> bool {
+        int32_t const total = context.effectivePrefillLengths[0];
+        int32_t const maxPass = mDeployment.base.maxSupportedInputLength;
+        if (batchSize != 1 || seated || total <= maxPass)
+        {
+            return runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, sampleOutput);
+        }
+        ELLM_CHECK(mSpecFutureDependencyTokens == 0,
+            "A hybrid prefill longer than one engine pass needs a draft without a successor dependency");
+        chunkedSuffix = context.tokenIds[0];
+        chunkedTotal = total;
+        LOG_INFO("Chunked hybrid+spec prefill: %d tokens in passes of at most %d", total, maxPass);
+        int32_t begin = 0;
+        for (int32_t length = 0; begin < total; begin += length)
+        {
+            length = std::min(maxPass, total - begin);
+            // A one-token last pass would be a decode-shaped prefill: shorten this pass so the last one has two tokens.
+            if (maxPass > 2 && total - begin - length == 1)
+            {
+                --length;
+            }
+            bool const lastPass = begin + length == total;
+            context.tokenIds[0].assign(chunkedSuffix.begin() + begin, chunkedSuffix.begin() + begin + length);
+            context.effectivePrefillLengths[0] = length;
+            if (!runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, sampleOutput && lastPass))
+            {
+                return false;
+            }
+            if (!lastPass)
+            {
+                CUDA_CHECK(cudaStreamSynchronize(context.stream));
+                context.tokenIds[0].push_back(chunkedSuffix[static_cast<size_t>(begin + length)]);
+                if (!runChunkDraftPrefill())
+                {
+                    return false;
+                }
+                CUDA_CHECK(cudaStreamSynchronize(context.stream));
+                context.tokenIds[0].pop_back();
+            }
+        }
+        return true;
+    };
+
     // --- Volatile-tail branches (batch size 1, guarded above) ---
 
     // The generation-prompt tail is volatile when the chat template appends tokens that the next turn's render of the
@@ -5003,7 +5058,7 @@ bool LLMRankRuntime::runHybridSpecPrefill(DecodingInferenceContext& context, Dec
         // Chunk 1: base prefill of the predecessor [0, predecessorLength), no sampling.
         context.tokenIds[0].assign(completeSuffix.begin(), replayBegin);
         context.effectivePrefillLengths[0] = predecessorChunkLength;
-        if (!runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/false))
+        if (!runBasePasses(/*sampleOutput=*/false))
         {
             return false;
         }
@@ -5054,7 +5109,7 @@ bool LLMRankRuntime::runHybridSpecPrefill(DecodingInferenceContext& context, Dec
         // Chunk 1: base prefill of the predecessor [reuseLength, predecessorLength), no sampling.
         context.tokenIds[0].assign(completeSuffix.begin(), replayBegin);
         context.effectivePrefillLengths[0] = predecessorChunkLength;
-        if (!runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/false))
+        if (!runBasePasses(/*sampleOutput=*/false))
         {
             return false;
         }
@@ -5133,7 +5188,7 @@ bool LLMRankRuntime::runHybridSpecPrefill(DecodingInferenceContext& context, Dec
 
     // Base prefill of the suffix (the full prompt when cold, reuse-truncated suffix when hot). Batched across all
     // slots; the engine handles variable effective lengths via padding.
-    if (!runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/true))
+    if (!runBasePasses(/*sampleOutput=*/true))
     {
         return false;
     }
@@ -5265,6 +5320,14 @@ bool LLMRankRuntime::runHybridSpecPrefill(DecodingInferenceContext& context, Dec
             context.tokenIds[s].erase(context.tokenIds[s].begin());
             context.effectivePrefillLengths[s] = suffixLensOrig[s];
         }
+    }
+    if (chunkedTotal > 0)
+    {
+        // The passes ran on pieces of the suffix: hand back the whole suffix plus the sampled token.
+        int32_t const sampledToken = context.tokenIds[0].back();
+        context.tokenIds[0] = chunkedSuffix;
+        context.tokenIds[0].push_back(sampledToken);
+        context.effectivePrefillLengths[0] = chunkedTotal;
     }
     return true;
 }
