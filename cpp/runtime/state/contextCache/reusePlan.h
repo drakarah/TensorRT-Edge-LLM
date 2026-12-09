@@ -85,6 +85,10 @@ struct ReusePlan
     int32_t matchedTokenLength{};
     //! Materialized state boundary from which this request will actually execute.
     int32_t reuseTokenLength{};
+    //! Hybrid plans: longest page-aligned prefix this input shares with a recent input, whether or not a checkpoint
+    //! exists at that length. The runtime may split the prefill there and publish a checkpoint so later requests that
+    //! share the prefix can restore from it.
+    int32_t hybridSharedPrefixTokens{};
     std::vector<BlockHash> matchedBlockHashes;
     std::vector<PageId> basePageBindings;
     std::optional<RecordId> specRecord;

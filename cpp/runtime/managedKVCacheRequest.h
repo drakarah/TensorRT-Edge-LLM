@@ -59,6 +59,7 @@ public:
     bool hasBoundedSwa() const noexcept;
     std::vector<int32_t> const* prefillStarts() const noexcept;
     int32_t reuseTokenLength(int32_t slot) const;
+    int32_t hybridSharedPrefixLength(int32_t slot);
 
     bool publishHybridSpecEndpoint(
         int32_t slot, int32_t residentStateLength, Tensor const& baseHiddenStates, int32_t boundaryHiddenRow);

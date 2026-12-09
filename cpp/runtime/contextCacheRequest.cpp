@@ -310,6 +310,11 @@ int32_t ContextCacheRequest::reuseTokenLength(int32_t slot) const noexcept
     return mPrefillStarts[static_cast<size_t>(slot)];
 }
 
+int32_t ContextCacheRequest::hybridSharedPrefixLength(int32_t slot)
+{
+    return mCoordinator.hybridSharedPrefixLength(mRequest, slot);
+}
+
 ContextCacheRequest::AdmitSequenceStatus ContextCacheRequest::admitSequence(std::vector<int32_t> const& tokenIds,
     std::string const& loraWeightsName, DecodingKvHeadroom const& headroom, int32_t& prefillStart, ResidentRef resident,
     cudaStream_t stream, ContextCacheLookupPolicy lookupPolicy, ContextCacheCommitPolicy commitPolicy,

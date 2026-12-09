@@ -26,6 +26,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -278,6 +279,9 @@ public:
         int32_t residentStateLength, Tensor const& baseHiddenStates, int32_t boundaryHiddenRow);
     //! Restore the checkpoint's saved boundary base-hidden row into baseHiddenStates[slot, destinationRow, :] for the
     //! runtime's fold micro-forward. No synchronization: the caller orders this within its prefill stream.
+    //! Longest page-aligned prefix the slot's input shares with a recent input (ReusePlan::hybridSharedPrefixTokens);
+    //! 0 for a bypassed lookup or a deployment without checkpoint reuse.
+    int32_t hybridSharedPrefixLength(RequestHandle& request, int32_t slot);
     ContextCacheCoordinatorStatus restoreHybridSpecBoundaryHidden(
         RequestHandle& request, int32_t slot, Tensor& baseHiddenStates, int32_t destinationRow);
     //! Grow and upload every row needed for the next decode working set before model execution.
@@ -439,6 +443,10 @@ private:
     ContextCacheDeploymentProfile mProfile;
     ContextCacheManager mManager;
     std::unique_ptr<HybridSnapshotStorage> mHybridSnapshots;
+    //! Checkpoint-reuse deployments: full-block hashes of the most recent inputs. Finds where a new input diverges from
+    //! recent prompts without keeping a recurrent snapshot per prompt.
+    std::deque<std::vector<BlockHash>> mRecentInputBlockHashes;
+    static constexpr size_t kRECENT_INPUT_HISTORY = 64;
     HybridCacheManager& mBaseCache;
     KVPageTable& mBasePageTable;
     HybridCacheManager* mDraftCache{};

@@ -175,6 +175,11 @@ int32_t ManagedKVCacheRequest::reuseTokenLength(int32_t slot) const
     return contextRequest().reuseTokenLength(slot);
 }
 
+int32_t ManagedKVCacheRequest::hybridSharedPrefixLength(int32_t slot)
+{
+    return hasContextReuse() ? contextRequest().hybridSharedPrefixLength(slot) : 0;
+}
+
 bool ManagedKVCacheRequest::publishHybridSpecEndpoint(
     int32_t slot, int32_t residentStateLength, Tensor const& baseHiddenStates, int32_t boundaryHiddenRow)
 {

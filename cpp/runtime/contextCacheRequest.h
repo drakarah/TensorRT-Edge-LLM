@@ -127,6 +127,8 @@ public:
 
     //! Number of reused prefix tokens for a slot (== the logical prefill start offset).
     int32_t reuseTokenLength(int32_t slot) const noexcept;
+    //! Longest page-aligned prefix this slot's input shares with a recent input (see ReusePlan).
+    int32_t hybridSharedPrefixLength(int32_t slot);
     std::vector<SwaKVCacheState> takeSwaStates();
     bool isExternallyOwnedSwaPage(int32_t slot, PageId page) const;
     PageId replaceSwaPage(int32_t slot, PageId page);

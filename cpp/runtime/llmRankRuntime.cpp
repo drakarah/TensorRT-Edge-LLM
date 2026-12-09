@@ -4892,7 +4892,7 @@ bool LLMRankRuntime::runHybridSpecPrefill(DecodingInferenceContext& context, Dec
     // Batch >= 1 is supported for the non-volatile-tail path: each slot independently resolves its reuse plan (cold vs
     // hot) and the base + draft prefills are batched across all slots. Volatile-tail two-chunk prefill remains batch-1.
     int32_t const batchSize = context.activeBatchSize;
-    int32_t const replayTailLength = context.contextCacheReplayTailLength;
+    int32_t replayTailLength = context.contextCacheReplayTailLength;
 
     // Volatile-tail two-chunk prefill interleaves per-slot token manipulation with base/draft prefill calls. Batching
     // those branches requires dynamic per-slot scheduling; restrict to batch == 1 until that is needed.
@@ -4906,6 +4906,28 @@ bool LLMRankRuntime::runHybridSpecPrefill(DecodingInferenceContext& context, Dec
     {
         LOG_ERROR("Hybrid spec prefill with volatile generation-prompt tail requires batch size 1");
         return false;
+    }
+
+    // Divergence checkpoint (EDGELLM_HYBRID_DIVERGENCE_CHECKPOINT=<min tokens>, off when unset or 0): when this input
+    // shares a longer prefix with a recent request than the checkpoint it restored from, split the prefill there and
+    // publish a checkpoint, so the next member of a family of prompts (one long document, different questions) restores
+    // from it instead of re-prefilling the document. The split costs a second pass and a capture, so it is opt-in.
+    static int32_t const divergenceMinTokens = [] {
+        char const* env = std::getenv("EDGELLM_HYBRID_DIVERGENCE_CHECKPOINT");
+        return env != nullptr ? std::max(0, std::atoi(env)) : 0;
+    }();
+    if (divergenceMinTokens > 0 && batchSize == 1 && !seated && !context.visualEmbeddings.has_value()
+        && !context.audioEmbeddings.has_value())
+    {
+        int32_t const reuse = managedKVCacheRequest.reuseTokenLength(0);
+        int32_t const input = math::cast<int32_t>(context.rawBatchedInputIds[0].size());
+        int32_t const sharedPrefix = managedKVCacheRequest.hybridSharedPrefixLength(0);
+        int32_t const stableEnd = input - std::max(context.contextCacheReplayTailLength, 0);
+        if (sharedPrefix >= reuse + divergenceMinTokens && sharedPrefix < stableEnd)
+        {
+            LOG_DEBUG("Hybrid+spec prefill: divergence checkpoint at %d (reuse %d, input %d)", sharedPrefix, reuse, input);
+            replayTailLength = input - sharedPrefix;
+        }
     }
 
     // Per-slot reuse plan.
