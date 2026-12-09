@@ -186,9 +186,11 @@ private:
     nvinfer1::ICudaEngine const& mEngine;
 };
 
-//! Set the address of every registry tensor on @p ctx, and the shape of every registry input.
-bool bindRegistry(TensorRegistry const& registry, nvinfer1::IExecutionContext* ctx, TensorMap const& tensorMap,
-    InferenceDims const& inferenceDims)
+//! Bind every registry tensor through @p bind(name, address, inputShape) (inputShape null for outputs): the address of
+//! each tensor, and the resolved shape of each registry input. The caller decides what actually reaches TensorRT.
+template <typename BindFn>
+bool bindRegistry(
+    TensorRegistry const& registry, TensorMap const& tensorMap, InferenceDims const& inferenceDims, BindFn const& bind)
 {
     bool success = true;
     for (auto const& spec : registry.allExpandedSpecs())
@@ -200,12 +202,6 @@ bool bindRegistry(TensorRegistry const& registry, nvinfer1::IExecutionContext* c
             success = false;
             continue;
         }
-        if (!ctx->setTensorAddress(spec.name.c_str(), tensor->rawPointer()))
-        {
-            LOG_ERROR("setTensorAddress failed for '%s'", spec.name.c_str());
-            success = false;
-            continue;
-        }
         if (spec.io == TensorIO::kInput)
         {
             // Resolve the input shape from symbolic dimensions. This is necessary
@@ -213,11 +209,14 @@ bool bindRegistry(TensorRegistry const& registry, nvinfer1::IExecutionContext* c
             // but need their input shape set to activeBatchSize for TRT execution.
             // Tensors with all-fixed shapes are returned as-is.
             nvinfer1::Dims const dims = toTrtDims(registry.resolveShape(spec.shape, inferenceDims));
-            if (!ctx->setInputShape(spec.name.c_str(), dims))
+            if (!bind(spec.name.c_str(), tensor->rawPointer(), &dims))
             {
-                LOG_ERROR("setInputShape failed for '%s'", spec.name.c_str());
                 success = false;
             }
+        }
+        else if (!bind(spec.name.c_str(), tensor->rawPointer(), nullptr))
+        {
+            success = false;
         }
     }
     return success;
@@ -334,6 +333,28 @@ private:
 
     //! Build a full snapshot of the current binding state.
     BindingSnapshot snapshotBindings() const;
+
+    //! What this executor last set on one context for one I/O tensor (TensorRT keeps bindings across steps and
+    //! profile switches), so an unchanged binding needs no TensorRT call and the graph key is built from this record.
+    struct BoundTensor
+    {
+        uintptr_t address{0};
+        nvinfer1::Dims shape{};
+        Coords coords;
+        bool valid{false};
+    };
+    std::vector<BoundTensor> mBoundMain;      //!< indexed like the engine's I/O tensors, for mContext
+    std::vector<BoundTensor> mBoundDedicated; //!< the same for mDedicatedContext
+    std::unordered_map<std::string, int32_t> mIOIndex;
+
+    std::vector<BoundTensor>& boundFor(nvinfer1::IExecutionContext const* context) noexcept
+    {
+        return context == mDedicatedContext.get() ? mBoundDedicated : mBoundMain;
+    }
+    void ensureBindingIndex();
+    //! Set the address and (for inputs) the shape of one binding on @p context, calling TensorRT only for what changed.
+    bool bindTensor(
+        nvinfer1::IExecutionContext* context, char const* name, void* address, nvinfer1::Dims const* inputShape);
 };
 
 TrtEngineExecutor::TrtEngineExecutor(std::filesystem::path const& enginePath, TensorRegistry registry,
@@ -494,17 +515,29 @@ bool TrtEngineExecutor::prepare(
         && !runsOnContextChunkContext(profileIndex, dims, mDedicatedProfileIndex, mRouteContextChunks))
     {
         context = mContext.get();
-        if (mCurrentProfileIndex != profileIndex && !context->setOptimizationProfileAsync(profileIndex, stream))
+        ensureBindingIndex();
+        if (mCurrentProfileIndex != profileIndex)
         {
-            LOG_ERROR("failed to set optimization profile %d", profileIndex);
-            return false;
+            if (!context->setOptimizationProfileAsync(profileIndex, stream))
+            {
+                LOG_ERROR("failed to set optimization profile %d", profileIndex);
+                return false;
+            }
+            // Rebind everything after a profile switch rather than rely on TensorRT's binding persistence.
+            for (auto& bound : mBoundMain)
+            {
+                bound.valid = false;
+            }
         }
         mCurrentProfileIndex = profileIndex;
     }
+    ensureBindingIndex();
     mActiveContext = context;
     mActiveProfileIndex = profileIndex;
 
-    if (!bindRegistry(mRegistry, context, map, dims))
+    auto const bind = [this, context](char const* name, void* address, nvinfer1::Dims const* inputShape)
+    { return bindTensor(context, name, address, inputShape); };
+    if (!bindRegistry(mRegistry, map, dims, bind))
     {
         LOG_ERROR("binding the registry tensors failed for profile %d", profileIndex);
         return false;
@@ -540,21 +573,82 @@ bool TrtEngineExecutor::prepare(
                 name);
             return false;
         }
-        if (!context->setTensorAddress(name, tensor->rawPointer()))
+        bool const isInputTensor = mEngine->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT;
+        nvinfer1::Dims const shape = isInputTensor ? toTrtDims(*tensor) : nvinfer1::Dims{};
+        if (!bindTensor(context, name, tensor->rawPointer(), isInputTensor ? &shape : nullptr))
         {
-            LOG_ERROR("setTensorAddress failed for binding '%s'", name);
             return false;
-        }
-        if (mEngine->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
-        {
-            if (!context->setInputShape(name, toTrtDims(*tensor)))
-            {
-                LOG_ERROR("setInputShape failed for binding '%s'", name);
-                return false;
-            }
         }
     }
 
+    return true;
+}
+
+void TrtEngineExecutor::ensureBindingIndex()
+{
+    if (!mIOIndex.empty())
+    {
+        return;
+    }
+    int32_t const numIO = mEngine->getNbIOTensors();
+    mBoundMain.assign(static_cast<size_t>(numIO), BoundTensor{});
+    mBoundDedicated.assign(static_cast<size_t>(numIO), BoundTensor{});
+    for (int32_t i = 0; i < numIO; ++i)
+    {
+        mIOIndex.emplace(mEngine->getIOTensorName(i), i);
+    }
+}
+
+bool TrtEngineExecutor::bindTensor(
+    nvinfer1::IExecutionContext* context, char const* name, void* address, nvinfer1::Dims const* inputShape)
+{
+    // EDGELLM_EXEC_REBIND_ALL=1 sets every binding on every step, as before the skip (A/B and debugging).
+    static bool const kRebindAll = std::getenv("EDGELLM_EXEC_REBIND_ALL") != nullptr;
+    auto const it = mIOIndex.find(name);
+    auto& boundVector = boundFor(context);
+    BoundTensor* bound = it != mIOIndex.end() ? &boundVector[static_cast<size_t>(it->second)] : nullptr;
+    if (kRebindAll && bound != nullptr)
+    {
+        bound->valid = false;
+    }
+    uintptr_t const addr = reinterpret_cast<uintptr_t>(address);
+    if (bound == nullptr || !bound->valid || bound->address != addr)
+    {
+        if (!context->setTensorAddress(name, address))
+        {
+            LOG_ERROR("setTensorAddress failed for binding '%s'", name);
+            if (bound != nullptr)
+            {
+                bound->valid = false;
+            }
+            return false;
+        }
+    }
+    bool shapeChanged = false;
+    if (inputShape != nullptr)
+    {
+        shapeChanged = bound == nullptr || !bound->valid || bound->shape.nbDims != inputShape->nbDims
+            || !std::equal(inputShape->d, inputShape->d + inputShape->nbDims, bound->shape.d);
+        if (shapeChanged && !context->setInputShape(name, *inputShape))
+        {
+            LOG_ERROR("setInputShape failed for binding '%s'", name);
+            if (bound != nullptr)
+            {
+                bound->valid = false;
+            }
+            return false;
+        }
+    }
+    if (bound != nullptr)
+    {
+        bound->address = addr;
+        if (inputShape != nullptr && shapeChanged)
+        {
+            bound->shape = *inputShape;
+            bound->coords = toCoords(*inputShape);
+        }
+        bound->valid = true;
+    }
     return true;
 }
 
@@ -728,14 +822,14 @@ size_t TrtEngineExecutor::graphKey(BindingSnapshot const& snapshot) const
 
 EngineExecutor::BindingSnapshot TrtEngineExecutor::snapshotBindings() const
 {
+    // From what prepare() bound, without querying TensorRT: every address and the input shapes. Output shapes follow
+    // from the input shapes and the profile (the profile and the context are part of the graph key).
     BindingSnapshot snap;
-    int32_t const numIO = mEngine->getNbIOTensors();
-    snap.bindings.reserve(numIO);
-    for (int32_t i = 0; i < numIO; ++i)
+    auto const& bound = mActiveContext == mDedicatedContext.get() ? mBoundDedicated : mBoundMain;
+    snap.bindings.reserve(bound.size());
+    for (auto const& entry : bound)
     {
-        char const* name = mEngine->getIOTensorName(i);
-        auto const addr = reinterpret_cast<uintptr_t>(mActiveContext->getTensorAddress(name));
-        snap.bindings.emplace_back(addr, toCoords(mActiveContext->getTensorShape(name)));
+        snap.bindings.emplace_back(entry.valid ? entry.address : uintptr_t{0}, entry.coords);
     }
     return snap;
 }
