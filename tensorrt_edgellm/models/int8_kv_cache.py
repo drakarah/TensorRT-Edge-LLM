@@ -2,7 +2,7 @@
 """INT8 KV-cache scales for export (``EDGELLM_INT8_KV_SCALES``).
 
 The INT8 KV cache stores K and V as symmetric int8 with one dequant scale (quant -> orig) per
-layer for K and one for V, measured offline (tools/calibrate_int8_kv.py in slim-gemma4-orin):
+layer for K and one for V, measured offline with a calibration script (not part of this repository):
 ``scale = amax / 127``. The JSON file holds ``{"k_scale": [...], "v_scale": [...]}`` indexed by
 absolute decoder-layer index. Setting the environment variable to that file's path switches the
 export to an INT8 KV cache.
