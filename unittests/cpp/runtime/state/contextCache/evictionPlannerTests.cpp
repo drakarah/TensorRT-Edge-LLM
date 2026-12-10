@@ -163,6 +163,46 @@ TEST(ContextCacheEvictionPlannerTests, TreePlanFallsBackToRecordsForNonBase)
     EXPECT_EQ(plan.recordVictims[0], inserted.id);
 }
 
+TEST(ContextCacheEvictionPlannerTests, BaseDeficitBelowTheFreeCountStillNeedsRecordsThatReleasePages)
+{
+    // Five base pages, two held by two records (the older owns only the first page, the newer both): three pages are
+    // free and the demand is four, so the deficit is one. Evicting the older record releases nothing (the newer one
+    // still owns the page), so the plan must take both; counting the free pages against the deficit again made the
+    // first victim look sufficient and the allocation then failed after a "feasible" plan.
+    ResourcePools pools(ResourceDemand{5, 0, 0, 0});
+    auto resources = allocateResources(pools, ResourceDemand{2, 0, 0, 0});
+
+    BlockTree tree;
+    CacheRecordStore records(2);
+    tree.insertPath({kHASH_A, kHASH_B}, {resources[0].index, resources[1].index});
+    for (int i = 0; i < 2; ++i)
+    {
+        pools.addCacheRef(resources[i]);
+        tree.addCacheRef(resources[i].index);
+    }
+    tree.addCacheRef(resources[0].index); // the page of the shared prefix is owned by both records
+    releaseActiveRefs(pools, resources);
+
+    CacheRecord older;
+    older.basePagePath = {resources[0].index};
+    older.logicalBlockHashes = {kHASH_A};
+    older.key = CacheRecordKey{kHASH_A, 1};
+    auto const olderInserted = records.insert(std::move(older));
+    CacheRecord newer;
+    newer.basePagePath = {resources[0].index, resources[1].index};
+    newer.logicalBlockHashes = {kHASH_A, kHASH_B};
+    newer.key = CacheRecordKey{kHASH_B, 2};
+    auto const newerInserted = records.insert(std::move(newer));
+    ASSERT_NE(olderInserted.id, newerInserted.id);
+
+    // The leaf page is excluded (the active request holds it), so only records can release pages.
+    TreeEvictionPlan const plan = EvictionPlanner::planWithTree(
+        ResourceDemand{4, 0, 0, 0}, pools, tree, records, {resources[1].index});
+
+    EXPECT_TRUE(plan.feasible);
+    EXPECT_EQ(plan.recordVictims.size(), 2U);
+}
+
 TEST(ContextCacheEvictionPlannerTests, TreePlanInfeasibleWhenNotEnoughLeaves)
 {
     // 2 base pages, all cached, but all have active refs.

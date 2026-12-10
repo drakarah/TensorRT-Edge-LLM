@@ -903,9 +903,23 @@ AcquireResult ContextCacheManager::acquire(ReusePlan plan)
     std::vector<ResourceId> allocated(resourceDemandCount(plan.demand));
     // Every host allocation has completed. A feasible plan makes the remaining eviction/allocation sequence a
     // deterministic metadata commit; allocateInto() performs no dynamic allocation.
+    int32_t const freeBeforeEviction = mPools.freeCount(ResourceType::kBaseKvPage);
+    size_t const recordsBeforeEviction = mRecords.lruToMru().size();
     applyTreeEviction(eviction, excludePages, protectedRecord);
-    ELLM_CHECK(
-        mPools.allocateInto(plan.demand, allocated), "Context cache allocation failed after a feasible eviction plan");
+    bool const allocatedOk = mPools.allocateInto(plan.demand, allocated);
+    if (!allocatedOk)
+    {
+        LOG_ERROR(
+            "Context cache allocation failed after a feasible eviction plan: base pages demand %d free %d high water %d; "
+            "snapshots demand %d free %d; base free before eviction %d, records before %zu after %zu, victims %zu, tree-leaf pages %d, "
+            "planned base reclaim %d, excluded pages %zu",
+            plan.demand.baseKvPages, mPools.freeCount(ResourceType::kBaseKvPage),
+            mPools.highWater(ResourceType::kBaseKvPage), plan.demand.recurrentSnapshotSlots,
+            mPools.freeCount(ResourceType::kRecurrentSnapshot), freeBeforeEviction, recordsBeforeEviction,
+            mRecords.lruToMru().size(), eviction.recordVictims.size(), eviction.basePagesToEvict,
+            eviction.nonBaseReclaimed.get(ResourceType::kBaseKvPage), excludePages.size());
+    }
+    ELLM_CHECK(allocatedOk, "Context cache allocation failed after a feasible eviction plan");
     for (ResourceId const& resource : allocated)
     {
         lease.mActiveResources.push_back(resource);

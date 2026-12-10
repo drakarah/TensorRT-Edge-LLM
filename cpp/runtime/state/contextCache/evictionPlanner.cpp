@@ -123,8 +123,13 @@ TreeEvictionPlan EvictionPlanner::planWithTree(ResourceDemand const& demand, Res
         bool satisfied = true;
         for (ResourceType const type : kRESOURCE_TYPES)
         {
+            // The base-page requirement left for record eviction is the deficit after the free pages and the tree
+            // leaves (recordDemand), so the free pages must not be counted against it a second time: a deficit smaller
+            // than the free count was met by the first victim whatever it freed (a record sharing every page with a
+            // later one frees none) and the allocation then failed after a "feasible" plan.
+            int64_t const reclaimed = static_cast<int64_t>(result.nonBaseReclaimed.get(type));
             int64_t const available
-                = static_cast<int64_t>(pools.freeCount(type)) + static_cast<int64_t>(result.nonBaseReclaimed.get(type));
+                = type == ResourceType::kBaseKvPage ? reclaimed : static_cast<int64_t>(pools.freeCount(type)) + reclaimed;
             int64_t const required = (type == ResourceType::kBaseKvPage) ? static_cast<int64_t>(recordDemand.get(type))
                                                                          : static_cast<int64_t>(demand.get(type));
             if (available < required)
