@@ -4923,7 +4923,11 @@ bool LLMRankRuntime::runHybridSpecPrefill(DecodingInferenceContext& context, Dec
         int32_t const input = math::cast<int32_t>(context.rawBatchedInputIds[0].size());
         int32_t const sharedPrefix = managedKVCacheRequest.hybridSharedPrefixLength(0);
         int32_t const stableEnd = input - std::max(context.contextCacheReplayTailLength, 0);
-        if (sharedPrefix >= reuse + divergenceMinTokens && sharedPrefix < stableEnd)
+        // The tail after the shared prefix is replayed in ONE pass, so it must fit the engine input; a longer tail
+        // (a question far longer than one pass) takes the normal chunked path without the extra checkpoint.
+        int32_t const divergenceTail = input - sharedPrefix;
+        if (sharedPrefix >= reuse + divergenceMinTokens && sharedPrefix < stableEnd
+            && divergenceTail <= mDeployment.base.maxSupportedInputLength)
         {
             LOG_DEBUG("Hybrid+spec prefill: divergence checkpoint at %d (reuse %d, input %d)", sharedPrefix, reuse, input);
             replayTailLength = input - sharedPrefix;
