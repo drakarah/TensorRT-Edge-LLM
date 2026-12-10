@@ -1521,6 +1521,17 @@ class LLM:
             and not resolve_cache_generated_tokens(params, prefill_state_only)
             and self.has_draft_model and apply_chat_template
             and add_generation_prompt)
+        # A plain hybrid model (no draft) publishes only at the end of a prompt and of a generation, and an endpoint at
+        # the exact end of a prompt cannot be restored: EDGELLM_HYBRID_PLAIN_TAIL_CHECKPOINT=1 also derives the replay
+        # tail there, so the prefill splits before the volatile generation-prompt tail and publishes the checkpoint at
+        # the stable boundary (a repeated or continued prompt then restores it).
+        if (not derive_replay_tail and cache_config is not None
+                and cache_config.enabled and getattr(self, "_hybrid_base", False)
+                and not self.has_draft_model and apply_chat_template
+                and add_generation_prompt
+                and os.environ.get("EDGELLM_HYBRID_PLAIN_TAIL_CHECKPOINT",
+                                   "0") not in ("", "0")):
+            derive_replay_tail = True
         replay_tail_length = -1 if derive_replay_tail else 0
         cpp_messages, image_buffers = self._prepare_messages_for_runtime(
             messages, apply_chat_template)

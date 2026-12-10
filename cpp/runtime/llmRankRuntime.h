@@ -885,7 +885,8 @@ private:
     //! Fork: whether @p prompt (one sequence) may be prefilled in passes of at most maxSupportedInputLength.
     bool canChunkPrompt(std::vector<int32_t> const& prompt, DecodingStrategy const& strategy) const noexcept;
     //! Fork: prefill context.tokenIds[0] in passes of at most maxSupportedInputLength tokens; only the last samples.
-    bool runChunkedBaseModelPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy);
+    bool runChunkedBaseModelPrefill(
+        DecodingInferenceContext& context, DecodingStrategy& strategy, bool sampleLastPass = true);
 
     //! Admission-scoped MRope staging ([1, maxKVCacheCapacity, rotaryDim]): the admission
     //! preprocess writes here until the batch-one execution copies it to active-row scratch.
@@ -900,6 +901,8 @@ private:
     //! futureDependencyTokens > 0.
     rt::Tensor mBoundaryFoldScratch;
     bool mHybridSpecContextReuseDeployment{};
+    //! A hybrid (gated-delta-net) base without speculation under context reuse: checkpoints at the stable prompt boundary.
+    bool mHybridPlainContextReuseDeployment{};
     //! How many future-dependency tokens the speculative mode requires at the checkpoint boundary. MTP and EAGLE use 1
     //! (the successor token drives the draft slot); DFlash/JetSpec/DSpark use 0 (no boundary fold needed).
     int32_t mSpecFutureDependencyTokens{0};
@@ -1013,6 +1016,8 @@ private:
     //! With @p seatedRow, the batch is the batch-one projection of a sequence seated at that row of a running batch
     //! (prefillSlotInPlace): its draft prefill seats it (DecodingStrategy::seatRow), and the cache knows it by that
     //! row.
+    bool runHybridPlainPrefill(
+        DecodingInferenceContext& context, DecodingStrategy& strategy, ManagedKVCacheRequest& managedKVCacheRequest);
     bool runHybridSpecPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy,
         ManagedKVCacheRequest& managedKVCacheRequest, int32_t seatedRow = -1);
     //! Tokens of @p inputIds after its last media placeholder: where a Hybrid+spec media prompt's checkpoint stops.

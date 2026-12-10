@@ -415,6 +415,12 @@ PageId ContextCacheRequest::replaceSwaPage(int32_t slot, PageId page)
     return mCoordinator.replaceSwaPage(mRequest, slot, page);
 }
 
+bool ContextCacheRequest::publishHybridEndpoint(int32_t slot, int32_t residentStateLength)
+{
+    return contextCacheOperationSucceeded(
+        mCoordinator.publishHybridEndpoint(mRequest, slot, residentStateLength), "Hybrid endpoint publication");
+}
+
 bool ContextCacheRequest::publishHybridSpecEndpoint(
     int32_t slot, int32_t residentStateLength, Tensor const& baseHiddenStates, int32_t boundaryHiddenRow)
 {

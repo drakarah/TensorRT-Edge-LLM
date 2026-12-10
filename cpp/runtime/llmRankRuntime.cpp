@@ -159,6 +159,17 @@ size_t kvTrimProtectedRecords()
     return static_cast<size_t>(rt::kvEnvInteger("EDGELLM_KV_TRIM_PROTECT_RECORDS", 2, 0));
 }
 
+//! EDGELLM_HYBRID_DIVERGENCE_CHECKPOINT=<min tokens>: split a hybrid prefill at the prefix shared with a recent request when it is
+//! at least this much longer than the checkpoint restored from (0 or unset: off).
+int32_t hybridDivergenceMinTokens()
+{
+    static int32_t const value = [] {
+        char const* env = std::getenv("EDGELLM_HYBRID_DIVERGENCE_CHECKPOINT");
+        return env != nullptr ? std::max(0, std::atoi(env)) : 0;
+    }();
+    return value;
+}
+
 } // namespace
 
 namespace rt
@@ -764,6 +775,8 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, DeploymentOpti
 
         mHybridSpecContextReuseDeployment
             = contextCacheDeploymentProfile->isHybrid() && contextCacheDeploymentProfile->isSpeculative();
+        mHybridPlainContextReuseDeployment
+            = contextCacheDeploymentProfile->isHybrid() && !contextCacheDeploymentProfile->isSpeculative();
         if (mHybridSpecContextReuseDeployment)
         {
             mSpecFutureDependencyTokens = contextCacheDeploymentProfile->specReuseContract->futureDependencyTokens;
@@ -3282,7 +3295,8 @@ bool LLMRankRuntime::canChunkPrefill(
         && canChunkPrompt(context.rawBatchedInputIds[0], strategy);
 }
 
-bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy)
+bool LLMRankRuntime::runChunkedBaseModelPrefill(
+    DecodingInferenceContext& context, DecodingStrategy& strategy, bool sampleLastPass)
 {
     std::vector<int32_t> const completeSuffix = context.tokenIds[0];
     int32_t const suffixLength = context.effectivePrefillLengths[0];
@@ -3318,7 +3332,7 @@ bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& contex
         bool const lastPass = begin + length == suffixLength;
         context.tokenIds[0].assign(completeSuffix.begin() + begin, completeSuffix.begin() + begin + length);
         context.effectivePrefillLengths[0] = length;
-        if (!runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/lastPass))
+        if (!runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/lastPass && sampleLastPass))
         {
             return false;
         }
@@ -3994,6 +4008,15 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
         LOG_DEBUG("hybridSpecMediaReuse: mediaTailLength=%d inputLen=%zu imageTokenId=%d mediaTokenIds.size=%zu",
             mediaTailLength, context.rawBatchedInputIds[0].size(), mDeployment.base.imageTokenId, mediaTokens.size());
         prefillStatus = runHybridSpecPrefill(context, decodingStrategy, *managedRequest);
+    }
+    else if (mHybridPlainContextReuseDeployment && requestCacheEnabled && textOnly && context.activeBatchSize == 1
+        && !decodingStrategy.isSpeculative()
+        && (request.contextCacheReplayTailLength > 0 || hybridDivergenceMinTokens() > 0))
+    {
+        // A plain hybrid checkpoint at the end of the prompt cannot be restored (nothing would be left to prefill), so the
+        // prefill splits before the volatile tail (or at the prefix shared with a recent request) and publishes there.
+        context.contextCacheReplayTailLength = request.contextCacheReplayTailLength;
+        prefillStatus = runHybridPlainPrefill(context, decodingStrategy, *managedRequest);
     }
     else if (context.effectivePrefillLengths[0] > mDeployment.base.maxSupportedInputLength
         && canChunkPrefill(context, decodingStrategy))
@@ -4878,6 +4901,80 @@ int32_t LLMRankRuntime::mediaReplayTailLength(std::vector<int32_t> const& inputI
         }
     }
     return tailLength;
+}
+
+bool LLMRankRuntime::runHybridPlainPrefill(
+    DecodingInferenceContext& context, DecodingStrategy& strategy, ManagedKVCacheRequest& managedKVCacheRequest)
+{
+    int32_t const reuseLength = managedKVCacheRequest.reuseTokenLength(0);
+    int32_t const inputLength = math::cast<int32_t>(context.rawBatchedInputIds[0].size());
+    int32_t const suffixLenOrig = context.effectivePrefillLengths[0];
+    int32_t const maxPass = mDeployment.base.maxSupportedInputLength;
+
+    // Stable boundary: the prompt without the volatile generation-prompt tail (derived from the chat template; the server asks
+    // for it with EDGELLM_HYBRID_PLAIN_TAIL_CHECKPOINT=1), or the prefix this input shares with a recent request when that is
+    // longer than the checkpoint it restored from (EDGELLM_HYBRID_DIVERGENCE_CHECKPOINT), as on the speculative path.
+    int32_t replayTailLength = std::max(0, context.contextCacheReplayTailLength);
+    int32_t const divergenceMinTokens = hybridDivergenceMinTokens();
+    if (divergenceMinTokens > 0 && !context.visualEmbeddings.has_value() && !context.audioEmbeddings.has_value())
+    {
+        int32_t const sharedPrefix = managedKVCacheRequest.hybridSharedPrefixLength(0);
+        int32_t const stableEnd = inputLength - replayTailLength;
+        // The tail after the shared prefix is replayed in one pass, so it must fit the engine input.
+        if (sharedPrefix >= reuseLength + divergenceMinTokens && sharedPrefix < stableEnd
+            && inputLength - sharedPrefix <= maxPass)
+        {
+            LOG_DEBUG("Hybrid prefill: divergence checkpoint at %d (reuse %d, input %d)", sharedPrefix, reuseLength, inputLength);
+            replayTailLength = inputLength - sharedPrefix;
+        }
+    }
+    auto const wholePrefill = [&]() -> bool {
+        if (context.effectivePrefillLengths[0] > maxPass && canChunkPrefill(context, strategy))
+        {
+            return runChunkedBaseModelPrefill(context, strategy);
+        }
+        return runBaseModelPrefill(context, &managedKVCacheRequest);
+    };
+    bool const hasVolatileTail = replayTailLength > 0 && suffixLenOrig > replayTailLength;
+    if (!hasVolatileTail || replayTailLength > maxPass)
+    {
+        return wholePrefill();
+    }
+
+    std::vector<int32_t> const completeSuffix = context.tokenIds[0];
+    int32_t const predecessorLength = inputLength - replayTailLength;
+    int32_t const predecessorChunkLength = suffixLenOrig - replayTailLength;
+    auto const replayBegin = completeSuffix.end() - replayTailLength;
+
+    // Chunk 1: the stable predecessor [reuseLength, predecessorLength), no sampling (in passes when it exceeds the engine
+    // input), then publish the checkpoint of the resident state.
+    context.tokenIds[0].assign(completeSuffix.begin(), replayBegin);
+    context.effectivePrefillLengths[0] = predecessorChunkLength;
+    bool const chunk1Ok = predecessorChunkLength > maxPass && canChunkPrefill(context, strategy)
+        ? runChunkedBaseModelPrefill(context, strategy, /*sampleLastPass=*/false)
+        : runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/false);
+    if (!chunk1Ok)
+    {
+        return false;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(context.stream));
+    if (!managedKVCacheRequest.publishHybridEndpoint(0, predecessorLength))
+    {
+        return false;
+    }
+
+    // Chunk 2: replay the tail with sampling; the managed request enqueues the end-of-prompt capture as on a single pass.
+    context.tokenIds[0].assign(replayBegin, completeSuffix.end());
+    context.effectivePrefillLengths[0] = replayTailLength;
+    if (!runBaseModelPrefill(context, &managedKVCacheRequest, /*sampleOutput=*/true))
+    {
+        return false;
+    }
+    int32_t const sampledToken = context.tokenIds[0].back();
+    context.tokenIds[0] = completeSuffix;
+    context.tokenIds[0].push_back(sampledToken);
+    context.effectivePrefillLengths[0] = suffixLenOrig;
+    return true;
 }
 
 bool LLMRankRuntime::runHybridSpecPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy,

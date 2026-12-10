@@ -63,6 +63,7 @@ public:
 
     bool publishHybridSpecEndpoint(
         int32_t slot, int32_t residentStateLength, Tensor const& baseHiddenStates, int32_t boundaryHiddenRow);
+    bool publishHybridEndpoint(int32_t slot, int32_t residentStateLength);
     bool restoreHybridSpecBoundaryHidden(int32_t slot, Tensor& baseHiddenStates, int32_t destinationRow);
 
     bool preparePrefill();

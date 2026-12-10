@@ -347,6 +347,36 @@ TEST_F(ContextCacheHybridCoordinatorTests, PrefillCheckpointRestoresRecurrentAnd
     EXPECT_EQ(mCoordinator->finish(consumer.request), ContextCacheCoordinatorStatus::kOk);
 }
 
+TEST_F(ContextCacheHybridCoordinatorTests, MidPrefillCheckpointAtTheStableBoundaryRestoresForTheSamePrompt)
+{
+    // A plain hybrid prompt whose chat template appends a volatile 3-token tail: the checkpoint of the first
+    // kTOKENS_PER_PAGE + 1 tokens is published mid-prefill (nothing can be restored at the exact end of a prompt, which
+    // would leave no token to prefill), then the prefill ends and publishes its own endpoint.
+    constexpr int32_t kStable{kTOKENS_PER_PAGE + 1};
+    constexpr int32_t kInputLength{kStable + 3};
+    auto producer = begin(makeTokens(kInputLength));
+    ASSERT_EQ(mCoordinator->preparePrefill(producer.request), ContextCacheCoordinatorStatus::kOk);
+    PageId const producerPartialPage = mPageTable->hostRow(0)[1];
+    seedRecurrent(0x31, 0x61);
+    seedKvPage(producerPartialPage, 0x21, 0x71);
+    ASSERT_EQ(mCoordinator->publishHybridEndpoint(producer.request, 0, kStable), ContextCacheCoordinatorStatus::kOk);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    ASSERT_EQ(mCoordinator->manager().records().size(), 1U);
+    // The state moves on with the tail; the prefill-end endpoint is published afterwards.
+    seedRecurrent(0x32, 0x62);
+    publishPrefill(producer, kInputLength, 9001);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    ASSERT_EQ(mCoordinator->finish(producer.request), ContextCacheCoordinatorStatus::kOk);
+
+    // The same prompt again restores the stable-boundary checkpoint and prefills only the tail.
+    seedRecurrent(0, 0);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    auto consumer = begin(makeTokens(kInputLength));
+    ASSERT_EQ(consumer.prefillStarts, std::vector<int32_t>{kStable});
+    ASSERT_EQ(mCoordinator->preparePrefill(consumer.request), ContextCacheCoordinatorStatus::kOk);
+    EXPECT_EQ(mCoordinator->finish(consumer.request), ContextCacheCoordinatorStatus::kOk);
+}
+
 TEST_F(ContextCacheHybridCoordinatorTests, LiveAdmissionRestoresAndPublishesOnlyTheJoiningHybridSlot)
 {
     ASSERT_EQ(mCoordinator->shutdown(), ContextCacheCoordinatorStatus::kOk);

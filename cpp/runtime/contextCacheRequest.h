@@ -194,6 +194,8 @@ public:
     //! MTP publication entrypoint; the runtime drives this after the folded draft prefill materialized boundary state.
     bool publishHybridSpecEndpoint(
         int32_t slot, int32_t residentStateLength, Tensor const& baseHiddenStates, int32_t boundaryHiddenRow);
+    //! Publish a plain Hybrid checkpoint of the resident state after `residentStateLength` tokens (stable boundary before a volatile tail).
+    bool publishHybridEndpoint(int32_t slot, int32_t residentStateLength);
     //! Restore the reused checkpoint's saved boundary base-hidden row into baseHiddenStates for the fold micro-forward.
     bool restoreHybridSpecBoundaryHidden(int32_t slot, Tensor& baseHiddenStates, int32_t destinationRow);
 

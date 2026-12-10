@@ -275,6 +275,10 @@ public:
     //! for a blocking request's sequence or one in sequence admission.
     //! It captures the recurrent state, the paired base+draft partial pages, and the successor-dependent boundary
     //! base-hidden row, then commits the exact checkpoint. Skipped for bypass, already-published, or empty prefixes.
+    //! Publish the checkpoint of a plain Hybrid sequence's resident state after `residentStateLength` tokens, during the prefill
+    //! (the stable boundary before a volatile generation-prompt tail). The state must be exactly that of the first tokens.
+    ContextCacheCoordinatorStatus publishHybridEndpoint(RequestHandle& request, int32_t slot, int32_t residentStateLength);
+
     ContextCacheCoordinatorStatus publishHybridSpecEndpoint(RequestHandle& request, int32_t slot,
         int32_t residentStateLength, Tensor const& baseHiddenStates, int32_t boundaryHiddenRow);
     //! Restore the checkpoint's saved boundary base-hidden row into baseHiddenStates[slot, destinationRow, :] for the
