@@ -186,7 +186,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--bench", action="store_true", help="time the INT8 kernel against gather + FP16 kernel")
-    ap.add_argument("--module", default="fmha")
+    ap.add_argument("--module", default="fmha_int8_paged")
     args = ap.parse_args()
     mod = importlib.import_module(args.module)
     # Bit-exactness compares kernels of the same tile (a different Bc reorders the online softmax); the gather

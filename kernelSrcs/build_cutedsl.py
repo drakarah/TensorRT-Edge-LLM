@@ -1299,7 +1299,7 @@ KERNEL_VARIANTS = [
         name="fmha_v2_d256_paged_i8",
         group="fmha",
         supported_sms=[80, 87],
-        script="fmha_v2_cutedsl/fmha.py",
+        script="fmha_v2_cutedsl/fmha_int8_paged.py",
         script_args=[
             "--head_dim", "256",
             "--m_block_size", "128", "--n_block_size", "64", "--num_threads", "256",
@@ -1313,7 +1313,7 @@ KERNEL_VARIANTS = [
         name="fmha_v2_d256_paged_i8qk",
         group="fmha",
         supported_sms=[80, 87],
-        script="fmha_v2_cutedsl/fmha.py",
+        script="fmha_v2_cutedsl/fmha_int8_paged.py",
         script_args=[
             "--head_dim", "256",
             "--m_block_size", "128", "--n_block_size", "64", "--num_threads", "256",

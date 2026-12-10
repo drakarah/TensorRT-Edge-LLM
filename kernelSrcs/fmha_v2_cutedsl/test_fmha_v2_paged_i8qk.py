@@ -98,7 +98,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--bench", action="store_true")
-    ap.add_argument("--module", default="fmha")
+    ap.add_argument("--module", default="fmha_int8_paged")
     args = ap.parse_args()
     mod = importlib.import_module(args.module)
     qk = QKVariant(mod)

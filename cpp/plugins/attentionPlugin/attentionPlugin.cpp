@@ -576,6 +576,57 @@ std::vector<PluginField> AttentionPluginCreator::mPluginAttributes;
 
 REGISTER_TENSORRT_PLUGIN(AttentionPluginCreator);
 
+bool AttentionPlugin::usesNativeInt8PagedPrefill() const noexcept
+{
+#ifdef CUTE_DSL_FMHA_ENABLED
+    return mEnableInt8KVCache == 1 && !packedV4KVCache() && mHeadSize == 256 && mSlidingWindowSize <= 0
+        && !mEnableFp8KVCache && !mUseFMHAV2VisionBlockFMHA && !mEnableContextMaskSelector && !mEnableKVShared
+        && !mSupportsBoundedKVCache && mContextFMHABackend == ContextFMHABackend::kCUTE_DSL_FMHA_V2
+        && CuteDslFMHAV2Runner::canImplementPagedInt8(mHeadSize, mSMVersion, false);
+#else
+    return false;
+#endif
+}
+
+namespace
+{
+//! EDGELLM_FMHA_INT8_PAGED=0 forces the gather + dequantised FP16 path. Only valid on engines built with the dense
+//! K/V workspace (built before the native INT8 paged prefill); it exists for A/B measurements.
+bool int8PagedPrefillEnabled()
+{
+    static bool const enabled = []() {
+        char const* env = std::getenv("EDGELLM_FMHA_INT8_PAGED");
+        return env == nullptr || std::string(env) != "0";
+    }();
+    return enabled;
+}
+} // namespace
+
+bool AttentionPlugin::elidesDenseKVWorkspace() const noexcept
+{
+#ifdef CUTE_DSL_FMHA_ENABLED
+    if (usesNativeInt8PagedPrefill())
+    {
+        return true;
+    }
+    return !quantizedKVCache() && !mEnableContextMaskSelector && !mUseFMHAV2VisionBlockFMHA
+        && !mSupportsBoundedKVCache && !mEnableKVShared && mContextFMHABackend == ContextFMHABackend::kCUTE_DSL_FMHA_V2
+        && mDataType == nvinfer1::DataType::kHALF
+        && CuteDslFMHAV2Runner::canImplementPaged(mNumQHeads, mNumKVHeads, mHeadSize, mSMVersion,
+            fromTrt(mDataType),
+            mSlidingWindowSize > 0 ? CuteDslFMHAV2MaskType::kSLIDING_CAUSAL : CuteDslFMHAV2MaskType::kCAUSAL);
+#else
+    return false;
+#endif
+}
+
+void AttentionPlugin::requireDenseKVWorkspace() const
+{
+    ELLM_CHECK(!int8PagedPrefillEnabled() || !elidesDenseKVWorkspace(),
+        "AttentionPlugin: a dense FP16 K/V gather was reached on a layer whose workspace was sized without it "
+        "(native paged prefill). Rebuild the engine or report this path.");
+}
+
 // FMHA-v2 fallback paths consume separate FP16 K/V tensors, so gather logical pages from the pool into workspace.
 // The gather follows the page table and dequantizes FP8 pools.
 std::pair<rt::Tensor, rt::Tensor> AttentionPlugin::splitPagedKV(rt::Tensor const& poolTensor, int32_t const* pageTable,
@@ -1721,7 +1772,8 @@ size_t AttentionPlugin::getWorkspaceSize(DynamicPluginTensorDesc const* inputs, 
         // Blackwell paged FMHA reads the pool directly; only FMHA-v2 prefill, including the vision-block and FP8
         // shared-KV routes, gathers dense K/V.
         bool const reserveDenseKV
-            = !blackwellFMHA || mUseFMHAV2VisionBlockFMHA || (mEnableKVShared != 0 && mEnableFp8KVCache != 0);
+            = (!blackwellFMHA || mUseFMHAV2VisionBlockFMHA || (mEnableKVShared != 0 && mEnableFp8KVCache != 0))
+            && (!int8PagedPrefillEnabled() || !elidesDenseKVWorkspace());
         workspaceSize = getAttentionWorkspaceSize(maxBatchSize, maxSeqLen, maxKVCacheCapacity, mNumQHeads, mNumKVHeads,
             mHeadSize, blackwellFMHA, mEnableFp8KVCache,
             mEnableVisionBlockAttention != 0 || mEnableContextMaskSelector != 0, ctmWorkspaceElems, reserveDenseKV);
@@ -2312,6 +2364,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                     "Hkv=%d, window=%d)",
                     mHeadSize, runtimeBatchSize, runtimeSeqLen, mNumQHeads, mNumKVHeads, mSlidingWindowSize);
 
+                requireDenseKVWorkspace();
                 auto [kSplit, vSplit]
                     = splitPagedKV(kvCacheTensor, pageTable, kvCacheEndIdxsTensor.dataPointer<int32_t>(),
                         maxPagesPerSeq, alignedWorkspacePtr, runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize,
@@ -2570,6 +2623,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                     // FP8 donor pages are dequantized into split FP16 K/V before FMHA-v2. The padding kernel uses
                     // the same split contract for either pool dtype.
                     int32_t const splitSeqLen = splitLenForFallback();
+                    requireDenseKVWorkspace();
                     auto [kSplit, vSplit] = splitPagedKV(kvCacheTensor, pageTable,
                         kvCacheEndIdxsTensor.dataPointer<int32_t>(), maxPagesPerSeq, alignedWorkspacePtr,
                         runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize, splitSeqLen, kScale, vScale, stream,
@@ -2776,7 +2830,36 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                         rt::OptionalInputTensor{cuQSeqLensTensor}, true /* writeKVCache */, enableRopePdl,
                         true /* tokenAlignedRope */);
 
+                    if (int8PagedPrefillEnabled() && usesNativeInt8PagedPrefill() && !usePaddingContextMask
+                        && slidingWindow == INT_MAX)
+                    {
+                        // The pool stays INT8: no dense FP16 K/V copy exists (see usesNativeInt8PagedPrefill()).
+                        LOG_DEBUG(
+                            "AttentionPlugin: own-KV chunked prefill via native paged INT8 FMHA-v2 "
+                            "(B=%d, Sq=%d, capacity=%d, Hq=%d, Hkv=%d, D=%d)",
+                            runtimeBatchSize, runtimeSeqLen, kvCacheCapacity, mNumQHeads, mNumKVHeads, mHeadSize);
+                        CuteDslFMHAV2Runner int8Runner(
+                            mNumQHeads, mNumKVHeads, mHeadSize, runtimeBatchSize, runtimeSeqLen, kvCacheCapacity);
+                        // EDGELLM_FMHA_INT8_QK=1: Q.K^T on INT8 MMA (Q quantised per row; K needs no conversion).
+                        bool const ranKernel = CuteDslFMHAV2Runner::int8QKPagedUsable(mHeadSize, mSMVersion, stream)
+                            ? int8Runner.runPagedInt8QK(qInputTensor.dataPointer<half>(), kvCacheTensor.rawPointer(),
+                                pageTable, attentionOutputTensor.dataPointer<half>(),
+                                cuQSeqLensTensor.dataPointer<int32_t>(), cuKVSeqLensTensor.dataPointer<int32_t>(),
+                                2 * numPages, maxPagesPerSeq, rt::kTOKENS_PER_PAGE, stream, mAttentionScale, kScale,
+                                vScale)
+                            : int8Runner.runPagedInt8(qInputTensor.dataPointer<half>(), kvCacheTensor.rawPointer(),
+                                pageTable, attentionOutputTensor.dataPointer<half>(),
+                                cuQSeqLensTensor.dataPointer<int32_t>(), cuKVSeqLensTensor.dataPointer<int32_t>(),
+                                2 * numPages, maxPagesPerSeq, rt::kTOKENS_PER_PAGE, stream, mAttentionScale, kScale,
+                                vScale);
+                        if (!ranKernel)
+                        {
+                            return -1;
+                        }
+                        return 0;
+                    }
                     int32_t const splitSeqLen = splitLenForFallback();
+                    requireDenseKVWorkspace();
                     auto [kSplit, vSplit] = splitPagedKV(kvCacheTensor, pageTable,
                         kvCacheEndIdxsTensor.dataPointer<int32_t>(), maxPagesPerSeq, alignedWorkspacePtr,
                         runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize, splitSeqLen, kScale, vScale, stream,
