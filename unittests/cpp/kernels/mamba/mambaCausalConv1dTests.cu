@@ -137,6 +137,29 @@ TEST(MambaCausalConv1d, Width4)
     runCausalConv1dTest(2, 31, 256, 4);
 }
 
+// The launcher splits long sequences into chunks of at least 16 positions across the grid, each chunk re-reading its
+// (width - 1) left taps; even dim takes the two-channels-per-thread kernel, odd dim the scalar one.
+TEST(MambaCausalConv1d, LongSequenceChunkBoundariesHalf2)
+{
+    runCausalConv1dTest(2, 517, 8192, 4);
+}
+
+TEST(MambaCausalConv1d, LongSequenceWidth3Half2WithContextLengths)
+{
+    std::vector<int32_t> const contextLens{300, 129};
+    runCausalConv1dTest(2, 301, 512, 3, &contextLens);
+}
+
+TEST(MambaCausalConv1d, LongSequenceOddDimTakesTheScalarPath)
+{
+    runCausalConv1dTest(1, 263, 1001, 4);
+}
+
+TEST(MambaCausalConv1d, LongSequenceWidth2Half2)
+{
+    runCausalConv1dTest(3, 97, 2048, 2);
+}
+
 #if defined(CUTE_DSL_CAUSAL_CONV1D_ENABLED)
 
 void runCausalConv1dPackedReference(std::vector<int32_t> const& cuSeqLens, std::vector<int32_t> const& stateIndices,

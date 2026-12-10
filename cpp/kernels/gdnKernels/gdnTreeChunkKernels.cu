@@ -283,15 +283,26 @@ __device__ __forceinline__ void verifyPrepPhases(VerifyPrepSmem const& sm, AttnS
         bool const validRow = residentRow >= 0 && residentRow < statePoolRows;
         float4 const* h0Tile = reinterpret_cast<float4 const*>(
             h0 + (static_cast<int64_t>(validRow ? residentRow : 0) * HV + iHv) * kTILE_K * kTILE_K);
-#pragma unroll 4
-        for (int32_t idx4 = tid; idx4 < kTILE_K * kTILE_K / 4; idx4 += kNUM_THREADS)
+        // All float4 loads of the tile are issued before the first use (16 per thread), then converted and stored as
+        // halves: with the loads interleaved with their conversion each one serialised on its latency (about a quarter
+        // of this kernel's stall samples). Bit-identical.
+        static_assert(kTILE_K * kTILE_K / 4 % kNUM_THREADS == 0, "the h0 tile must split evenly over the threads");
+        constexpr int32_t kVec4PerThread = kTILE_K * kTILE_K / 4 / kNUM_THREADS;
+        float4 buf[kVec4PerThread];
+#pragma unroll
+        for (int32_t i = 0; i < kVec4PerThread; ++i)
         {
-            float4 const f = validRow ? __ldg(h0Tile + idx4) : make_float4(0.f, 0.f, 0.f, 0.f);
+            buf[i] = validRow ? __ldg(h0Tile + tid + i * kNUM_THREADS) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int32_t i = 0; i < kVec4PerThread; ++i)
+        {
+            int32_t const idx4 = tid + i * kNUM_THREADS;
             int32_t const row = idx4 / (kTILE_K / 4);
             int32_t const col = (idx4 % (kTILE_K / 4)) * 4;
             __half2* dst = reinterpret_cast<__half2*>(sH0h + prepWmmaSwizzleK(row) * kPREP_WMMA_SMEM_STRIDE + col);
-            dst[0] = __floats2half2_rn(f.x, f.y);
-            dst[1] = __floats2half2_rn(f.z, f.w);
+            dst[0] = __floats2half2_rn(buf[i].x, buf[i].y);
+            dst[1] = __floats2half2_rn(buf[i].z, buf[i].w);
         }
     }
     __syncthreads();
