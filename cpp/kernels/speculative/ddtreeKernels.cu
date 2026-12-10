@@ -97,7 +97,8 @@ __device__ __forceinline__ void mergeLogSumExp(float& m, float& s, float om, flo
 // draft vocab in a single pass (online logsumexp, float4 loads, guarded top-K
 // insertion, warp-shuffle reduction, parallel tree merge of per-thread lists).
 __global__ void selectDDTreeCandidatesKernel(float const* __restrict__ draftLogits,
-    int32_t const* __restrict__ draftVocabMappingTable, int32_t* __restrict__ candidateTokenIds,
+    int32_t const* __restrict__ draftVocabMappingTable, int32_t const* __restrict__ logitTokenIds,
+    int32_t* __restrict__ candidateTokenIds,
     float* __restrict__ candidateLogProbs, int32_t draftBlockSize, int32_t vocabSize, int32_t candidateTopK,
     int32_t firstCandidateLogitsRow)
 {
@@ -237,8 +238,10 @@ __global__ void selectDDTreeCandidatesKernel(float const* __restrict__ draftLogi
         for (int32_t slot = 0; slot < candidateTopK; ++slot)
         {
             int32_t const tokenId = sTopTokenIds[slot];
-            candidateTokenIds[candidateOffset + slot]
-                = draftVocabMappingTable == nullptr ? tokenId : draftVocabMappingTable[tokenId];
+            // Sparse logits (Gemma 4 assistant): the token id of a column is stored beside its logit.
+            candidateTokenIds[candidateOffset + slot] = logitTokenIds != nullptr
+                ? logitTokenIds[logitsOffset + tokenId]
+                : (draftVocabMappingTable == nullptr ? tokenId : draftVocabMappingTable[tokenId]);
             // A fully masked row (all logits -inf) yields score == lse == -inf;
             // keep the slot at -inf instead of the NaN that (-inf) - (-inf)
             // would produce (NaN would poison downstream score comparisons).
@@ -287,7 +290,8 @@ __global__ void assembleDDTreeKernel(int32_t const* __restrict__ rootTokenIds, i
     int32_t* __restrict__ verifyTokenIds, int32_t* __restrict__ verifyPositionIds,
     int32_t* __restrict__ packedAncestorMask, int32_t* __restrict__ contextLengths,
     int64_t* __restrict__ selectTokenIndices, int32_t depthRows, int32_t stateCount, int32_t verifyTokenCount,
-    int32_t candidateTopK)
+    int32_t candidateTopK, int32_t const* __restrict__ appendChainTokenIds,
+    int32_t const* __restrict__ appendChainLengths, int32_t maxChainLength)
 {
     int32_t const batchIdx = blockIdx.x;
     int32_t const tid = threadIdx.x;
@@ -353,7 +357,54 @@ __global__ void assembleDDTreeKernel(int32_t const* __restrict__ rootTokenIds, i
     __syncthreads();
 
     int32_t const maxProposalDepth = min(depthRows, confMaxDepth);
-    for (int32_t outNodeIdx = 1; outNodeIdx < verifyTokenCount; ++outNodeIdx)
+    // An appended chain (e.g. a suffix-cache draft) reserves its length first; after it is merged from the root,
+    // the second pass lets the drafter fill the slots the merge did not need.
+    int32_t const chainLength = appendChainLengths == nullptr
+        ? 0
+        : max(0, min(appendChainLengths[batchIdx], min(maxChainLength, verifyTokenCount - 1)));
+    for (int32_t pass = 0; pass < (chainLength > 0 ? 2 : 1); ++pass)
+    {
+    if (pass == 1)
+    {
+        if (tid == 0)
+        {
+            int32_t current = 0;
+            for (int32_t chainIdx = 0; chainIdx < chainLength; ++chainIdx)
+            {
+                int32_t const token = appendChainTokenIds[batchIdx * maxChainLength + chainIdx];
+                int32_t next = -1;
+                for (int32_t nodeIdx = 1; nodeIdx < sValidCount; ++nodeIdx)
+                {
+                    if (parentIds[treeOffset + nodeIdx] == current && nodeTokenIds[treeOffset + nodeIdx] == token)
+                    {
+                        next = nodeIdx;
+                        break;
+                    }
+                }
+                if (next < 0)
+                {
+                    if (sValidCount >= verifyTokenCount)
+                    {
+                        break;
+                    }
+                    next = sValidCount;
+                    nodeTokenIds[treeOffset + next] = token;
+                    nodeDepths[treeOffset + next] = nodeDepths[treeOffset + current] + 1;
+                    parentIds[treeOffset + next] = current;
+                    nodeScores[treeOffset + next] = nodeScores[treeOffset + current];
+                    // Chain nodes are not expanded by the drafter: its logits hold for its own chain only.
+                    nextCandidateSlot[next] = candidateTopK;
+                    nodeState[next] = 0;
+                    sValidCount += 1;
+                }
+                current = next;
+            }
+            sStopBuild = 0;
+        }
+        __syncthreads();
+    }
+    int32_t const nodeLimit = pass == 0 ? verifyTokenCount - chainLength : verifyTokenCount;
+    for (int32_t outNodeIdx = sValidCount; outNodeIdx < nodeLimit; ++outNodeIdx)
     {
         if (sStopBuild != 0)
         {
@@ -459,6 +510,7 @@ __global__ void assembleDDTreeKernel(int32_t const* __restrict__ rootTokenIds, i
         }
         __syncthreads();
     }
+    }
 
     int32_t const validCount = sValidCount;
     int32_t const baseLength = baseLengths[batchIdx];
@@ -552,6 +604,17 @@ void ddtreeSelectLogitCandidates(DDTreeLogitCandidateParams const& params)
         "DDTree candidateTopK must be in [1, " + std::to_string(kDDTreeMaxCandidateTopK) + "].");
     check::check(candidateTopK <= extent.vocabSize, "DDTree candidateTopK must not exceed vocabSize.");
 
+    int32_t const* logitTokenIdsPtr{nullptr};
+    if (params.logitTokenIds != nullptr)
+    {
+        rt::Tensor const& logitTokenIds = *params.logitTokenIds;
+        validateGpuTensor(logitTokenIds, "logitTokenIds", trt_edgellm::DataType::kINT32, "INT32");
+        check::check(params.draftVocabMappingTable == nullptr,
+            "logitTokenIds and draftVocabMappingTable are mutually exclusive.");
+        check::check(logitTokenIds.getShape().volume() == draftLogits.getShape().volume(),
+            "logitTokenIds must have the draftLogits layout.");
+        logitTokenIdsPtr = logitTokenIds.dataPointer<int32_t>();
+    }
     int32_t const* draftVocabMappingTablePtr{nullptr};
     if (params.draftVocabMappingTable != nullptr)
     {
@@ -565,7 +628,7 @@ void ddtreeSelectLogitCandidates(DDTreeLogitCandidateParams const& params)
 
     dim3 const candidateGrid(batchSize * (extent.draftBlockSize - 1));
     selectDDTreeCandidatesKernel<<<candidateGrid, kCandidateBlockSize, 0, params.stream>>>(
-        draftLogits.dataPointer<float>(), draftVocabMappingTablePtr, tokenIds.dataPointer<int32_t>(),
+        draftLogits.dataPointer<float>(), draftVocabMappingTablePtr, logitTokenIdsPtr, tokenIds.dataPointer<int32_t>(),
         logProbs.dataPointer<float>(), extent.draftBlockSize, extent.vocabSize, candidateTopK,
         params.firstCandidateLogitsRow);
     CUDA_CHECK(cudaGetLastError());
@@ -659,6 +722,25 @@ void ddtreeAssemble(DDTreeAssembleParams const& params)
             "confidenceSurvivalThreshold must be in [0, 1).");
     }
 
+    int32_t const* appendChainTokenIdsPtr{nullptr};
+    int32_t const* appendChainLengthsPtr{nullptr};
+    int32_t maxChainLength{0};
+    if (params.appendChainLengths != nullptr)
+    {
+        check::check(params.appendChainTokenIds != nullptr,
+            "appendChainTokenIds is required with appendChainLengths.");
+        rt::Tensor const& chainTokens = *params.appendChainTokenIds;
+        rt::Tensor const& chainLengths = *params.appendChainLengths;
+        validateGpuTensor(chainTokens, "appendChainTokenIds", trt_edgellm::DataType::kINT32, "INT32");
+        validateGpuTensor(chainLengths, "appendChainLengths", trt_edgellm::DataType::kINT32, "INT32");
+        check::check(chainTokens.getShape().getNumDims() == 2 && chainTokens.getShape()[0] == batchSize
+                && chainLengths.getShape().getNumDims() == 1 && chainLengths.getShape()[0] == batchSize,
+            "appendChainTokenIds must be [batch, maxChainLength] and appendChainLengths [batch].");
+        appendChainTokenIdsPtr = chainTokens.dataPointer<int32_t>();
+        appendChainLengthsPtr = chainLengths.dataPointer<int32_t>();
+        maxChainLength = static_cast<int32_t>(chainTokens.getShape()[1]);
+    }
+
     float const confSurvivalFloorLog
         = params.confidenceSurvivalThreshold > 0.0F ? logf(params.confidenceSurvivalThreshold) : -INFINITY;
     size_t const sharedBytes = 2 * static_cast<size_t>(verifyTokenCount) * sizeof(int32_t);
@@ -669,7 +751,7 @@ void ddtreeAssemble(DDTreeAssembleParams const& params)
         nodeScores.dataPointer<float>(), validCounts.dataPointer<int32_t>(), verifyTokenIds.dataPointer<int32_t>(),
         verifyPositionIds.dataPointer<int32_t>(), packedAncestorMask.dataPointer<int32_t>(),
         contextLengths.dataPointer<int32_t>(), selectTokenIndices.dataPointer<int64_t>(), depthRows, stateCount,
-        verifyTokenCount, candidateTopK);
+        verifyTokenCount, candidateTopK, appendChainTokenIdsPtr, appendChainLengthsPtr, maxChainLength);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -696,9 +778,11 @@ void ddtreeBuild(DDTreeBuildParams const& params)
         workspace + listBytes, tableShape, rt::DeviceType::kGPU, trt_edgellm::DataType::kFLOAT);
 
     ddtreeSelectLogitCandidates({params.inputs.draftLogits, params.inputs.draftVocabMappingTable,
-        params.firstCandidateLogitsRow, candidateTokenIds, candidateLogProbs, params.stream});
+        params.firstCandidateLogitsRow, candidateTokenIds, candidateLogProbs, params.stream,
+        params.inputs.logitTokenIds});
     ddtreeAssemble({{candidateTokenIds, candidateLogProbs, nullptr}, rootTokenIds, params.inputs.baseLengths,
-        params.inputs.depthConfidence, params.inputs.confidenceSurvivalThreshold, params.outputs, params.stream});
+        params.inputs.depthConfidence, params.inputs.confidenceSurvivalThreshold, params.outputs, params.stream,
+        params.inputs.appendChainTokenIds, params.inputs.appendChainLengths});
 }
 
 } // namespace kernel
