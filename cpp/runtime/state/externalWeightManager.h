@@ -111,6 +111,7 @@ private:
     // resource. Individual tensors below are stable, non-owning views into this
     // storage.
     std::shared_ptr<Tensor> mWeightStorage{};
+    std::shared_ptr<Tensor> mHostWeightStorage{}; //!< pinned-host arena for bindings kept off the device (EDGELLM_HOST_CHECKPOINT_WEIGHTS)
     std::unique_ptr<RefitWeightSet> mRefitWeights{};
     std::vector<Tensor> mWeights{};
     std::vector<Tensor> mPluginResourceTensors{};

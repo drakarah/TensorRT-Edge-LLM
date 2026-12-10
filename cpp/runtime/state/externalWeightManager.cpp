@@ -19,8 +19,10 @@
 
 #include "common/checkMacros.h"
 #include "common/dynamicLibrary.h"
+#include "common/hostMemoryAccounting.h"
 #include "common/logger.h"
 #include "common/safetensorsUtils.h"
+#include "common/stringUtils.h"
 #include "profiling/nvtx_wrapper.h"
 #include "runtime/config/llmEngineConfig.h"
 #include "runtime/exec/engineExecutor.h"
@@ -627,6 +629,15 @@ struct CheckpointSources
     }
 };
 
+//! EDGELLM_HOST_CHECKPOINT_WEIGHTS=<substring>[,<substring>...]: checkpoint bindings whose engine name contains any of the
+//! substrings are materialized into pinned host memory (read over PCIe through UVA) instead of the device weight arena
+//! (a discrete GPU with too little VRAM for every weight; packed NVFP4 and refit bindings stay on the device).
+bool keepBindingOnHost(std::string const& engineName)
+{
+    char const* patterns = std::getenv("EDGELLM_HOST_CHECKPOINT_WEIGHTS");
+    return patterns != nullptr && *patterns != '\0' && format::containsAnySubstring(engineName, patterns);
+}
+
 struct BindingLayout
 {
     Coords shape;
@@ -635,6 +646,7 @@ struct BindingLayout
     bool materialize{true};
     bool refit{false};
     bool prerequisiteForInput{false};
+    bool host{false}; //!< The tensor lives in the pinned-host arena (offset is relative to it).
 };
 
 class CheckpointBindingPlan
@@ -673,9 +685,29 @@ public:
         return storage;
     }
 
-    std::vector<Tensor> makeViews(std::shared_ptr<Tensor> const& arena) const
+    //! The pinned-host arena of the bindings kept off the device (EDGELLM_HOST_CHECKPOINT_WEIGHTS), or null.
+    std::shared_ptr<Tensor> allocateHostStorage() const
     {
-        auto preparedWeights = makePrimaryViews(alignedStorage(arena));
+        if (mHostStorageBytes == 0)
+        {
+            return nullptr;
+        }
+        size_t const alignedBytes = alignWeightBytes(mHostStorageBytes);
+        ELLM_CHECK(alignedBytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
+            "Host weight arena is too large");
+        auto storage = std::make_shared<Tensor>(Coords{static_cast<int64_t>(alignedBytes)}, DeviceType::kCPU,
+            trt_edgellm::DataType::kUINT8, "ExternalWeightManager::hostWeightArena");
+        HostMemoryAccounting::add(HostMemoryCategory::kExpertWeights, static_cast<int64_t>(alignedBytes));
+        LOG_INFO("Checkpoint weights in pinned host memory: %.2f GB (EDGELLM_HOST_CHECKPOINT_WEIGHTS)",
+            alignedBytes / 1e9);
+        return storage;
+    }
+
+    std::vector<Tensor> makeViews(
+        std::shared_ptr<Tensor> const& arena, std::shared_ptr<Tensor> const& hostArena = nullptr) const
+    {
+        auto preparedWeights = makePrimaryViews(
+            alignedStorage(arena), hostArena ? static_cast<uint8_t*>(hostArena->rawPointer()) : nullptr);
         bindInputPrerequisiteAliases(preparedWeights);
         return preparedWeights;
     }
@@ -698,7 +730,7 @@ private:
         return storage;
     }
 
-    std::vector<Tensor> makePrimaryViews(uint8_t* storage) const
+    std::vector<Tensor> makePrimaryViews(uint8_t* storage, uint8_t* hostStorage) const
     {
         auto const& bindings = mBindings;
         std::vector<Tensor> preparedWeights;
@@ -714,7 +746,8 @@ private:
             }
             else
             {
-                preparedWeights.emplace_back(layout.refit ? nullptr : storage + layout.offset, layout.shape,
+                uint8_t* const base = layout.host ? hostStorage : storage;
+                preparedWeights.emplace_back(layout.refit ? nullptr : base + layout.offset, layout.shape,
                     DeviceType::kGPU, layout.dtype, name);
             }
         }
@@ -756,6 +789,8 @@ private:
             layouts[bindingIndex].shape = shape;
             layouts[bindingIndex].dtype = dtype;
             layouts[bindingIndex].refit = binding.value("destination", "input") == "refit";
+            layouts[bindingIndex].host = !layouts[bindingIndex].refit && !isPackedNvfp4Binding(binding)
+                && !binding.contains(kStorageAliasField) && keepBindingOnHost(name);
         }
         mHasPackedNvfp4Weights = std::any_of(bindings.begin(), bindings.end(), [](Json const& binding) {
             return binding.value("destination", "input") != "refit" && !binding.contains(kStorageAliasField)
@@ -777,10 +812,11 @@ private:
             BindingLayout& layout = layouts[bindingIndex];
             size_t const bytes = static_cast<size_t>(layout.shape.volume()) * utils::getTypeSize(layout.dtype);
             ELLM_CHECK(bytes > 0, "Checkpoint binding has an empty tensor: " + binding.value("engine_name", ""));
-            mStorageBytes = alignWeightBytes(mStorageBytes);
-            layout.offset = mStorageBytes;
-            ELLM_CHECK(bytes <= std::numeric_limits<size_t>::max() - mStorageBytes, "Weight arena size overflow");
-            mStorageBytes += bytes;
+            size_t& arenaBytes = layout.host ? mHostStorageBytes : mStorageBytes;
+            arenaBytes = alignWeightBytes(arenaBytes);
+            layout.offset = arenaBytes;
+            ELLM_CHECK(bytes <= std::numeric_limits<size_t>::max() - arenaBytes, "Weight arena size overflow");
+            arenaBytes += bytes;
         }
     }
 
@@ -809,6 +845,7 @@ private:
                 "Checkpoint storage alias shape or dtype differs from target: "
                     + binding["engine_name"].get<std::string>());
             layout.offset = targetLayout.offset;
+            layout.host = targetLayout.host;
             layout.materialize = false;
             size_t const bytes = static_cast<size_t>(layout.shape.volume()) * utils::getTypeSize(layout.dtype);
             ELLM_CHECK(
@@ -842,6 +879,7 @@ private:
 
     Json const& mBindings;
     size_t mStorageBytes{0};
+    size_t mHostStorageBytes{0};
     bool mHasPackedNvfp4Weights{false};
 };
 
@@ -1149,6 +1187,7 @@ ExternalWeightManager& ExternalWeightManager::operator=(ExternalWeightManager&& 
     }
     releasePluginResources();
     mWeightStorage = std::move(other.mWeightStorage);
+    mHostWeightStorage = std::move(other.mHostWeightStorage);
     mRefitWeights = std::move(other.mRefitWeights);
     mWeights = std::move(other.mWeights);
     mPluginResourceTensors = std::move(other.mPluginResourceTensors);
@@ -1238,12 +1277,13 @@ void ExternalWeightManager::loadCheckpointWeights(Json const& config, Json const
     auto phaseStart = Clock::now();
     CheckpointBindingPlan const plan(bindings);
     mWeightStorage = plan.allocateStorage(checkCancelled);
+    mHostWeightStorage = plan.allocateHostStorage();
     stats.weightArenaBytes = mWeightStorage ? static_cast<size_t>(mWeightStorage->getShape().volume()) : 0;
     stats.aliasedWeightBytes = plan.aliasedWeightBytes;
     stats.arenaAllocationTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
 
     phaseStart = Clock::now();
-    auto preparedWeights = plan.makeViews(mWeightStorage);
+    auto preparedWeights = plan.makeViews(mWeightStorage, mHostWeightStorage);
     materializePersistentWeights(bindings, plan, sources, preparedWeights, stream, checkCancelled);
     stats.recordSourceRegistration(sources);
     stats.transformTime = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - phaseStart);
