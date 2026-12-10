@@ -1080,6 +1080,20 @@ TEST_F(RuntimeSessionShortInputContextReuseTest, InputLimitBindsUncachedPrompt)
 {
     using ::testing::_;
 
+    // The refusal belongs to a deployment that cannot chunk: a session now prefills a prompt above the input limit in
+    // passes, also under a context-cache lease (the blocking path's rule); EDGELLM_CHUNKED_PREFILL=0 keeps the limit.
+    struct ChunkedPrefillOff
+    {
+        ChunkedPrefillOff()
+        {
+            setenv("EDGELLM_CHUNKED_PREFILL", "0", 1);
+        }
+        ~ChunkedPrefillOff()
+        {
+            unsetenv("EDGELLM_CHUNKED_PREFILL");
+        }
+    } const chunkedPrefillOff;
+
     constexpr int32_t kPrefix = rt::kTOKENS_PER_PAGE;
     constexpr int32_t kInputLimit = kPrefix + 8;
     constexpr int32_t kKvCapacity = 4 * kPrefix;

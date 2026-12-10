@@ -886,7 +886,8 @@ private:
     bool canChunkPrompt(std::vector<int32_t> const& prompt, DecodingStrategy const& strategy) const noexcept;
     //! Fork: prefill context.tokenIds[0] in passes of at most maxSupportedInputLength tokens; only the last samples.
     bool runChunkedBaseModelPrefill(
-        DecodingInferenceContext& context, DecodingStrategy& strategy, bool sampleLastPass = true);
+        DecodingInferenceContext& context, DecodingStrategy& strategy, bool sampleLastPass = true,
+        ManagedKVCacheRequest* managedLastPass = nullptr, int32_t admissionRow = -1);
 
     //! Admission-scoped MRope staging ([1, maxKVCacheCapacity, rotaryDim]): the admission
     //! preprocess writes here until the batch-one execution copies it to active-row scratch.

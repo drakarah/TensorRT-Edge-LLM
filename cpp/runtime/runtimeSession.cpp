@@ -572,7 +572,7 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     //  - a compact session prefills it in planner chunks of at most S_in tokens across steps (mixed and prefillFirst
     //    alike), unless the sequence is single-cohort or guided (those run a whole-prompt context step), or
     //  - a session without compact execution runs a whole-prompt context step (prefillSlotInPlace), which prefills
-    //    it in passes like the blocking path: no context cache lease, no speculative strategy, no media
+    //    it in passes like the blocking path (a context cache lease included): no speculative strategy, no media
     //    (LLMRankRuntime::canChunkPrompt).
     // A capture reads one pass's rows and keeps the limit, as does a context cache's own refusal (kOverlongPrefill).
     // EDGELLM_CHUNKED_PREFILL=0 restores the refusal everywhere.
@@ -583,8 +583,7 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     bool const chunkedAcrossSteps = mCompact && !exclusive;
     // A compact session's planner caps every context chunk at S_in, so the whole-prompt context step only exists
     // without compact execution (the request engine then runs the pending admission's whole prompt in one step).
-    bool const chunkedInContextStep = !mCompact && !mManagedRequest.has_value()
-        && !batchWide.strategy->isSpeculative()
+    bool const chunkedInContextStep = !mCompact && !batchWide.strategy->isSpeculative()
         && mRuntime.canChunkPrompt(intent.seed.promptTokenIds, *batchWide.strategy);
     bool const chunkable
         = chunkedPrefillEnabled && capture == nullptr && (chunkedAcrossSteps || chunkedInContextStep);

@@ -2306,7 +2306,8 @@ LLMRankRuntime::GenerationSession::AdmissionIntent LLMRankRuntime::GenerationSes
     // coordinator derives it for a blocking request. A media prompt stops at its last media run instead.
     int32_t replayTailLength = std::max(0, request.contextCacheReplayTailLength);
     if (request.contextCacheReplayTailLength < 0 && mManagedRequest != nullptr
-        && mRuntime.mHybridSpecContextReuseDeployment && !hasMedia && policy != ContextCacheLookupPolicy::kBypass)
+        && (mRuntime.mHybridSpecContextReuseDeployment || mRuntime.mHybridPlainContextReuseDeployment) && !hasMedia
+        && policy != ContextCacheLookupPolicy::kBypass)
     {
         replayTailLength = deriveContextCacheReplayTailLength(
             *mRuntime.mChatTemplate, *mRuntime.mTokenizer, request, seed.promptTokenIds);
@@ -2903,14 +2904,68 @@ bool LLMRankRuntime::prefillSlotInPlace(DecodingInferenceContext& context, Decod
     if (!hybridSpecEndpointReuse)
     {
         // Fork: a seated prompt longer than one engine pass (single-cohort sessions: batch-1 engines, guided
-        // sequences) is prefilled in passes like the blocking path's. Not with a context-cache lease or a capture
-        // (both key on one pass), nor a speculative strategy (seatRow drafts over the whole prompt's hidden states).
-        if (context.effectivePrefillLengths[0] > mDeployment.base.maxSupportedInputLength
-            && managedKVCacheRequest == nullptr && capture == nullptr && !strategy.isSpeculative()
-            && canChunkPrefill(context, strategy))
+        // sequences) is prefilled in passes like the blocking path's, also under a context-cache lease (the passes
+        // continue from the reused prefix's KV and recurrent state; the last one enqueues the staged capture). Not
+        // with a capture (it keys on one pass), nor a speculative strategy (seatRow drafts over the whole prompt's
+        // hidden states).
+        // A plain hybrid sequence under reuse splits before the template's volatile tail and publishes the checkpoint
+        // at the stable boundary (see runHybridPlainPrefill: an endpoint at the exact end of a prompt cannot be
+        // restored).
+        int32_t const maxPass = mDeployment.base.maxSupportedInputLength;
+        bool const plainTailSplit = managedKVCacheRequest != nullptr && managedKVCacheRequest->hasContextReuse()
+            && mHybridPlainContextReuseDeployment && !strategy.isSpeculative() && capture == nullptr
+            && !context.visualEmbeddings.has_value() && !context.audioEmbeddings.has_value()
+            && lookupPolicy != ContextCacheLookupPolicy::kBypass && replayTailLength > 0
+            && replayTailLength <= maxPass && context.effectivePrefillLengths[0] > replayTailLength;
+        if (plainTailSplit)
         {
             int32_t const pastLength = context.committedLengths[0];
-            if (!runChunkedBaseModelPrefill(context, strategy))
+            std::vector<int32_t> const completeSuffix = context.tokenIds[0];
+            int32_t const suffixLenOrig = context.effectivePrefillLengths[0];
+            int32_t const inputLength = math::cast<int32_t>(context.rawBatchedInputIds[0].size());
+            int32_t const predecessorLength = inputLength - replayTailLength;
+            int32_t const predecessorChunkLength = suffixLenOrig - replayTailLength;
+            auto const replayBegin = completeSuffix.end() - replayTailLength;
+            context.tokenIds[0].assign(completeSuffix.begin(), replayBegin);
+            context.effectivePrefillLengths[0] = predecessorChunkLength;
+            bool const chunk1Ok = predecessorChunkLength > maxPass && canChunkPrefill(context, strategy)
+                ? runChunkedBaseModelPrefill(context, strategy, /*sampleLastPass=*/false)
+                : runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/false);
+            if (!chunk1Ok)
+            {
+                return false;
+            }
+            CUDA_CHECK(cudaStreamSynchronize(context.stream));
+            if (!managedKVCacheRequest->publishHybridEndpoint(row, predecessorLength))
+            {
+                return false;
+            }
+            context.tokenIds[0].assign(replayBegin, completeSuffix.end());
+            context.effectivePrefillLengths[0] = replayTailLength;
+            if (!runBaseModelPrefill(context, managedKVCacheRequest, /*sampleOutput=*/true,
+                    /*admissionSequenceIndex=*/row, capture))
+            {
+                return false;
+            }
+            int32_t const sampledToken = context.tokenIds[0].back();
+            context.tokenIds[0] = completeSuffix;
+            context.tokenIds[0].push_back(sampledToken);
+            context.effectivePrefillLengths[0] = suffixLenOrig;
+            ELLM_CHECK(context.scheduledStep.sequences.size() == 1, "A seated prefill records one sequence.");
+            ScheduledSequence& record = context.scheduledStep.sequences.front();
+            std::vector<int32_t> const& tokens = context.tokenIds[0];
+            record.pastLength = pastLength;
+            record.queryLength = context.committedLengths[0] - pastLength;
+            record.queryTokens
+                = HostTokenRange{tokens.data(), static_cast<int32_t>(tokens.size()), 0, record.queryLength};
+            return strategy.seatRow(context, row);
+        }
+        if (context.effectivePrefillLengths[0] > mDeployment.base.maxSupportedInputLength && capture == nullptr
+            && !strategy.isSpeculative() && canChunkPrefill(context, strategy))
+        {
+            int32_t const pastLength = context.committedLengths[0];
+            if (!runChunkedBaseModelPrefill(
+                    context, strategy, /*sampleLastPass=*/true, managedKVCacheRequest, /*admissionRow=*/row))
             {
                 return false;
             }
@@ -3295,8 +3350,8 @@ bool LLMRankRuntime::canChunkPrefill(
         && canChunkPrompt(context.rawBatchedInputIds[0], strategy);
 }
 
-bool LLMRankRuntime::runChunkedBaseModelPrefill(
-    DecodingInferenceContext& context, DecodingStrategy& strategy, bool sampleLastPass)
+bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy,
+    bool sampleLastPass, ManagedKVCacheRequest* managedLastPass, int32_t admissionRow)
 {
     std::vector<int32_t> const completeSuffix = context.tokenIds[0];
     int32_t const suffixLength = context.effectivePrefillLengths[0];
@@ -3332,7 +3387,11 @@ bool LLMRankRuntime::runChunkedBaseModelPrefill(
         bool const lastPass = begin + length == suffixLength;
         context.tokenIds[0].assign(completeSuffix.begin() + begin, completeSuffix.begin() + begin + length);
         context.effectivePrefillLengths[0] = length;
-        if (!runBaseModelPrefill(context, /*managedKVCacheRequest=*/nullptr, /*sampleOutput=*/lastPass && sampleLastPass))
+        // A seated sequence under a context-cache lease has its end-of-prompt capture staged: the last pass hands the
+        // managed request and the admission row to the base prefill, which enqueues that capture (the state after the
+        // whole prompt) and completes the admission's device work, as a single pass does.
+        if (!runBaseModelPrefill(context, lastPass ? managedLastPass : nullptr,
+                /*sampleOutput=*/lastPass && sampleLastPass, lastPass ? admissionRow : -1))
         {
             return false;
         }
