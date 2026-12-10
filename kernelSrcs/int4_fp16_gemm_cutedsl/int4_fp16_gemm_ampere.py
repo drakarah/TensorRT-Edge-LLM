@@ -900,10 +900,20 @@ class Int4Fp16GemmAmpere:
                     # == 1 (group_size >= bK) => the original single-row stage;
                     # >1 (e.g. group_size=32, bK=64) stages each group's row into
                     # sScale[stage, sub, :].
+                    # group_size is a runtime argument (one binary serves 32, 64, 128) but always a power of two:
+                    # a shift instead of the 32-bit division (about 25 instructions, once per K-tile on the
+                    # scale-loading threads, on the critical path of a memory-bound decode GEMM).
+                    group_shift = Int32(5)
+                    if group_size > Int32(32):
+                        group_shift = Int32(6)
+                    if group_size > Int32(64):
+                        group_shift = Int32(7)
+                    if group_size > Int32(128):
+                        group_shift = Int32(8)
                     for sub in range(self.groups_per_tile):
                         scale_row = (
                             tile_k + Int32(sub * self.group_size)
-                        ) // group_size
+                        ) >> group_shift
                         gS = cute.make_tensor(
                             cute.domain_offset(
                                 (scale_row, global_n0), mScales
