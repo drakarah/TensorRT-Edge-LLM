@@ -49,6 +49,13 @@ class Gemma4TextMLP(Module):
 
     def forward(self, hidden_states):
         # EDGELLM_FUSE_PAIRS=1 at build: gate and up run as one INT4 GEMM of twice the width.
+        # EDGELLM_GEMMA4_GELU_PLUGIN=1 as well: gelu_tanh(gate) * up, the clamp and the FP16 cast run as one plugin pass
+        # over the fused output (prompt passes -11%).
+        if (os.environ.get("EDGELLM_GEMMA4_GELU_PLUGIN") == "1"
+                and self.cfg.hidden_act in ("gelu_pytorch_tanh", "gelu_tanh")):
+            raw = self.gate.fused_group_raw([self.up], hidden_states)
+            if raw is not None:
+                return self.down(F.gelu_tanh_mul(raw[0]))
         pair = self.gate.fused_pair(self.up, hidden_states)
         gate_out, up_out = (pair if pair is not None else
                             (self.gate(hidden_states), self.up(hidden_states)))

@@ -70,6 +70,7 @@ _OPERATION_CREATORS = {
     "all_reduce": "AllReducePlugin",
     "fused_nvfp4_gemm_all_reduce": "FusedNvfp4GemmAllReducePlugin",
     "add_rms_norm": "AddRmsNormPlugin",
+    "gelu_tanh_mul": "GeluTanhMulPlugin",
     "attention": "AttentionPlugin",
     "ple_pool_lookup": "PleGatherPlugin",
     "dflash_target_cache_update": "DFlashTargetKVCacheUpdate",
@@ -1331,6 +1332,11 @@ class Net:
                 "weight_before_cast": np.int32(1 if weight_before_cast else 0),
             }, [x, residual, gamma])
         return layer.get_output(0), layer.get_output(1)
+
+    def gelu_tanh_mul(self, fused: "trt.ITensor"):
+        """``clamp(gelu_tanh(gate) * up, +-2048)`` of a fused gate/up GEMM output ``[..., 2 * width]`` (FP16) in one pass."""
+        layer = self.operation("gelu_tanh_mul", {}, [fused])
+        return layer.get_output(0)
 
     def gated_silu_linear(self,
                           gate: "trt.ITensor",

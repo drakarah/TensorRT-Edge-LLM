@@ -244,6 +244,18 @@ class Linear(Module):
         return self.fused_group([other], hidden_states, rank)
 
     def fused_group(self, others, hidden_states, rank: Optional[int] = None):
+        """Sliced outputs of :meth:`fused_group_raw`: the tuple (self(x), others[0](x), ...) or None."""
+        raw = self.fused_group_raw(others, hidden_states, rank)
+        if raw is None:
+            return None
+        out, widths, rank = raw
+        pieces, offset = [], 0
+        for width in widths:
+            pieces.append(out.slice_last_dim(offset, width, rank))
+            offset += width
+        return tuple(pieces)
+
+    def fused_group_raw(self, others, hidden_states, rank: Optional[int] = None):
         """EDGELLM_FUSE_PAIRS=1 at build: INT4 projections of the same input run as one Int4GroupwiseGemmPluginV2 of the summed width, split afterwards.
 
         The V2 fragment layout puts the 128-wide N block outermost, so weights with N a multiple of 128 stacked along rows are the packing of the
@@ -284,11 +296,7 @@ class Linear(Module):
                               activation_permutation=pa,
                               logical_out_features=sum(widths), logical_in_features=a.in_features)
         out = F.linear_from_weights(hidden_states, fused, rank, name="+".join([self.prefix] + [m.prefix.rsplit(".", 1)[-1] for m in others]))
-        pieces, offset = [], 0
-        for width in widths:
-            pieces.append(out.slice_last_dim(offset, width, rank))
-            offset += width
-        return tuple(pieces)
+        return out, widths, rank
 
     def _int8_gemv_enabled(self) -> bool:
         """EDGELLM_INT8_GEMV at build: FP16-checkpoint projections run as INT8 weight-only (per-row scale, round-to-nearest) on the FP8-linear plugin's

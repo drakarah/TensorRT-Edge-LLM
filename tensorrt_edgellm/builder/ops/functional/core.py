@@ -260,6 +260,11 @@ def gated_silu_linear(gate: Tensor,
                                                   name))
 
 
+def gelu_tanh_mul(fused: Tensor) -> Tensor:
+    """``clamp(gelu_tanh(gate) * up, +-2048)`` from a fused ``[..., 2 * width]`` gate/up output, one plugin pass (FP16 in and out)."""
+    return tensor(current_net().gelu_tanh_mul(fused))
+
+
 def add_rms_norm(input: Tensor,
                  residual: Tensor,
                  weight,

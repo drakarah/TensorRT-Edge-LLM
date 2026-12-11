@@ -35,7 +35,7 @@ from .core import (
     linear_from_weights, nvfp4_a16_linear_from_weights, linear_with_weights,
     q8_0_packed_linear, qwen4_hc_mixer, matmul, normalization, pad_last_dim, pixel_unshuffle,
     ple_pool_gather, ple_pool_lookup, reduce, reshape, rms_norm, add_rms_norm,
-    gated_silu_linear, rotary_embedding, scaled_dot_product_attention, select, shape_of,
+    gated_silu_linear, gelu_tanh_mul, rotary_embedding, scaled_dot_product_attention, select, shape_of,
     slice_last_dim, tensor, topk, unwrap)
 # isort: on
 from .distributed import all_reduce
@@ -122,6 +122,7 @@ __all__ = [
     "rms_norm",
     "add_rms_norm",
     "gated_silu_linear",
+    "gelu_tanh_mul",
     "rotary_embedding",
     "scaled_dot_product_attention",
     "select",
