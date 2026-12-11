@@ -59,7 +59,7 @@ import math
 import os
 import sys
 import time
-from typing import Tuple, Type
+from typing import Optional, Tuple, Type
 
 # Reset argv before importing cutlass: the DSL evaluates argparse-like state at
 # import and the kernel script owns its own CLI (mirrors gemm_ampere.py).
@@ -108,6 +108,7 @@ class Int4Fp16GemmAmpere:
         group_size: int = 128,
         split_k: int = 1,
         serial_split_k: bool = True,
+        group_flush: Optional[bool] = None,
     ) -> None:
         self.ab_dtype = ab_dtype
         self.c_dtype = c_dtype
@@ -117,7 +118,10 @@ class Int4Fp16GemmAmpere:
         self.num_stages = num_stages
         self.group_size = group_size
         # Group flush: FP32 accumulators, group 128 = two bK-64 K-tiles; the caller guarantees an even number of K-tiles per split (K % 128 == 0, tiles per split even).
-        self.group_flush = bool(_GROUP_FLUSH and acc_dtype == cutlass.Float32 and group_size == 128)
+        # ``group_flush`` overrides EDGELLM_INT4_GEMM_GROUP_FLUSH for this instance (build_cutedsl.py builds a flush twin of every
+        # config next to the ordinary kernel: the group size is a runtime argument, so a flush kernel only serves group 128).
+        self.group_flush = bool((_GROUP_FLUSH if group_flush is None else group_flush)
+                                and acc_dtype == cutlass.Float32 and group_size == 128)
         # (Grouped-M threadblock swizzle is a *runtime* kernel arg, not a member;
         # see the ``swizzle`` parameter of ``__call__`` / ``kernel``.)
         # Split-K factor: how many ways the K reduction is partitioned across the
@@ -1040,6 +1044,7 @@ def run(
     function_prefix: str = "int4_fp16_gemm_ampere",
     gpu_arch: str = "",
     acc_fp16: bool = False,
+    group_flush: Optional[bool] = None,
 ):
     """Run or export the INT4 (W4A16) FP16 Ampere GEMM kernel.
 
@@ -1080,6 +1085,7 @@ def run(
         group_size=group_size,
         split_k=split_k,
         serial_split_k=True,
+        group_flush=group_flush,
     )
     current_stream = (
         aot_placeholders.make_stream()
@@ -1224,6 +1230,7 @@ def _parse_args(argv=None):
     p.add_argument("--iterations", type=int, default=100)
     p.add_argument("--skip_ref_check", action="store_true")
     p.add_argument("--acc_fp16", action="store_true", help="accumulate in FP16 (default FP32)")
+    p.add_argument("--group_flush", action="store_true", help="flush the scaled FP32 partial sums once per quant group (group 128 only)")
     p.add_argument("--export_only", action="store_true")
     p.add_argument("--output_dir", type=str, default="./int4_fp16_gemm_aot_artifacts")
     p.add_argument("--file_name", type=str, default="int4_fp16_gemm_ampere")
@@ -1252,6 +1259,7 @@ def main():
         output_dir=args.output_dir,
         file_name=args.file_name,
         function_prefix=args.function_prefix,
+        group_flush=True if args.group_flush else None,
         gpu_arch=args.gpu_arch,
         acc_fp16=args.acc_fp16,
     )

@@ -107,8 +107,25 @@ bool gW4A8Loaded = false;
 INT4_FP16_GEMM_VARIANTS(DECL_MODULE)
 #undef DECL_MODULE
 
+// Group-flush twins ("_gf"): the same configs built to flush the scaled FP32 partial sums once per quant group. They only serve group size 128
+// (the flush cadence is compiled in while the group size is a runtime argument), so the launch below picks them for that case alone.
+#define DECL_MODULE_GF(prefix, bM, bN, bK, st, sk) prefix##_gf_Kernel_Module_t g_##prefix##_gf{};
+INT4_FP16_GEMM_VARIANTS(DECL_MODULE_GF)
+#undef DECL_MODULE_GF
+
 bool gLoaded = false;
+bool gGfLoaded = false;
 std::mutex gLoadMutex;
+
+// EDGELLM_INT4_GEMM_GROUP_FLUSH=0 runs group 128 on the ordinary kernels too (A/B tool).
+bool groupFlushAllowed()
+{
+    static bool const allowed = [] {
+        char const* e = std::getenv("EDGELLM_INT4_GEMM_GROUP_FLUSH");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return allowed;
+}
 
 #define VARIANT_ROW(prefix, bM, bN, bK, st, sk) CuteDslInt4Variant{bM, bN, bK, st, sk},
 CuteDslInt4Variant const kVariants[] = {INT4_FP16_GEMM_VARIANTS(VARIANT_ROW)};
@@ -175,6 +192,13 @@ bool cuteDslInt4GemmLoadModules()
         return false;
     }
     gLoaded = true;
+    bool gfOk = true;
+#define LOAD_MODULE_GF(prefix, bM, bN, bK, st, sk)                                                                     \
+    prefix##_gf_Kernel_Module_Load(&g_##prefix##_gf);                                                                  \
+    gfOk = gfOk && (g_##prefix##_gf.module != nullptr);
+    INT4_FP16_GEMM_VARIANTS(LOAD_MODULE_GF)
+#undef LOAD_MODULE_GF
+    gGfLoaded = gfOk && cudaGetLastError() == cudaSuccess;
     return true;
 }
 
@@ -225,6 +249,31 @@ int32_t cuteDslInt4GemmLaunch(CuteDslInt4Variant const& v, void const* A, void c
         return -1;
     }
     int32_t const scaleRows = divUp(K, groupSize);
+    // Group 128 with whole groups per split: the flush twin of the variant.
+    if (groupSize == 128 && gGfLoaded && groupFlushAllowed() && (divUp(K, 64) / v.splitK) % 2 == 0)
+    {
+#define DISPATCH_GF(prefix, bm, bn, bk, st, sk)                                                                        \
+    if (v.bM == (bm) && v.bN == (bn) && v.bK == (bk) && v.stages == (st) && v.splitK == (sk))                          \
+    {                                                                                                                  \
+        int32_t const qwRows = static_cast<int32_t>(cuteDslInt4RepackedWords(N, K, bn, bk) / 128);                     \
+        int32_t const nTiles = static_cast<int32_t>(cuteDslInt4LockCount(M, N, bm, bn));                               \
+        prefix##_gf_Tensor_mA_t tA{};                                                                                  \
+        SET_2D(tA, A, M, K);                                                                                           \
+        prefix##_gf_Tensor_mQW_t tW{};                                                                                 \
+        SET_2D(tW, fragW, qwRows, 128);                                                                                \
+        prefix##_gf_Tensor_mScales_t tS{};                                                                             \
+        SET_2D(tS, scales, scaleRows, N);                                                                              \
+        prefix##_gf_Tensor_mC_t tC{};                                                                                  \
+        SET_2D(tC, C, M, N);                                                                                           \
+        prefix##_gf_Tensor_mWorkspace_t tWs{};                                                                         \
+        SET_2D(tWs, C, M, N);                                                                                          \
+        prefix##_gf_Tensor_mLocks_t tL{};                                                                              \
+        SET_1D(tL, locks, nTiles);                                                                                     \
+        return cute_dsl_##prefix##_gf_wrapper(&g_##prefix##_gf, &tA, &tW, &tS, &tC, &tWs, &tL, groupSize, swizzle, stream); \
+    }
+        INT4_FP16_GEMM_VARIANTS(DISPATCH_GF)
+#undef DISPATCH_GF
+    }
 #define DISPATCH(prefix, bm, bn, bk, st, sk)                                                                           \
     if (v.bM == (bm) && v.bN == (bn) && v.bK == (bk) && v.stages == (st) && v.splitK == (sk))                          \
     {                                                                                                                  \

@@ -516,16 +516,23 @@ class Gemma4ForCausalLM(NetworkModule):
                                                (-1, 1))
         return io
 
-    def _layer_ple(self, hidden_states, token_ple: List[object], index: int):
+    def _ple_projected(self, hidden_states):
+        """The per-layer-embedding projection of the input embeddings, [T, layers, width]: one GEMM per forward pass (it
+        used to run once per layer on the same input and keep that layer's slice: 41 wasted N=10752 launches)."""
         if self.ple_projection is None:
             return None
         cfg = self.cfg
         projected = self.ple_projection(hidden_states)
         projected = projected * np.float16(cfg.hidden_size**-0.5)
-        projected = projected.reshape(
+        return projected.reshape(
             (0, cfg.num_hidden_layers, cfg.hidden_size_per_layer_input))
-        projected = projected.transpose((0, 2, 1)).slice_last_dim(index, 1, 3)
-        projected = projected.reshape((0, cfg.hidden_size_per_layer_input))
+
+    def _layer_ple(self, projected_all, token_ple: List[object], index: int):
+        if projected_all is None:
+            return None
+        cfg = self.cfg
+        projected = projected_all.slice_axis(1, index, 1, 3).reshape(
+            (0, cfg.hidden_size_per_layer_input))
         projected = self.ple_projection_norm(projected)
         combined = projected + token_ple[index]
         return combined * np.float16(2**-0.5)
@@ -557,6 +564,7 @@ class Gemma4ForCausalLM(NetworkModule):
                 gathered.slice_axis(1, index, 1, 3).reshape((0, width))
                 for index in range(self.cfg.num_hidden_layers)
             ]
+        ple_projected = self._ple_projected(io["inputs_embeds"])
         pre_layer_hidden = []
         post_layer_hidden = []
         donor_key_values = {}
@@ -572,7 +580,7 @@ class Gemma4ForCausalLM(NetworkModule):
                         == "full_attention" else io["rope_sliding"])
             else:
                 rope = io["rope"]
-            ple = self._layer_ple(io["inputs_embeds"], token_ple, index)
+            ple = self._layer_ple(ple_projected, token_ple, index)
             shared_key_value = donor_key_values.get(
                 layer.self_attn.donor_index)
             hidden_states, layer_present, current_key_value = layer(

@@ -3072,13 +3072,16 @@ _INT4_FP16_GEMM_GROUP_SIZE = 128
 # Default off: FP32 accumulation everywhere. The decode-regime tiles (bM 16 and 32) always stay FP32.
 _INT4_GEMM_FP16_ACC_MIN_BM = int(os.environ.get("EDGELLM_INT4_GEMM_FP16_ACC_MIN_BM", "0") or 0)
 
-for _bm, _stages, _sk in _INT4_FP16_GEMM_CONFIGS:
+# Every config is built twice: the ordinary kernel (any group size, scale applied per K-tile) and a "_gf" twin that flushes the
+# scaled FP32 partial sums once per quant group (-6% to -9% kernel time at 16 rows; group 128 only, because the group size is a
+# runtime argument and the flush cadence is compiled in). The plugin dispatches the twin when the group size is 128.
+for _bm, _stages, _sk, _gf in [(c[0], c[1], c[2], gf) for c in _INT4_FP16_GEMM_CONFIGS for gf in (False, True)]:
     _tile_tag = f"{_bm}x128x64"
     # export-only trace shape: split_k must divide ceil(K/64) (16 for K = 1024); K is a runtime argument of the AOT kernel
     _trace_k = "1024" if 16 % _sk == 0 else "3840"
     KERNEL_VARIANTS.append(
         KernelVariant(
-            name=f"int4_fp16_gemm_{_tile_tag}_s{_stages}_sk{_sk}",
+            name=f"int4_fp16_gemm_{_tile_tag}_s{_stages}_sk{_sk}" + ("_gf" if _gf else ""),
             group="int4_fp16_gemm",
             supported_sms=[80, 86, 87, 89, 100, 101, 103, 110, 120, 121],
             script="int4_fp16_gemm_cutedsl/int4_fp16_gemm_ampere.py",
@@ -3090,6 +3093,7 @@ for _bm, _stages, _sk in _INT4_FP16_GEMM_CONFIGS:
                 "--split_k", str(_sk),
                 "--group_size", str(_INT4_FP16_GEMM_GROUP_SIZE),
                 *(["--acc_fp16"] if _INT4_GEMM_FP16_ACC_MIN_BM and _bm >= _INT4_GEMM_FP16_ACC_MIN_BM else []),
+                *(["--group_flush"] if _gf else []),
                 "--export_only",
             ],
         )
