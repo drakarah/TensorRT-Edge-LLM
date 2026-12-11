@@ -48,9 +48,12 @@ class Gemma4TextMLP(Module):
         self.down = layers.Linear(ctx, self.key("down_proj"))
 
     def forward(self, hidden_states):
-        gate = self.gate(hidden_states).cast(trt.float32).activation(
-            self.cfg.hidden_act)
-        up = self.up(hidden_states).cast(trt.float32)
+        # EDGELLM_FUSE_PAIRS=1 at build: gate and up run as one INT4 GEMM of twice the width.
+        pair = self.gate.fused_pair(self.up, hidden_states)
+        gate_out, up_out = (pair if pair is not None else
+                            (self.gate(hidden_states), self.up(hidden_states)))
+        gate = gate_out.cast(trt.float32).activation(self.cfg.hidden_act)
+        up = up_out.cast(trt.float32)
         product = (gate * up).maximum(np.float32(-2048.0)).minimum(
             np.float32(2048.0)).cast(trt.float16)
         return self.down(product)
@@ -103,11 +106,19 @@ class Gemma4TextAttention(Module):
                 attention_pos_id=None,
                 shared_key_value=None):
         cfg = self.cfg
-        query = self.q_proj(hidden_states)
+        group = None
+        if not self.is_kv_shared and not self.use_alternative_attention:
+            # EDGELLM_FUSE_PAIRS=1 at build: q, k and v run as one INT4 GEMM.
+            group = self.q_proj.fused_group([self.k_proj, self.v_proj],
+                                            hidden_states)
+        query = group[0] if group is not None else self.q_proj(hidden_states)
         if not self.is_kv_shared:
-            key = self.k_proj(hidden_states)
-            value = (key if self.use_alternative_attention else
-                     self.v_proj(hidden_states))
+            if group is not None:
+                key, value = group[1], group[2]
+            else:
+                key = self.k_proj(hidden_states)
+                value = (key if self.use_alternative_attention else
+                         self.v_proj(hidden_states))
         query = query.reshape((0, cfg.num_attention_heads, self.head_dim))
         query = self.q_norm(query, 3)
         query = query.reshape((0, cfg.num_attention_heads * self.head_dim))
