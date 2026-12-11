@@ -23,7 +23,7 @@ def layer_capacity(layer_type: str,
                    diffusion: bool = False,
                    kv_dtype: str = "fp16") -> int:
     """Return the bounded-capable window, or zero for a full-storage layer."""
-    if kv_dtype not in ("fp16", "fp8"):
+    if kv_dtype not in ("fp16", "fp8", "int8"):
         raise ValueError(f"Unsupported KV cache dtype: {kv_dtype}")
     if shares_target and role != "draft":
         raise ValueError("Only an assistant draft can borrow target KV")

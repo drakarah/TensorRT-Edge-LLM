@@ -21,6 +21,7 @@ FP16 MatMul. MoE expert weights remain packed for their dedicated plugins.
 
 import logging
 import re
+from . import int8_kv
 from dataclasses import dataclass, replace
 from types import ModuleType
 from typing import Callable, List, Optional, Sequence, Tuple, Union
@@ -1758,6 +1759,9 @@ class Weights:
             q_scale: float = 1.0,
             k_equals_v: bool = False) -> Tuple[float, float, float]:
         """Resolve calibrated donor scales without changing the consumer Q scale."""
+        if int8_kv.requested():  # EDGELLM_INT8_KV_SCALES: per-layer scales of an INT8 KV cache
+            _, key_scale, value_scale = int8_kv.qkv_scales_for_prefix(donor_prefix)
+            return (q_scale, key_scale, value_scale)
         _, key_scale, value_scale = self.qkv_scales(donor_prefix)
         if k_equals_v and not self.has(f"{donor_prefix}.v_proj.v_scale"):
             value_scale = key_scale

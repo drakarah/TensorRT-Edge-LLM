@@ -189,8 +189,8 @@ class Gemma4AssistantForCausalLM(NetworkModule):
 
     def input_tensors(self) -> Dict[str, object]:
         cfg = self.cfg
-        kv_dtype = (trt.DataType.FP8
-                    if cfg.kv_cache_quant == "fp8" else trt.float16)
+        kv_dtype = (trt.DataType.FP8 if cfg.kv_cache_quant == "fp8" else
+                    trt.int8 if cfg.kv_cache_quant == "int8" else trt.float16)
         sliding_dim = cfg.rope_partial_rotary_dim(cfg.sliding_rope_config,
                                                   cfg.head_dim)
         full_dim = cfg.rope_partial_rotary_dim(
@@ -279,6 +279,7 @@ class Gemma4AssistantSharedKVAttention(modeling_gemma4_text.Gemma4TextAttention
             sliding_window_size=(cfg.sliding_window_size if self.attention_type
                                  == "sliding_attention" else -1),
             enable_fp8_kv_cache=cfg.kv_cache_quant == "fp8",
+            enable_int8_kv_cache=cfg.kv_cache_quant == "int8",
             attention_scale=cfg.attention_scaling,
             enable_kv_shared=True,
             qkv_scales=self.target_scales,

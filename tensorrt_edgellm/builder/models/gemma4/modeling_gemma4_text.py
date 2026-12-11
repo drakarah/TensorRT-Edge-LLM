@@ -162,6 +162,7 @@ class Gemma4TextAttention(Module):
             head_size=self.head_dim,
             sliding_window_size=sliding_window,
             enable_fp8_kv_cache=cfg.kv_cache_quant == "fp8",
+            enable_int8_kv_cache=cfg.kv_cache_quant == "int8",
             attention_scale=cfg.attention_scaling,
             # Sliding layers have no skippable long-range tiles.
             skip_softmax_prefill_enabled=(
@@ -475,8 +476,8 @@ class Gemma4ForCausalLM(NetworkModule):
 
     def input_tensors(self) -> Dict[str, object]:
         cfg = self.cfg
-        kv_dtype = (trt.DataType.FP8
-                    if cfg.kv_cache_quant == "fp8" else trt.float16)
+        kv_dtype = (trt.DataType.FP8 if cfg.kv_cache_quant == "fp8" else
+                    trt.int8 if cfg.kv_cache_quant == "int8" else trt.float16)
         io: Dict[str, object] = {
             "inputs_embeds":
             self.add_input("inputs_embeds", trt.float16,

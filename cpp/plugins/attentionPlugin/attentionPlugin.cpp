@@ -761,10 +761,13 @@ AttentionPlugin::AttentionPlugin(std::string const& name, int32_t numQHeads, int
     ELLM_CHECK(!(mEnableFp8KVCache && mEnableInt8KVCache), "FP8 and INT8 KV cache are mutually exclusive.");
     ELLM_CHECK(mEnableInt8KVCache >= 0 && mEnableInt8KVCache <= 2, "enable_int8_kv_cache must be 0, 1 or 2.");
     ELLM_CHECK(!mEnableInt8KVCache || mQkvScales.size() == 3, "INT8 KV cache requires qkv_scales [q, k, v].");
+    // Bounded sliding-window pools take symmetric INT8 codes too (fork 5c2f632): the chunked-prefill window assembly
+    // dequantises them with the layer's K/V scales (assemblePagedSWAChunkedPrefillFMHAKV, int8Codes).
     ELLM_CHECK(!mEnableInt8KVCache
-            || (!mExternalKVPrefix && !mEnableVisionBlockAttention && !mEnableAttentionSink && !mSupportsBoundedKVCache),
+            || (!mExternalKVPrefix && !mEnableVisionBlockAttention && !mEnableAttentionSink
+                && !(mSupportsBoundedKVCache && packedV4KVCache())),
         "INT8 KV cache is not supported with an external KV prefix, vision blocks, attention sinks or a bounded "
-        "SWA cache.");
+        "SWA cache with packed 4-bit V.");
     ELLM_CHECK(!packedV4KVCache() || (mHeadSize == 256 && mSlidingWindowSize <= 0),
         "Packed 4-bit V (enable_int8_kv_cache = 2) is implemented for head_dim 256 full attention only.");
 
@@ -934,9 +937,10 @@ AttentionPlugin::AttentionPlugin(std::string const& name, PluginFieldCollection 
     ELLM_CHECK(mEnableInt8KVCache >= 0 && mEnableInt8KVCache <= 2, "enable_int8_kv_cache must be 0, 1 or 2.");
     ELLM_CHECK(!mEnableInt8KVCache || mQkvScales.size() == 3, "INT8 KV cache requires qkv_scales [q, k, v].");
     ELLM_CHECK(!mEnableInt8KVCache
-            || (!mExternalKVPrefix && !mEnableVisionBlockAttention && !mEnableAttentionSink && !mSupportsBoundedKVCache),
+            || (!mExternalKVPrefix && !mEnableVisionBlockAttention && !mEnableAttentionSink
+                && !(mSupportsBoundedKVCache && packedV4KVCache())),
         "INT8 KV cache is not supported with an external KV prefix, vision blocks, attention sinks or a bounded "
-        "SWA cache.");
+        "SWA cache with packed 4-bit V.");
     ELLM_CHECK(!packedV4KVCache() || (mHeadSize == 256 && mSlidingWindowSize <= 0),
         "Packed 4-bit V (enable_int8_kv_cache = 2) is implemented for head_dim 256 full attention only.");
     ELLM_CHECK(!mEnableInt8KVCache || (mSMVersion >= 80 && !mCtmDecodeOnly),
@@ -2550,7 +2554,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                             rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
                     kernel::assemblePagedSWAChunkedPrefillFMHAKV(kvCacheTensor, kvPageTableTensor, currentKInputTensor,
                         currentVInputTensor, contextLengthTensor, kvCacheStartIdxTensor, kInputTensor, vInputTensor,
-                        mSlidingWindowSize, kScale, vScale, stream);
+                        mSlidingWindowSize, kScale, vScale, stream, mEnableInt8KVCache == 1);
                     kData = kInputTensor.dataPointer<half>();
                     vData = vInputTensor.dataPointer<half>();
                 }
@@ -2690,7 +2694,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                 trt_edgellm::DataType::kHALF);
             kernel::assemblePagedSWAChunkedPrefillFMHAKV(kvCacheTensor, kvPageTableTensor, kInputTensor, vInputTensor,
                 contextLengthTensor, kvCacheStartIdxTensor, kWorkspaceTensor, vWorkspaceTensor, mSlidingWindowSize,
-                kScale, vScale, stream);
+                kScale, vScale, stream, mEnableInt8KVCache == 1);
 
             CuteDslFMHAV2Runner runner(
                 mNumQHeads, mNumKVHeads, mHeadSize, runtimeBatchSize, runtimeSeqLen, workspaceSeqLen, false);
