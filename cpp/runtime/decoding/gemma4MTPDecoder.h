@@ -121,6 +121,10 @@ private:
 
     bool mUseTree{false};
     Tensor mStackedDraftLogits; //!< [B, P + 1, draftVocab] per-depth proposal logits.
+    //! Sparse assistant logits: the draft engine also emits the token id of each logits column.
+    bool mSparseDraft{false};
+    Tensor mDraftCandidateIds;   //!< [B, candidates] INT32 draft engine output.
+    Tensor mStackedCandidateIds; //!< [B, P + 1, candidates] per-depth token ids of the stacked logits.
     Tensor mTreeTokenIds;       //!< [B, verifyTokenCount] flattened tree token ids.
     Tensor mTreeNodeScores;     //!< [B, verifyTokenCount] prefix log-prob scores.
     Tensor mValidCounts;        //!< [B] valid tree node counts.

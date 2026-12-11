@@ -74,6 +74,29 @@ class Gemma4AssistantMaskedEmbedder(Module):
         return F.select(selected_mask, full_logits, mask_value)
 
 
+    def candidates(self, hidden_states, head_weight):
+        """Sparse draft logits: only the tokens of the top-k centroids can survive the ordered-vocabulary mask, so gather
+        those rows of the output head (k * vocab / num_centroids of them, 4,096 of 262,144 for the E4B: 2 MB instead of
+        134 MB per draft step) and return (logits [B, K], token ids [B, K]) instead of a full-vocabulary row."""
+        cfg = self.cfg
+        per_centroid = cfg.vocab_size // cfg.num_centroids
+        ordering = self.weights.array(self.key("token_ordering")).astype(np.int64)
+        centroid_logits = self.centroids(hidden_states)
+        _, selected = F.topk(centroid_logits, cfg.centroid_intermediate_top_k, 1)
+        count = cfg.centroid_intermediate_top_k * per_centroid
+        # token_ordering lists each centroid's tokens contiguously: cluster c owns ordering[c * per : (c + 1) * per].
+        ids_table = ordering.reshape(cfg.num_centroids, per_centroid).astype(np.int32)
+        rows_table = np.ascontiguousarray(
+            head_weight[ordering].reshape(cfg.num_centroids, per_centroid, -1))
+        # A plain gather on an INT32 constant: embedding_lookup treats its table as an FP16 embedding.
+        token_ids = F.constant(ids_table, "centroid_token_ids").gather(
+            selected, 0).reshape((0, count))
+        rows = F.embedding_lookup(rows_table, selected).reshape(
+            (0, count, rows_table.shape[-1]))
+        logits = F.matmul(rows, hidden_states.reshape((0, rows_table.shape[-1], 1)))
+        return logits.reshape((0, count)), token_ids
+
+
 class Gemma4AssistantLMHead(Module):
     """Provider assistant output head with optional ordered-vocabulary mask."""
 
@@ -86,6 +109,10 @@ class Gemma4AssistantLMHead(Module):
                                  if self.cfg.use_ordered_embeddings else None)
 
     def forward(self, hidden_states):
+        if self.masked_embedding is not None and self.cfg.sparse_logits_enabled:
+            head_weight = np.asarray(
+                self.weights.array(self.projection.prefix + ".weight")).astype(np.float16)
+            return self.masked_embedding.candidates(hidden_states, head_weight)
         full_logits = self.projection(hidden_states)
         if self.masked_embedding is None:
             return full_logits
@@ -210,9 +237,13 @@ class Gemma4AssistantForCausalLM(NetworkModule):
             hidden_states = layer(hidden_states, io["past"][index], ragged,
                                   rope)
         hidden_states = self.norm(hidden_states)
-        logits = F.cast(self.lm_head(hidden_states), trt.float32)
+        head = self.lm_head(hidden_states)
         feedback = self.post_projection(hidden_states)
-        return {"logits": logits, "hidden_states": feedback}
+        if isinstance(head, tuple):  # sparse draft logits: (candidate logits, their token ids)
+            return {"logits": F.cast(head[0], trt.float32),
+                    "logit_token_ids": head[1],
+                    "hidden_states": feedback}
+        return {"logits": F.cast(head, trt.float32), "hidden_states": feedback}
 
     def close(self) -> None:
         if self._target_weights is not None:

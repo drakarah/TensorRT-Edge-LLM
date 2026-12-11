@@ -19,6 +19,7 @@
 #include "kernels/common/argmaxKernel.h"
 #include "runtime/decoding/specDecodeUtils.h"
 
+#include "common/bindingNames.h"
 #include "common/checkMacros.h"
 #include "common/cudaUtils.h"
 #include "common/logger.h"
@@ -79,6 +80,13 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, std::unique_
 
     mDraftExternalWeightManager = std::move(draftWeights);
     mDraftExternalWeightManager.registerTensorMapEntries(mDraftTensorMap);
+    mSparseDraft = mRuntime.deployment.draft->sparseDraftLogits;
+    if (mSparseDraft)
+    {
+        mDraftCandidateIds = Tensor({mRuntime.maxRuntimeBatchSize, mRuntime.deployment.draft->outputVocabSize},
+            DeviceType::kGPU, trt_edgellm::DataType::kINT32, "Gemma4MTP::draftCandidateIds");
+        mDraftTensorMap.set(binding_names::kLogitTokenIds, mDraftCandidateIds);
+    }
 
     int32_t const maxRuntimeBatchSize = mRuntime.maxRuntimeBatchSize;
     auto const& specConfig = *mRuntime.deployment.specConfig;
@@ -148,6 +156,13 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, std::unique_
         ELLM_CHECK(workspaceSize > 0, "Gemma4MTPDecoder: invalid tree-build workspace size.");
         mTreeBuildWorkspace = Tensor({static_cast<int64_t>(workspaceSize)}, DeviceType::kGPU,
             trt_edgellm::DataType::kUINT8, "Gemma4MTP::treeBuildWorkspace");
+        if (mSparseDraft)
+        {
+            mStackedCandidateIds = Tensor({maxRuntimeBatchSize, proposalDepthSize, draftVocabSize}, DeviceType::kGPU,
+                trt_edgellm::DataType::kINT32, "Gemma4MTP::stackedCandidateIds");
+            CUDA_CHECK(cudaMemsetAsync(
+                mStackedCandidateIds.rawPointer(), 0, mStackedCandidateIds.getMemoryCapacity(), stream));
+        }
         CUDA_CHECK(
             cudaMemsetAsync(mStackedDraftLogits.rawPointer(), 0, mStackedDraftLogits.getMemoryCapacity(), stream));
         CUDA_CHECK(cudaMemsetAsync(mSeedTokenIds.rawPointer(), 0, mSeedTokenIds.getMemoryCapacity(), stream));
@@ -254,6 +269,10 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
                 "Tensor reshape failed");
             check::check(
                 mRuntime.base.pipelineIO.outputLogits.reshape({batchSize, draftVocabSize}), "Tensor reshape failed");
+            if (mSparseDraft)
+            {
+                check::check(mDraftCandidateIds.reshape({batchSize, draftVocabSize}), "Tensor reshape failed");
+            }
 
             auto const draftDims = mRuntime.deployment.draft->decodeDims(batchSize);
             if (mDraftExecutor->prepare(kDecodeProfile, draftDims, mDraftTensorMap, stream))
@@ -531,6 +550,10 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
     {
         check::check(
             mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
+        if (mSparseDraft)
+        {
+            check::check(mDraftCandidateIds.reshape({activeBatchSize, draftVocabSize}), "Tensor reshape failed");
+        }
         check::check(mRuntime.base.pipelineIO.draftHiddenStatesIn.reshape({activeBatchSize, baseHiddenSize}),
             "Tensor reshape failed");
         check::check(mRuntime.base.pipelineIO.draftHiddenStatesOut.reshape({activeBatchSize, baseHiddenSize}),
@@ -560,11 +583,24 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
                 static_cast<char*>(mStackedDraftLogits.rawPointer()) + static_cast<size_t>(step + 1) * rowBytes,
                 static_cast<size_t>(proposalDepthSize) * rowBytes, mRuntime.base.pipelineIO.outputLogits.rawPointer(),
                 rowBytes, rowBytes, activeBatchSize, cudaMemcpyDeviceToDevice, context.stream));
+            if (mSparseDraft)
+            {
+                CUDA_CHECK(cudaMemcpy2DAsync(static_cast<char*>(mStackedCandidateIds.rawPointer())
+                        + static_cast<size_t>(step + 1) * rowBytes,
+                    static_cast<size_t>(proposalDepthSize) * rowBytes, mDraftCandidateIds.rawPointer(), rowBytes,
+                    rowBytes, activeBatchSize, cudaMemcpyDeviceToDevice, context.stream));
+            }
         }
 
         check::check(mRuntime.sampling.indices.reshape({activeBatchSize, 1}), "Tensor reshape failed");
         selectAllTopK(mRuntime.base.pipelineIO.outputLogits, std::nullopt, mRuntime.sampling.indices, 1,
             mRuntime.sampling.workspace, context.stream);
+        if (mSparseDraft)
+        {
+            // The argmax is a column of the candidate row: replace it by that column's token id.
+            kernel::launchGemma4MTPMapLogitColumnsToTokenIds(mRuntime.sampling.indices.dataPointer<int32_t>(),
+                mDraftCandidateIds.dataPointer<int32_t>(), activeBatchSize, draftVocabSize, context.stream);
+        }
 
         kernel::launchGemma4MTPStoreDraftToken(mRuntime.sampling.indices.dataPointer<int32_t>(),
             mDraftTokenIds.dataPointer<int32_t>(), activeBatchSize, draftSteps, step, context.stream);
@@ -615,13 +651,22 @@ bool Gemma4MTPDecoder::buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream
         "Tensor reshape failed");
 
     Tensor const& baseKVCacheLengths = mRuntime.base.cacheManager.getKVCacheLengths();
-    kernel::DDTreeBuildParams const buildParams{{mStackedDraftLogits, mSeedTokenIds, baseKVCacheLengths, nullptr},
+    if (mSparseDraft)
+    {
+        check::check(mStackedCandidateIds.reshape({activeBatchSize, proposalDepthSize, draftVocabSize}),
+            "Tensor reshape failed");
+    }
+    kernel::DDTreeBuildParams buildParams{{mStackedDraftLogits, mSeedTokenIds, baseKVCacheLengths, nullptr},
         {mTreeTokenIds, mRuntime.base.pipelineIO.specTreeDepths, mRuntime.base.pipelineIO.specTreeParentIds,
             mTreeNodeScores, mValidCounts, mRuntime.preprocess.idsInput, mRuntime.base.pipelineIO.specDecodePositionIds,
             mRuntime.base.pipelineIO.packedAttentionMask, mRuntime.base.pipelineIO.contextLengths,
             mRuntime.base.pipelineIO.selectTokenIndices},
         config.draftTopK, mTreeBuildWorkspace.rawPointer(),
         static_cast<size_t>(mTreeBuildWorkspace.getMemoryCapacity()), stream};
+    if (mSparseDraft)
+    {
+        buildParams.inputs.logitTokenIds = &mStackedCandidateIds;
+    }
     kernel::ddtreeBuild(buildParams);
     return true;
 }

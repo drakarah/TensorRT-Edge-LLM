@@ -711,7 +711,9 @@ class DeviceConfig:
                         root.get("centroid_intermediate_top_k", 0)) or 0),
             sparse_logits_enabled=bool(
                 llm.get("sparse_logits_enabled",
-                        root.get("sparse_logits_enabled", False))),
+                        root.get("sparse_logits_enabled", False))
+                or (os.environ.get("EDGELLM_GEMMA4_SPARSE_DRAFT_LOGITS") == "1"
+                    and root.get("use_ordered_embeddings", False))),
             kv_sharing_map=list(llm.get("kv_sharing_map") or []),
             hidden_size_per_layer_input=int(
                 llm.get("hidden_size_per_layer_input", 0) or 0),
