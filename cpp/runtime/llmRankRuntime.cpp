@@ -3332,8 +3332,12 @@ bool LLMRankRuntime::canChunkPrompt(std::vector<int32_t> const& prompt, Decoding
     // passes feed the draft one by one (runBasePasses).
     bool const dflashHybridLease = strategy.isSpeculative() && strategy.kind() == DecodingStrategyKind::kDFlash
         && mContextCache != nullptr && mHybridSpecContextReuseDeployment;
-    if (!enabled || (strategy.isSpeculative() && !perPassDraft && !dflashHybridLease)
-        || (mContextCache != nullptr && strategy.isSpeculative() && !dflashHybridLease)
+    // Gemma 4 MTP: the assistant shares the target's KV and owns no draft cache, so a pass needs no draft prefill; the decoder
+    // seeds its first round from the last pass's hidden rows (Gemma4MTPDecoder::prepareSeed), also under a context-cache lease.
+    bool const gemma4SharedDraft = strategy.isSpeculative() && strategy.kind() == DecodingStrategyKind::kGemma4MTP
+        && mDeployment.draft.has_value() && mDeployment.draft->sharesTargetKV;
+    if (!enabled || (strategy.isSpeculative() && !perPassDraft && !dflashHybridLease && !gemma4SharedDraft)
+        || (mContextCache != nullptr && strategy.isSpeculative() && !dflashHybridLease && !gemma4SharedDraft)
         || mBoundedSwaKVPageManager != nullptr || mDeployment.base.isDiffusionBackbone)
     {
         return false;

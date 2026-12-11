@@ -495,7 +495,8 @@ bool Gemma4MTPDecoder::prepareSeed(DecodingInferenceContext& context)
         {
             check::check(context.effectivePrefillLengths[batchIdx] > 0,
                 "Gemma4 MTP requires positive effective prefill length.");
-            sourceTokenIdx = context.effectivePrefillLengths[batchIdx] - 1;
+            // A chunked prefill leaves only the last pass's rows in the hidden-state buffer: seed from its last row.
+            sourceTokenIdx = std::min<int64_t>(context.effectivePrefillLengths[batchIdx], sourceSeqLen) - 1;
         }
         else
         {
