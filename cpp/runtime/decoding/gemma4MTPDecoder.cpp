@@ -44,6 +44,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -643,7 +644,14 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
 bool Gemma4MTPDecoder::prepareSuffixChain(DecodingInferenceContext& context)
 {
     mChainActive = false;
-    if (mSuffixMaxChain <= 0 || context.activeBatchSize != 1 || context.hasGuidedDecoding || context.maxNumLogprobs() > 0)
+    // A guided (JSON schema) request keeps its chain: verification masks every tree node, chain nodes included, with the grammar,
+    // so a chain token the grammar forbids is simply not accepted. EDGELLM_MTP_SUFFIX_GUIDED=0 switches suffix drafts off for them.
+    static bool const guidedChain = [] {
+        char const* e = std::getenv("EDGELLM_MTP_SUFFIX_GUIDED");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    if (mSuffixMaxChain <= 0 || context.activeBatchSize != 1 || (context.hasGuidedDecoding && !guidedChain)
+        || context.maxNumLogprobs() > 0)
     {
         return false;
     }
