@@ -97,6 +97,24 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, std::unique_
     int32_t const acceptCapacity = std::max(maxAcceptDepth, specConfig.jumpMaxPathLength);
     mAcceptCapacity = acceptCapacity;
     mUseTree = specConfig.draftTopK > 1;
+    if (char const* e = std::getenv("EDGELLM_MTP_SUFFIX_DRAFT"))
+    {
+        mSuffixMaxChain = std::clamp(std::atoi(e), 0, std::min(maxDraftStep, specConfig.verifyTokenCount - 1));
+        if (char const* m = std::getenv("EDGELLM_MTP_SUFFIX_MIN"))
+        {
+            mSuffixMinChain = std::max(1, std::atoi(m));
+        }
+        mSuffixMaxChain = mUseTree ? mSuffixMaxChain : 0; // a chain is appended to a tree
+        if (mSuffixMaxChain > 0)
+        {
+            mChainIds = Tensor({maxRuntimeBatchSize, mSuffixMaxChain}, DeviceType::kGPU, trt_edgellm::DataType::kINT32,
+                "Gemma4MTP::chainIds");
+            mChainLengths = Tensor({maxRuntimeBatchSize}, DeviceType::kGPU, trt_edgellm::DataType::kINT32,
+                "Gemma4MTP::chainLengths");
+            LOG_INFO("Gemma4MTPDecoder: suffix draft on (chain up to %d tokens, at least %d).", mSuffixMaxChain,
+                mSuffixMinChain);
+        }
+    }
     int32_t const maxPhysicalTokens = maxRuntimeBatchSize * maxAcceptDepth;
     mRaggedMetadataScratch.positions.reserve(maxPhysicalTokens);
     mRaggedMetadataScratch.queryStartOffsets.reserve(maxRuntimeBatchSize + 1);
@@ -622,6 +640,47 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
     return true;
 }
 
+bool Gemma4MTPDecoder::prepareSuffixChain(DecodingInferenceContext& context)
+{
+    mChainActive = false;
+    if (mSuffixMaxChain <= 0 || context.activeBatchSize != 1 || context.hasGuidedDecoding || context.maxNumLogprobs() > 0)
+    {
+        return false;
+    }
+    // Outputs of the running request feed the index (the prompt is not indexed: it gave no gain on the legacy engine).
+    std::vector<int32_t> const& tokens = context.tokenIds[0];
+    int32_t const generated = std::min<int32_t>(context.currentGenerateLengths[0], static_cast<int32_t>(tokens.size()));
+    mLookupIndexed = std::min(mLookupIndexed, generated);
+    if (mLookupIndexed == 0)
+    {
+        mLookupCache.beginSequence();
+    }
+    for (size_t pos = tokens.size() - generated + mLookupIndexed; pos < tokens.size(); ++pos)
+    {
+        mLookupCache.append(tokens[pos]);
+    }
+    mLookupIndexed = generated;
+
+    int32_t match = 0;
+    std::vector<int32_t> proposal
+        = mLookupCache.proposeWithMatch(tokens.data(), static_cast<int32_t>(tokens.size()), mSuffixMaxChain, match);
+    if (static_cast<int32_t>(proposal.size()) < mSuffixMinChain)
+    {
+        return false;
+    }
+    proposal.resize(std::min<size_t>(proposal.size(), static_cast<size_t>(mSuffixMaxChain)));
+    std::vector<int32_t> ids(static_cast<size_t>(mSuffixMaxChain), 0);
+    std::copy(proposal.begin(), proposal.end(), ids.begin());
+    int32_t const length = static_cast<int32_t>(proposal.size());
+    check::check(mChainIds.reshape({1, mSuffixMaxChain}) && mChainLengths.reshape({1}), "Tensor reshape failed");
+    CUDA_CHECK(cudaMemcpyAsync(mChainIds.rawPointer(), ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
+        context.stream));
+    CUDA_CHECK(cudaMemcpyAsync(mChainLengths.rawPointer(), &length, sizeof(int32_t), cudaMemcpyHostToDevice, context.stream));
+    // pageable host memory: the copies are staged before they return
+    mChainActive = true;
+    return true;
+}
+
 bool Gemma4MTPDecoder::buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream_t stream)
 {
     NVTX_SCOPED_RANGE(nvtx_gemma4_mtp_tree_build, "Gemma4MTPDecoder::buildTreeVerifyInputs", nvtx_colors::LIGHT_ORANGE);
@@ -668,6 +727,11 @@ bool Gemma4MTPDecoder::buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream
     {
         buildParams.inputs.logitTokenIds = &mStackedCandidateIds;
     }
+    if (mChainActive)
+    {
+        buildParams.inputs.appendChainTokenIds = &mChainIds;
+        buildParams.inputs.appendChainLengths = &mChainLengths;
+    }
     kernel::ddtreeBuild(buildParams);
     return true;
 }
@@ -683,7 +747,9 @@ bool Gemma4MTPDecoder::runBaseVerification(DecodingInferenceContext& context)
 
     if (mUseTree)
     {
+        prepareSuffixChain(context);
         buildTreeVerifyInputs(activeBatchSize, context.stream);
+        mChainActive = false;
     }
     else
     {

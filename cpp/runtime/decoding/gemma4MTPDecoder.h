@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "runtime/decoding/suffixDraftCache.h"
 #include "runtime/decoding/decodingStrategy.h"
 #include "runtime/decoding/jumpForward.h"
 #include "runtime/state/externalWeightManager.h"
@@ -84,6 +85,9 @@ private:
     bool prepareSeed(DecodingInferenceContext& context);
     bool runAssistantDraftChain(DecodingInferenceContext& context);
     bool buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream_t stream);
+    //! Suffix draft: propose a chain after the root token from an n-gram index of earlier outputs (EDGELLM_MTP_SUFFIX_DRAFT=<max chain>,
+    //! capped at the draft depth so the accepted path stays within the deployment's path length) and append it to the tree.
+    bool prepareSuffixChain(DecodingInferenceContext& context);
     bool runBaseVerification(DecodingInferenceContext& context);
     //! Grafts the forced chains of the slots that may jump into the drafted verify input, and captures the round's
     //! verify input for the grammar mask.
@@ -121,6 +125,13 @@ private:
 
     bool mUseTree{false};
     Tensor mStackedDraftLogits; //!< [B, P + 1, draftVocab] per-depth proposal logits.
+    SuffixDraftCache mLookupCache;
+    int32_t mLookupIndexed{0};
+    int32_t mSuffixMaxChain{0};  //!< 0 = suffix draft off.
+    int32_t mSuffixMinChain{2};
+    bool mChainActive{false};
+    Tensor mChainIds;     //!< [B, maxChain] INT32 appended chain.
+    Tensor mChainLengths; //!< [B] INT32.
     //! Sparse assistant logits: the draft engine also emits the token id of each logits column.
     bool mSparseDraft{false};
     Tensor mDraftCandidateIds;   //!< [B, candidates] INT32 draft engine output.
