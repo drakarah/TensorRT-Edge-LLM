@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -839,6 +840,28 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
 
     mJump.account(context, mHostAcceptLengths.dataPointer<int32_t>(), mHostAcceptedTokenIds.dataPointer<int32_t>(),
         maxAcceptDepth);
+
+    // EDGELLM_MTP_STATS=1: accepted tokens per round (the root counts as one), logged every 64 rounds with the histogram.
+    static bool const statsEnabled = std::getenv("EDGELLM_MTP_STATS") != nullptr;
+    if (statsEnabled)
+    {
+        static int64_t rounds = 0, accepted = 0;
+        static std::vector<int64_t> histogram(32, 0);
+        int32_t const length = mHostAcceptLengths.dataPointer<int32_t>()[0];
+        ++rounds;
+        accepted += length;
+        ++histogram[std::min<int32_t>(length, 31)];
+        if (rounds % 64 == 0)
+        {
+            std::string line;
+            for (int32_t i = 1; i <= std::min<int32_t>(maxAcceptDepth, 12); ++i)
+            {
+                line += " " + std::to_string(i) + ":" + std::to_string(histogram[i]);
+            }
+            LOG_INFO("Gemma4MTPDecoder stats: %lld rounds, %.3f tokens per round, accept-length histogram%s",
+                static_cast<long long>(rounds), static_cast<double>(accepted) / rounds, line.c_str());
+        }
+    }
 
     return true;
 }

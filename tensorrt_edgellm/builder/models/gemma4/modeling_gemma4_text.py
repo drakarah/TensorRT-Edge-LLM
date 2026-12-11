@@ -17,6 +17,8 @@
 import logging
 from typing import Dict, List
 
+import os
+
 import numpy as np
 import tensorrt as trt
 
@@ -599,7 +601,10 @@ class Gemma4ForCausalLM(NetworkModule):
                     allow_eagle3=False,
                 )
             elif self.cfg.spec_decode_type == "gemma4_mtp":
-                feedback = pre_norm_hidden
+                # The assistant reads the target's final (post-norm) hidden state, the tensor the output head reads.
+                feedback = (pre_norm_hidden
+                            if os.environ.get("EDGELLM_GEMMA4_MTP_PRENORM") == "1"
+                            else hidden_states)
             else:
                 feedback = hidden_states
             outputs["hidden_states"] = feedback
