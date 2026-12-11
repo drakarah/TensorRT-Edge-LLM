@@ -433,7 +433,10 @@ class Gemma4ForCausalLM(NetworkModule):
             for index in range(ctx.cfg.num_hidden_layers)
         ]
         self.norm = Gemma4RMSNorm(ctx, "model.norm", ctx.cfg.rms_norm_eps)
-        lm_head = ("lm_head" if ctx.weights.has("lm_head.weight") else
+        # A GPTQ-quantised output head ships as lm_head.qweight/scales/qzeros (no lm_head.weight): without this check the
+        # builder fell back to the tied FP16 embedding table, a 1.3 GB read per verify pass (7.5 ms of a 44 ms round).
+        lm_head = ("lm_head" if (ctx.weights.has("lm_head.weight")
+                                 or ctx.weights.has("lm_head.qweight")) else
                    "model.embed_tokens")
         self.lm_head = layers.Linear(ctx, lm_head)
         if ctx.cfg.hidden_size_per_layer_input > 0:
