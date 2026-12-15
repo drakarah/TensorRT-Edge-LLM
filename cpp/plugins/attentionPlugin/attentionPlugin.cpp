@@ -2482,6 +2482,15 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
         };
         [[maybe_unused]] auto physicalLenForFallback
             = [&]() { return splitLenForFallback() > 0 ? runtimeSeqLen : kvCacheCapacity; };
+        // A capacity-wide split (splitSeqLen == 0) is read by kernels bounded by the per-sequence KV lengths, which exceed the live
+        // (end-index) length by at most the padded query length: gather and zero-fill only that far past the live length instead of the
+        // whole capacity (the zero-fill of a 131,072-token capacity was about 11 ms per head-512 layer on every chunked-prefill pass).
+        [[maybe_unused]] auto consumerTailForFallback
+            = [&](int32_t splitSeqLen) { return splitSeqLen > 0 ? -1 : runtimeSeqLen; };
+        // Sliding-window layers read no key older than window + query length before the live end.
+        [[maybe_unused]] auto consumerWindowForFallback = [&](int32_t splitSeqLen) {
+            return (splitSeqLen > 0 || mSlidingWindowSize <= 0) ? -1 : runtimeSeqLen + mSlidingWindowSize;
+        };
         // FMHA-v2 D512 padding reuses the vision-block kernel with full-KV intervals.
         auto paddingBlockRanges = [&]() -> std::pair<int32_t const*, int32_t const*> {
             if (mHeadSize != 512)
@@ -2634,7 +2643,8 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                     auto [kSplit, vSplit] = splitPagedKV(kvCacheTensor, pageTable,
                         kvCacheEndIdxsTensor.dataPointer<int32_t>(), maxPagesPerSeq, alignedWorkspacePtr,
                         runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize, splitSeqLen, kScale, vScale, stream,
-                        -1, -1, false, packedV4KVCache());
+                        consumerTailForFallback(splitSeqLen), consumerWindowForFallback(splitSeqLen), false,
+                        packedV4KVCache());
                     int32_t const kvExtent = physicalLenForFallback();
                     auto const [blockBegin, blockEnd]
                         = usePaddingContextMask ? paddingBlockRanges() : std::pair<int32_t const*, int32_t const*>{};
@@ -2870,7 +2880,8 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                     auto [kSplit, vSplit] = splitPagedKV(kvCacheTensor, pageTable,
                         kvCacheEndIdxsTensor.dataPointer<int32_t>(), maxPagesPerSeq, alignedWorkspacePtr,
                         runtimeBatchSize, mNumKVHeads, kvCacheCapacity, mHeadSize, splitSeqLen, kScale, vScale, stream,
-                        -1, -1, false, packedV4KVCache());
+                        consumerTailForFallback(splitSeqLen), consumerWindowForFallback(splitSeqLen), false,
+                        packedV4KVCache());
                     auto const [blockBegin, blockEnd]
                         = usePaddingContextMask ? paddingBlockRanges() : std::pair<int32_t const*, int32_t const*>{};
                     CuteDslFMHAV2Runner runner(mNumQHeads, mNumKVHeads, mHeadSize, runtimeBatchSize, runtimeSeqLen,
