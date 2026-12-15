@@ -840,7 +840,17 @@ DeploymentConfig createDeploymentConfig(std::filesystem::path const& baseConfigP
         specConfig.draftSteps = draftingStep;
         specConfig.verifyTokenCount = verifyTokenCount;
         specConfig.proposalTokenCount = proposalTokenCount;
-        specConfig.maxPathLength = std::min(proposalTokenCount + 1, verifyTokenCount);
+        // Gemma 4 MTP with a suffix draft (EDGELLM_MTP_SUFFIX_DRAFT=<chain>): a chain appended to the tree can be accepted whole, so the accepted path
+        // may be longer than the draft depth plus one (the tree keeps its shape; only the accept buffers and the KV commit path grow).
+        int32_t pathTokens = proposalTokenCount;
+        if (cfg.base.specDecodeType == SpecDecodeMode::kGemma4MTP)
+        {
+            if (char const* suffix = std::getenv("EDGELLM_MTP_SUFFIX_DRAFT"))
+            {
+                pathTokens = std::max(pathTokens, std::atoi(suffix));
+            }
+        }
+        specConfig.maxPathLength = std::min(pathTokens + 1, verifyTokenCount);
         specConfig.verifyLayout = verifyLayout;
         specConfig.draftBlockSize = draftBlockSize;
         specConfig.dsparkSchedulerMode = draftingConfig->dsparkSchedulerMode;

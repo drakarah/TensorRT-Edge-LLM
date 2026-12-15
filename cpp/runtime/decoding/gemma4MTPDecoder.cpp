@@ -92,7 +92,7 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, std::unique_
     int32_t const maxRuntimeBatchSize = mRuntime.maxRuntimeBatchSize;
     auto const& specConfig = *mRuntime.deployment.specConfig;
     int32_t const maxDraftStep = specConfig.draftSteps;
-    int32_t const maxAcceptDepth = maxDraftStep + 1;
+    int32_t const maxAcceptDepth = std::max(maxDraftStep + 1, specConfig.maxPathLength);
     // A grafting round verifies up to jumpVerifyTokenCount rows and accepts up to jumpMaxPathLength tokens.
     int32_t const verifyCapacity = std::max(maxAcceptDepth, specConfig.jumpVerifyTokenCount);
     int32_t const acceptCapacity = std::max(maxAcceptDepth, specConfig.jumpMaxPathLength);
@@ -100,7 +100,7 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, std::unique_
     mUseTree = specConfig.draftTopK > 1;
     if (char const* e = std::getenv("EDGELLM_MTP_SUFFIX_DRAFT"))
     {
-        mSuffixMaxChain = std::clamp(std::atoi(e), 0, std::min(maxDraftStep, specConfig.verifyTokenCount - 1));
+        mSuffixMaxChain = std::clamp(std::atoi(e), 0, std::min(specConfig.maxPathLength - 1, specConfig.verifyTokenCount - 1));
         if (char const* m = std::getenv("EDGELLM_MTP_SUFFIX_MIN"))
         {
             mSuffixMinChain = std::max(1, std::atoi(m));
@@ -452,7 +452,7 @@ bool Gemma4MTPDecoder::prepareSeed(DecodingInferenceContext& context)
     int32_t const activeBatchSize = context.activeBatchSize;
     int32_t const baseHiddenSize = mRuntime.deployment.specConfig->baseOutputHiddenDim;
     int32_t const draftSteps = mRuntime.deployment.specConfig->draftSteps;
-    int32_t const maxAcceptDepth = draftSteps + 1;
+    int32_t const maxAcceptDepth = std::max(draftSteps + 1, mRuntime.deployment.specConfig->maxPathLength);
 
     check::check(mSeedTokenIds.reshape({activeBatchSize}), "Tensor reshape failed");
     check::check(mDraftTokenIds.reshape({activeBatchSize, draftSteps}), "Tensor reshape failed");
@@ -867,7 +867,8 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
     // stays the deployment's: a grafted chain is still a chain, and its accepted path a prefix of it.
     SpecVerifyInputs const verify = roundVerifyInputs(activeBatchSize);
     int32_t const verifyTokenCount = verify.tokensPerRequest;
-    int32_t const maxAcceptDepth = mJump.acceptDepth(std::min(config.draftSteps + 1, config.verifyTokenCount));
+    int32_t const maxAcceptDepth
+        = mJump.acceptDepth(std::min(std::max(config.draftSteps + 1, config.maxPathLength), config.verifyTokenCount));
     int32_t const baseHiddenSize = config.baseOutputHiddenDim;
     int32_t const vocabSize = mRuntime.deployment.base.outputVocabSize;
 
