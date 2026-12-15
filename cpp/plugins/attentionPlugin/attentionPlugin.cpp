@@ -1777,7 +1777,10 @@ size_t AttentionPlugin::getWorkspaceSize(DynamicPluginTensorDesc const* inputs, 
         // shared-KV routes, gathers dense K/V.
         bool const reserveDenseKV
             = (!blackwellFMHA || mUseFMHAV2VisionBlockFMHA || (mEnableKVShared != 0 && mEnableFp8KVCache != 0))
-            && (!int8PagedPrefillEnabled() || !elidesDenseKVWorkspace());
+            && (!int8PagedPrefillEnabled() || !elidesDenseKVWorkspace())
+            // A plugin whose longest query is one token per sequence (a drafter's decode step) never runs the prefill route that
+            // gathers dense K/V: reserving [batch, 2, Hkv, capacity, D] for it cost a Gemma 4 assistant 4.7 GB at a 131,072-token capacity.
+            && maxSeqLen > 1;
         workspaceSize = getAttentionWorkspaceSize(maxBatchSize, maxSeqLen, maxKVCacheCapacity, mNumQHeads, mNumKVHeads,
             mHeadSize, blackwellFMHA, mEnableFp8KVCache,
             mEnableVisionBlockAttention != 0 || mEnableContextMaskSelector != 0, ctmWorkspaceElems, reserveDenseKV);

@@ -937,7 +937,14 @@ def _setup_llm_profiles(builder, config, network, cfg: DeviceConfig,
         generation_range = ragged.DecoderProfileRange(
             generation_range.num_sequences, proposal_tokens,
             generation_range.query_offsets, proposal_tokens)
-    proposal_context_range = generation_range if block_draft else prefill_range
+    # The Gemma 4 MTP assistant only ever decodes (it reads the target's KV and the runtime binds its decode profile): a context profile of
+    # max_input_len tokens made TensorRT size its execution context for a prefill, 4.7 GB at a 131,072-token KV capacity.
+    decode_only_draft = (args.resolved_spec_role == contracts.SpecRole.DRAFT
+                         and args.spec_type == "gemma4_mtp")
+    if decode_only_draft:
+        prefill_range = generation_range  # every input of the context profile gets the decode extents
+    proposal_context_range = (generation_range if block_draft
+                              or decode_only_draft else prefill_range)
 
     delta_context_tokens = (
         1,
