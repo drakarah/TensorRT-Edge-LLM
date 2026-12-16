@@ -547,8 +547,15 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, DeploymentOpti
               getTopKtopPSamplingWorkspaceSize(inklingSamplingRows, mDeployment.base.outputVocabSize,
                   SamplingParams(inklingSamplingRows, mDeployment.base.outputVocabSize, 1.0f, 20, 0.95f)))
         : 0U;
+    // Gemma4 MTP tree: sampled acceptance takes the target's top-k support (up to 128) at every verify row.
+    bool const isGemma4MtpTree = hasDraft && mDeployment.specDecodeMode() == SpecDecodeMode::kGemma4MTP
+        && mDeployment.specConfig->draftTopK > 1;
+    size_t const gemma4TreeTopKWorkspaceSize = isGemma4MtpTree
+        ? getSelectAllTopKWorkspaceSize(mMaxRuntimeBatchSize * mDeployment.specConfig->verifyTokenCount,
+              mDeployment.base.outputVocabSize, kDSparkMaxSparseTopK)
+        : 0;
     size_t const maxSamplingWorkspaceSize = hasDraft
-        ? std::max({vanillaSamplingWorkspaceSize, mtpSamplingWorkspaceSize,
+        ? std::max({vanillaSamplingWorkspaceSize, mtpSamplingWorkspaceSize, gemma4TreeTopKWorkspaceSize,
               getSelectAllTopKWorkspaceSize(vanillaSamplingRows, mDeployment.base.outputVocabSize, 1),
               draftTopKWorkspaceSize, dsparkBaseTopKWorkspaceSize, dflash2TopPWorkspaceSize})
         : std::max(vanillaSamplingWorkspaceSize, inklingSamplingWorkspaceSize);
@@ -4425,8 +4432,6 @@ bool LLMRankRuntime::validateRequestConfig(LLMGenerationRequest const& request)
             "build a standalone target engine for target-only inference.");
         return false;
     }
-    bool const gemma4MtpTree = mDeployment.specDecodeMode() == SpecDecodeMode::kGemma4MTP
-        && mDeployment.specConfig.has_value() && mDeployment.specConfig->draftTopK > 1;
     // The sampler's domain: rejected here rather than thrown from inside a step, where it would fail
     // every resident. Top-k has no upper bound here; rowSamplingParamsFor clamps it.
     if (!std::isfinite(request.temperature) || request.temperature < 0.0F)
@@ -4437,13 +4442,6 @@ bool LLMRankRuntime::validateRequestConfig(LLMGenerationRequest const& request)
     if (!std::isfinite(request.topP) || request.topP <= 0.0F || request.topP > 1.0F)
     {
         LOG_ERROR("topP must be in (0, 1]; got %f.", static_cast<double>(request.topP));
-        return false;
-    }
-    if (gemma4MtpTree && shouldUseNonGreedySampling(request.temperature, request.topK, request.topP))
-    {
-        LOG_ERROR(
-            "Gemma4 MTP tree decoding supports greedy requests only. Build a standalone target engine for "
-            "non-greedy sampling.");
         return false;
     }
     if (hasGuidedDecoding(request))

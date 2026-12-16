@@ -26,10 +26,13 @@
 #include "common/mathUtils.h"
 #include "kernels/embeddingKernels/embeddingKernels.h"
 #include "kernels/speculative/batchEvictKernels.h"
+#include "kernels/speculative/dflash2TreeAccept.h"
 #include "kernels/speculative/ddtreeKernels.h"
+#include "kernels/speculative/requestStableRngKernels.h"
 #include "kernels/speculative/dflashRuntimeKernels.h"
 #include "kernels/speculative/gemma4MTPRuntimeKernels.h"
 #include "kernels/speculative/speculativeKernels.h"
+#include "kernels/speculative/speculativeSampling.h"
 #include "profiling/metrics.h"
 #include "profiling/nvtx_wrapper.h"
 #include "profiling/timer.h"
@@ -37,6 +40,7 @@
 #include "runtime/decoding/guidedDecoder.h"
 #include "runtime/decoding/logitBias.h"
 #include "runtime/decoding/penalty.h"
+#include "runtime/decoding/requestStableRng.h"
 #include "runtime/state/pipelineIO.h"
 #include "sampler/sampling.h"
 
@@ -151,6 +155,21 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, std::unique_
         trt_edgellm::DataType::kINT32, "Gemma4MTP::hostAcceptedTokenIds");
     mArgmaxScratch = Tensor(
         {maxRuntimeBatchSize * verifyCapacity}, DeviceType::kGPU, trt_edgellm::DataType::kINT32, "Gemma4MTP::argmax");
+    if (mUseTree)
+    {
+        constexpr int32_t kMaxTargetTopK{128};
+        int32_t const depth = std::max(1, maxAcceptDepth - 1);
+        int64_t const rows = static_cast<int64_t>(maxRuntimeBatchSize) * verifyCapacity;
+        mTargetTopKValues = Tensor({rows, kMaxTargetTopK}, DeviceType::kGPU, trt_edgellm::DataType::kFLOAT, "Gemma4MTP::targetTopKValues");
+        mTargetTopKIds = Tensor({rows, kMaxTargetTopK}, DeviceType::kGPU, trt_edgellm::DataType::kINT32, "Gemma4MTP::targetTopKIds");
+        mTargetTopKProbs = Tensor({rows, kMaxTargetTopK}, DeviceType::kGPU, trt_edgellm::DataType::kFLOAT, "Gemma4MTP::targetTopKProbs");
+        mProposalUniforms = Tensor({maxRuntimeBatchSize, depth}, DeviceType::kGPU, trt_edgellm::DataType::kFLOAT, "Gemma4MTP::proposalUniforms");
+        mAcceptUniforms = Tensor({maxRuntimeBatchSize, 2 * depth + 1}, DeviceType::kGPU, trt_edgellm::DataType::kFLOAT, "Gemma4MTP::acceptUniforms");
+        mRequestSeeds = Tensor({maxRuntimeBatchSize}, DeviceType::kGPU, trt_edgellm::DataType::kINT64, "Gemma4MTP::requestSeeds");
+        mNextAbsolutePositions = Tensor({maxRuntimeBatchSize}, DeviceType::kGPU, trt_edgellm::DataType::kINT64, "Gemma4MTP::nextAbsolutePositions");
+        mHostRequestSeeds = Tensor({maxRuntimeBatchSize}, DeviceType::kCPU, trt_edgellm::DataType::kINT64, "Gemma4MTP::hostRequestSeeds");
+        mHostNextAbsolutePositions = Tensor({maxRuntimeBatchSize}, DeviceType::kCPU, trt_edgellm::DataType::kINT64, "Gemma4MTP::hostNextAbsolutePositions");
+    }
     mAcceptedHiddenStates
         = Tensor({maxRuntimeBatchSize * acceptCapacity, mRuntime.deployment.specConfig->baseOutputHiddenDim},
             DeviceType::kGPU, trt_edgellm::DataType::kHALF, "Gemma4MTP::acceptedHidden");
@@ -204,11 +223,11 @@ DecodingKvHeadroomPolicy Gemma4MTPDecoder::kvHeadroom() const
 
 bool Gemma4MTPDecoder::decodeStep(DecodingInferenceContext& context)
 {
-    if (mUseTree && ::trt_edgellm::shouldUseNonGreedySampling(context.uniformSamplingParams()))
+    if (!mUseTree && ::trt_edgellm::shouldUseNonGreedySampling(context.uniformSamplingParams()))
     {
         LOG_ERROR(
-            "Gemma4MTPDecoder: tree drafting supports greedy decoding only; build a standalone target engine "
-            "for non-greedy sampling.");
+            "Gemma4MTPDecoder: chain drafting supports greedy decoding only; use draft-top-k >= 2 (a draft tree verifies "
+            "sampled requests losslessly) or build a standalone target engine for non-greedy sampling.");
         return false;
     }
     NVTX_SCOPED_RANGE(nvtx_gemma4_mtp_decode, "Gemma4MTPDecoder::decodeStep", nvtx_colors::GREEN);
@@ -916,8 +935,52 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
             activeBatchSize, verifyTokenCount, context.stream);
     }
 
+    RowSamplingParams const shared = context.uniformSamplingParams();
+    bool const sampledRound = mUseTree && ::trt_edgellm::shouldUseNonGreedySampling(shared) && !mJump.wide();
     Tensor targetTokenIds;
-    if (mUseTree)
+    if (sampledRound)
+    {
+        // Lossless sampled tree acceptance: draw the target token at every visited node from its (temperature, top-p, top-k)
+        // distribution and follow the child that carries it. The support is bounded to the request's top-k; without one
+        // the 128 most likely tokens (the mass beyond is negligible at the usual temperatures).
+        int32_t const targetTopK = shared.topK >= 1 ? std::min<int32_t>(static_cast<int32_t>(shared.topK), 128) : 128;
+        int32_t const targetRows = activeBatchSize * verifyTokenCount;
+        int32_t const depth = std::max(1, maxAcceptDepth - 1);
+        check::check(mRuntime.base.pipelineIO.outputLogits.reshape({targetRows, vocabSize}), "Tensor reshape failed");
+        check::check(mTargetTopKValues.reshape({targetRows, targetTopK}) && mTargetTopKIds.reshape({targetRows, targetTopK})
+                && mTargetTopKProbs.reshape({targetRows, targetTopK}),
+            "Tensor reshape failed");
+        selectAllTopK(mRuntime.base.pipelineIO.outputLogits, std::ref(mTargetTopKValues), mTargetTopKIds, targetTopK,
+            mRuntime.sampling.workspace, context.stream);
+        kernel::speculativeNormalizeTopKTopP(
+            mTargetTopKValues, mTargetTopKProbs, shared.temperature, shared.topP, context.stream);
+        check::check(mTargetTopKProbs.reshape({activeBatchSize, verifyTokenCount, targetTopK})
+                && mTargetTopKIds.reshape({activeBatchSize, verifyTokenCount, targetTopK}),
+            "Tensor reshape failed");
+        check::check(mHostRequestSeeds.reshape({activeBatchSize}) && mHostNextAbsolutePositions.reshape({activeBatchSize})
+                && mRequestSeeds.reshape({activeBatchSize}) && mNextAbsolutePositions.reshape({activeBatchSize})
+                && mProposalUniforms.reshape({activeBatchSize, depth}) && mAcceptUniforms.reshape({activeBatchSize, 2 * depth + 1}),
+            "Tensor reshape failed");
+        for (int32_t b = 0; b < activeBatchSize; ++b)
+        {
+            mHostRequestSeeds.dataPointer<int64_t>()[b] = static_cast<int64_t>(context.samplingSeeds[b]);
+            mHostNextAbsolutePositions.dataPointer<int64_t>()[b] = static_cast<int64_t>(requestStableNextAbsolutePosition(
+                context.rawBatchedInputIds[b].size(), context.currentGenerateLengths[b]));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(mRequestSeeds.rawPointer(), mHostRequestSeeds.rawPointer(),
+            activeBatchSize * sizeof(int64_t), cudaMemcpyHostToDevice, context.stream));
+        CUDA_CHECK(cudaMemcpyAsync(mNextAbsolutePositions.rawPointer(), mHostNextAbsolutePositions.rawPointer(),
+            activeBatchSize * sizeof(int64_t), cudaMemcpyHostToDevice, context.stream));
+        kernel::launchRequestStableSpecUniforms(reinterpret_cast<uint64_t const*>(mRequestSeeds.rawPointer()),
+            reinterpret_cast<uint64_t const*>(mNextAbsolutePositions.rawPointer()),
+            mProposalUniforms.dataPointer<float>(), mAcceptUniforms.dataPointer<float>(), activeBatchSize, depth,
+            context.stream);
+        kernel::dflash2TreeSampleAccept(mTargetTopKProbs, mTargetTopKIds, verify.tokenIds, *verify.parentIds,
+            *verify.executionValidTokenCounts, mAcceptUniforms, depth, /*greedy=*/false, nullptr, mAcceptedTokenIds,
+            mAcceptedTokenIndices, mAcceptLength, context.stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    else if (mUseTree)
     {
         check::check(mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize * verifyTokenCount, vocabSize}),
             "Tensor reshape failed");
@@ -935,10 +998,13 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
     }
     // A grafting round's forced tokens are read off the accepted rows, which a chain commit does not need otherwise.
     Tensor* const acceptedRows = mUseTree || mJump.wide() ? &mAcceptedTokenIndices : nullptr;
-    spec_decode::accept(
-        GreedyAcceptInputs{verify, targetTokenIds, verify.executionValidTokenCounts, mJump.forcedFlags()},
-        mAcceptedTokenIds, mAcceptLength, acceptedRows, context.stream,
-        decoder_utils::forcedAcceptanceLength(mRuntime, context));
+    if (!sampledRound)
+    {
+        spec_decode::accept(
+            GreedyAcceptInputs{verify, targetTokenIds, verify.executionValidTokenCounts, mJump.forcedFlags()},
+            mAcceptedTokenIds, mAcceptLength, acceptedRows, context.stream,
+            decoder_utils::forcedAcceptanceLength(mRuntime, context));
+    }
 
     decoder_utils::clampAcceptLengthsToRemainingGeneration(context, mAcceptLength, context.stream);
 

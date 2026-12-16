@@ -60,8 +60,10 @@ public:
     DecodingStrategyCapabilities capabilities() const noexcept override
     {
         // The paired speculative base is not a standalone target engine, so VanillaDecoder fallback is invalid.
-        return {/*.ownsBaseVerificationCudaGraphs=*/false, /*.supportsLosslessSampling=*/false,
-            /*.maxSamplingSupport=*/0, /*.fallbackToVanillaForNonGreedySampling=*/false};
+        // A draft tree verifies by sampling the target token at every visited node and following the child that carries it
+        // (lossless); that needs a bounded sampling support. A chain (draft-top-k 1) stays greedy-only.
+        return {/*.ownsBaseVerificationCudaGraphs=*/false, /*.supportsLosslessSampling=*/mUseTree,
+            /*.maxSamplingSupport=*/mUseTree ? 128 : 0, /*.fallbackToVanillaForNonGreedySampling=*/false};
     }
 
     DecodingKvHeadroomPolicy kvHeadroom() const override;
@@ -115,6 +117,16 @@ private:
     Tensor mHostSeatStaging;                  //!< [B, 2] INT32 pinned; seatRow() only.
     Tensor mHostAcceptedTokenIds;             //!< [B, max(P + 1, W)] INT32 host staging.
     Tensor mArgmaxScratch;                    //!< [B * max(P + 1, J)] INT32 chain target token IDs.
+    // Sampled tree acceptance (tree drafting only): the target's top-k support per verify row, the request-stable uniforms and seeds.
+    Tensor mTargetTopKValues; //!< [B * N, 128] FP32
+    Tensor mTargetTopKIds;    //!< [B * N, 128] INT32
+    Tensor mTargetTopKProbs;  //!< [B * N, 128] FP32
+    Tensor mProposalUniforms; //!< [B, depth] FP32 (written with the accept uniforms, not used)
+    Tensor mAcceptUniforms;   //!< [B, 2 * depth + 1] FP32
+    Tensor mRequestSeeds;     //!< [B] INT64
+    Tensor mNextAbsolutePositions;     //!< [B] INT64
+    Tensor mHostRequestSeeds;          //!< [B] INT64
+    Tensor mHostNextAbsolutePositions; //!< [B] INT64
     //! Target hidden states of each row's last accepted span, [maxBatch * max(P + 1, W), baseOutputHiddenDim]; a
     //! seated prefill overwrites the pipeline's baseHiddenStates between decode steps.
     Tensor mAcceptedHiddenStates;
