@@ -164,7 +164,7 @@ def main() -> None:
     with open(os.path.join(args.dst, "config.json"), "w") as f:
         json.dump(config, f, indent=2)
     for name in os.listdir(args.src):
-        if name not in ("model.safetensors", "config.json"):
+        if name not in ("model.safetensors", "config.json") and os.path.isfile(os.path.join(args.src, name)):
             shutil.copy(os.path.join(args.src, name),
                         os.path.join(args.dst, name))
     print(
