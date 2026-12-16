@@ -145,6 +145,10 @@ private:
     int32_t mSuffixMaxChain{0};  //!< 0 = suffix draft off.
     int32_t mSuffixMinChain{2};
     bool mChainActive{false};
+    //! EDGELLM_MTP_VERIFY_SMALL=<nodes>: a round whose suffix chain is shorter verifies only this many tree nodes (0 = off);
+    //! mRoundVerify is the tree width of the round being built.
+    int32_t mVerifySmall{0};
+    int32_t mRoundVerify{0};
     Tensor mChainIds;     //!< [B, maxChain] INT32 appended chain.
     Tensor mChainLengths; //!< [B] INT32.
     //! Sparse assistant logits: the draft engine also emits the token id of each logits column.

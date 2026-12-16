@@ -97,6 +97,7 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, std::unique_
     auto const& specConfig = *mRuntime.deployment.specConfig;
     int32_t const maxDraftStep = specConfig.draftSteps;
     int32_t const maxAcceptDepth = std::max(maxDraftStep + 1, specConfig.maxPathLength);
+    mRoundVerify = specConfig.verifyTokenCount;
     // A grafting round verifies up to jumpVerifyTokenCount rows and accepts up to jumpMaxPathLength tokens.
     int32_t const verifyCapacity = std::max(maxAcceptDepth, specConfig.jumpVerifyTokenCount);
     int32_t const acceptCapacity = std::max(maxAcceptDepth, specConfig.jumpMaxPathLength);
@@ -118,6 +119,16 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, std::unique_
                 "Gemma4MTP::chainLengths");
             LOG_INFO("Gemma4MTPDecoder: suffix draft on (chain up to %d tokens, at least %d).", mSuffixMaxChain,
                 mSuffixMinChain);
+        }
+    }
+    if (char const* e = std::getenv("EDGELLM_MTP_VERIFY_SMALL"); e != nullptr && mUseTree && mSuffixMaxChain > 0)
+    {
+        int32_t const small = std::atoi(e);
+        if (small > maxDraftStep + 1 && small < specConfig.verifyTokenCount)
+        {
+            mVerifySmall = small;
+            LOG_INFO("Gemma4MTPDecoder: rounds without a long suffix chain verify %d tree nodes instead of %d.", small,
+                specConfig.verifyTokenCount);
         }
     }
     int32_t const maxPhysicalTokens = maxRuntimeBatchSize * maxAcceptDepth;
@@ -284,6 +295,10 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
     // A deployment that can jump also verifies grafting rounds at jumpVerifyTokenCount rows.
     std::vector<int32_t> verifyWidths{specConfig.verifyTokenCount};
     mJump.addGraphTiers(verifyWidths, nullptr);
+    if (mVerifySmall > 0)
+    {
+        verifyWidths.push_back(mVerifySmall);
+    }
 
     for (int32_t batchSize = 1; batchSize <= mRuntime.maxRuntimeBatchSize; ++batchSize)
     {
@@ -327,6 +342,7 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
         for (int32_t const verifyTokenCount : verifyWidths)
         {
             bool const wide = verifyTokenCount > specConfig.verifyTokenCount;
+            mRoundVerify = verifyTokenCount <= specConfig.verifyTokenCount ? verifyTokenCount : specConfig.verifyTokenCount;
             auto& io = mRuntime.base.pipelineIO;
             if (mUseTree && !wide)
             {
@@ -359,7 +375,7 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
                 = !mUseTree ? mVerifyTokenIds : (wide ? mRuntime.preprocess.idsInput : mTreeTokenIds);
             SpecVerifyInputs const verify{verifyIds, mUseTree && !wide ? &mValidCounts : nullptr,
                 mUseTree ? &io.specTreeParentIds : nullptr, mUseTree ? &io.specTreeDepths : nullptr, batchSize,
-                verifyTokenCount, specConfig.maxPathLength, specConfig.verifyLayout, mUseTree};
+                verifyTokenCount, std::min(specConfig.maxPathLength, verifyTokenCount), specConfig.verifyLayout, mUseTree};
             ELLM_CHECK(!mRuntime.deployment.base.gemmaPleEnabled || mRuntime.preprocess.gemma4Ple,
                 "Gemma4 MTP base requires its configured PLE preprocessor");
             spec_decode::prepareTargetVerifyInputs(verify, mRuntime, captureContext, 0);
@@ -368,6 +384,7 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
         }
     }
 
+    mRoundVerify = specConfig.verifyTokenCount;
     LOG_INFO("Gemma4MTPDecoder: CUDA graph capture complete (draft=%s, baseVerify=%s)",
         draftCaptureStatus ? "ok" : "FAILED", baseVerificationCaptureStatus ? "ok" : "FAILED");
 
@@ -747,7 +764,7 @@ bool Gemma4MTPDecoder::buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream
     NVTX_SCOPED_RANGE(nvtx_gemma4_mtp_tree_build, "Gemma4MTPDecoder::buildTreeVerifyInputs", nvtx_colors::LIGHT_ORANGE);
 
     auto const& config = *mRuntime.deployment.specConfig;
-    int32_t const verifyTokenCount = config.verifyTokenCount;
+    int32_t const verifyTokenCount = mRoundVerify > 0 ? mRoundVerify : config.verifyTokenCount;
     int32_t const proposalDepthSize = config.draftSteps + 1;
     int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
 
@@ -809,6 +826,9 @@ bool Gemma4MTPDecoder::runBaseVerification(DecodingInferenceContext& context)
     if (mUseTree)
     {
         prepareSuffixChain(context);
+        mRoundVerify = mVerifySmall > 0 && activeBatchSize == 1 && (mChainActive ? gStatsChainLength : 0) < mVerifySmall
+            ? mVerifySmall
+            : mRuntime.deployment.specConfig->verifyTokenCount;
         buildTreeVerifyInputs(activeBatchSize, context.stream);
         mChainActive = false;
     }
@@ -987,9 +1007,9 @@ SpecVerifyInputs Gemma4MTPDecoder::roundVerifyInputs(int32_t activeBatchSize) co
     Tensor const& tokenIds
         = !mUseTree ? mVerifyTokenIds : (mJump.wide() ? mRuntime.preprocess.idsInput : mTreeTokenIds);
     Tensor const* const validCounts = mJump.validCounts(mUseTree ? &mValidCounts : nullptr);
-    int32_t const width = mJump.verifyWidth(config.verifyTokenCount);
+    int32_t const width = mJump.verifyWidth(mRoundVerify > 0 ? mRoundVerify : config.verifyTokenCount);
     return SpecVerifyInputs{tokenIds, validCounts, mUseTree ? &io.specTreeParentIds : nullptr,
-        mUseTree ? &io.specTreeDepths : nullptr, activeBatchSize, width, config.maxPathLength, config.verifyLayout,
+        mUseTree ? &io.specTreeDepths : nullptr, activeBatchSize, width, std::min(config.maxPathLength, width), config.verifyLayout,
         mUseTree};
 }
 
@@ -1002,7 +1022,7 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
     SpecVerifyInputs const verify = roundVerifyInputs(activeBatchSize);
     int32_t const verifyTokenCount = verify.tokensPerRequest;
     int32_t const maxAcceptDepth
-        = mJump.acceptDepth(std::min(std::max(config.draftSteps + 1, config.maxPathLength), config.verifyTokenCount));
+        = mJump.acceptDepth(std::min(std::max(config.draftSteps + 1, config.maxPathLength), verifyTokenCount));
     int32_t const baseHiddenSize = config.baseOutputHiddenDim;
     int32_t const vocabSize = mRuntime.deployment.base.outputVocabSize;
 
