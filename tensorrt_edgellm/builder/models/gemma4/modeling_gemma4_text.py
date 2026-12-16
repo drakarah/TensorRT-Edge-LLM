@@ -15,6 +15,7 @@
 """Gemma4 text checkpoint-direct graph."""
 
 import logging
+from functools import partial
 from typing import Dict, List
 
 import os
@@ -26,6 +27,9 @@ from ...core import quantization
 from ...ops import GatedExperts, Module, NetworkModule
 from ...ops import functional as F
 from ...ops import pack_qkv, prepare_gated_nvfp4_a16_weights
+from ...ops.moe import gated_w4a16_group_size, prepare_gated_w4a16_weights
+from ...ops import prepare_gated_int4_weights
+from ..qwen3_moe import weights as int4_conversion
 from ...ops.ragged import RaggedDecoderInputs, add_ragged_decoder_inputs
 from . import modeling_gemma4_layers as layers
 from . import weights as weight_conversion
@@ -192,6 +196,12 @@ class Gemma4TextExperts(GatedExperts):
     def _has_packed_nvfp4(self) -> bool:
         return self.weights.is_nvfp4(self.key("0.up_proj"))
 
+    def uses_int4_from_dense(self) -> bool:
+        """Unquantised experts on a device without NVFP4 MoE kernels run as INT4 (EDGELLM_GEMMA4_MOE_FORMAT=nvfp4 keeps NVFP4)."""
+        return (self.quant_type() == quantization.QUANT_FP16
+                and not self._has_packed_nvfp4() and not self.ctx.options.sm12x
+                and os.environ.get("EDGELLM_GEMMA4_MOE_FORMAT", "int4") != "nvfp4")
+
     def plugin_intermediate_size(self) -> int:
         alignment = (128 if self.quant_type() == quantization.QUANT_NVFP4_A16
                      or self.ctx.options.sm12x else 64)
@@ -327,6 +337,90 @@ class Gemma4TextRouter(Module):
 class Gemma4TextMoE(Module):
     """Gemma4 router and expert collection."""
 
+    def _int4_moe_from_gptq(self, router_logits, expert_input):
+        """GPTQ INT4 experts (tools: scripts/quantize_gemma4_moe.py) as Marlin INT4, bound to the checkpoint at run time.
+
+        The per-expert output scale of the original checkpoint is already folded into down_proj there.
+        """
+        cfg = self.cfg
+
+        def materialize():
+            load_projection = partial(self.weights.gptq_expert_projection,
+                                      self.experts.prefix)
+            return prepare_gated_int4_weights(self.ctx, load_projection)
+
+        moe_weights = self.weights.parameter_value(
+            "int4_moe", self.experts.prefix,
+            lambda: int4_conversion.int4_expert_specs(
+                self.weights, self.experts.prefix, cfg.num_experts),
+            materialize)
+        bindings = int4_conversion.int4_expert_bindings(
+            self.weights, self.experts.prefix, cfg.num_experts, cfg.group_size,
+            cfg.quant.gptq_zero_point_offset)
+        return F.int4_moe(router_logits,
+                          expert_input,
+                          moe_weights,
+                          cfg.num_experts,
+                          cfg.num_experts_per_tok,
+                          cfg.hidden_size,
+                          cfg.moe_intermediate_size,
+                          cfg.group_size,
+                          weight_prefix=self.experts.prefix,
+                          weight_bindings=bindings,
+                          zero_point_offset=cfg.quant.gptq_zero_point_offset,
+                          activation_type=F.MoeActivation.GEGLU)
+
+    def _int4_moe_from_dense(self, router_logits, expert_input):
+        """BF16/FP16 experts as Marlin INT4 (round-to-nearest, group 64) for the Orin, which has no NVFP4 MoE kernel.
+
+        Gemma weights the selected experts by softmax(top-k logits) * per_expert_scale; the plugin renormalises the top-k softmax
+        itself, so the per-expert scale is folded into the down projection (exact before quantisation).
+        """
+        cfg = self.cfg
+        group_size = gated_w4a16_group_size(cfg.hidden_size,
+                                            cfg.moe_intermediate_size)
+        scale_key = self.key("router.per_expert_scale")
+        expert_scale = (self.weights.f32(scale_key)
+                        if self.weights.has(scale_key) else np.ones(
+                            cfg.num_experts, dtype=np.float32))
+        fused = {}
+
+        def load_expert(expert_index: int) -> dict:
+            if "gate_up" not in fused and self.weights.has(
+                    self.experts.key("gate_up_proj")):
+                fused["gate_up"] = self.weights.f32(
+                    self.experts.key("gate_up_proj"))
+                fused["down"] = self.weights.f32(self.experts.key("down_proj"))
+            if "gate_up" in fused:
+                gate, up = np.split(fused["gate_up"][expert_index], 2, axis=0)
+                dense = {
+                    "gate": np.ascontiguousarray(gate),
+                    "up": np.ascontiguousarray(up),
+                    "down": np.ascontiguousarray(fused["down"][expert_index]),
+                }
+            else:
+                dense = self.experts.load_expert_dense(expert_index)
+            dense["down"] = np.ascontiguousarray(
+                dense["down"] * np.float32(expert_scale[expert_index]))
+            return dense
+
+        weights = prepare_gated_w4a16_weights(self.ctx,
+                                              self.experts,
+                                              group_size=group_size,
+                                              load_expert=load_expert)
+        return F.int4_moe(router_logits,
+                          expert_input,
+                          weights,
+                          cfg.num_experts,
+                          cfg.num_experts_per_tok,
+                          cfg.hidden_size,
+                          cfg.moe_intermediate_size,
+                          group_size,
+                          weight_prefix=self.experts.prefix,
+                          weight_bindings={},
+                          zero_point_offset=0,
+                          activation_type=F.MoeActivation.GEGLU)
+
     def __init__(self, ctx, prefix: str) -> None:
         super().__init__(ctx, prefix)
         self.router = Gemma4TextRouter(ctx, self.key("router"))
@@ -335,6 +429,10 @@ class Gemma4TextMoE(Module):
     def forward(self, expert_input, router_input):
         cfg = self.cfg
         router_logits = self.router(router_input)
+        if self.experts.quant_type() == quantization.QUANT_INT4_GPTQ:
+            return self._int4_moe_from_gptq(router_logits, expert_input)
+        if self.experts.uses_int4_from_dense():
+            return self._int4_moe_from_dense(router_logits, expert_input)
         packed_weights, bindings = self.experts.parameters(
             self.key("router.per_expert_scale"))
         if self.experts.quant_type() == quantization.QUANT_NVFP4_A16:
