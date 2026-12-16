@@ -641,9 +641,12 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
     return true;
 }
 
+static int32_t gStatsChainLength = 0; // chain length of the round being verified (EDGELLM_MTP_STATS only)
+
 bool Gemma4MTPDecoder::prepareSuffixChain(DecodingInferenceContext& context)
 {
     mChainActive = false;
+    gStatsChainLength = 0;
     // A guided (JSON schema) request keeps its chain: verification masks every tree node, chain nodes included, with the grammar,
     // so a chain token the grammar forbids is simply not accepted. EDGELLM_MTP_SUFFIX_GUIDED=0 switches suffix drafts off for them.
     static bool const guidedChain = [] {
@@ -655,13 +658,28 @@ bool Gemma4MTPDecoder::prepareSuffixChain(DecodingInferenceContext& context)
     {
         return false;
     }
-    // Outputs of the running request feed the index (the prompt is not indexed: it gave no gain on the legacy engine).
+    // Outputs of the running request feed the index (the prompt is indexed only with EDGELLM_MTP_SUFFIX_PROMPT).
     std::vector<int32_t> const& tokens = context.tokenIds[0];
     int32_t const generated = std::min<int32_t>(context.currentGenerateLengths[0], static_cast<int32_t>(tokens.size()));
     mLookupIndexed = std::min(mLookupIndexed, generated);
+    if (generated <= 1)
+    {
+        mLookupIndexed = 0; // the first round of a request (one token generated): start a new sequence in the index, index the prompt
+    }
     if (mLookupIndexed == 0)
     {
         mLookupCache.beginSequence();
+        // EDGELLM_MTP_SUFFIX_PROMPT=<n>: the last n prompt tokens are a draft source too (code edits and answers that quote the prompt copy long spans from it).
+        static int32_t const promptMax = [] {
+            char const* e = std::getenv("EDGELLM_MTP_SUFFIX_PROMPT");
+            return e ? std::max(0, std::atoi(e)) : 0;
+        }();
+        size_t const promptEnd = tokens.size() - generated;
+        size_t const promptBegin = promptEnd > static_cast<size_t>(promptMax) ? promptEnd - static_cast<size_t>(promptMax) : 0;
+        for (size_t pos = promptBegin; promptMax > 0 && pos < promptEnd; ++pos)
+        {
+            mLookupCache.append(tokens[pos]);
+        }
     }
     for (size_t pos = tokens.size() - generated + mLookupIndexed; pos < tokens.size(); ++pos)
     {
@@ -669,9 +687,24 @@ bool Gemma4MTPDecoder::prepareSuffixChain(DecodingInferenceContext& context)
     }
     mLookupIndexed = generated;
 
-    int32_t match = 0;
+    // propose(), not proposeWithMatch(): the latter pads a looping match out to the full chain, and a long speculative chain takes
+    // the verify budget from the tree (measured on the 12B: tokens per round 2.98 without suffix drafts, 2.54 with padded chains).
     std::vector<int32_t> proposal
-        = mLookupCache.proposeWithMatch(tokens.data(), static_cast<int32_t>(tokens.size()), mSuffixMaxChain, match);
+        = mLookupCache.propose(tokens.data(), static_cast<int32_t>(tokens.size()), mSuffixMaxChain);
+    // EDGELLM_MTP_SUFFIX_MATCH=<n>: only a match of at least n trailing tokens gets a chain (a weak match costs the tree its verify budget).
+    static int32_t const minMatch = [] {
+        char const* e = std::getenv("EDGELLM_MTP_SUFFIX_MATCH");
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    if (minMatch > 0 && !proposal.empty())
+    {
+        int32_t match = 0;
+        mLookupCache.proposeWithMatch(tokens.data(), static_cast<int32_t>(tokens.size()), 1, match);
+        if (match < minMatch)
+        {
+            proposal.clear();
+        }
+    }
     if (static_cast<int32_t>(proposal.size()) < mSuffixMinChain)
     {
         return false;
@@ -686,6 +719,7 @@ bool Gemma4MTPDecoder::prepareSuffixChain(DecodingInferenceContext& context)
     CUDA_CHECK(cudaMemcpyAsync(mChainLengths.rawPointer(), &length, sizeof(int32_t), cudaMemcpyHostToDevice, context.stream));
     // pageable host memory: the copies are staged before they return
     mChainActive = true;
+    gStatsChainLength = length;
     return true;
 }
 
@@ -966,11 +1000,17 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
     static bool const statsEnabled = std::getenv("EDGELLM_MTP_STATS") != nullptr;
     if (statsEnabled)
     {
-        static int64_t rounds = 0, accepted = 0;
+        static int64_t rounds = 0, accepted = 0, chainRounds = 0, chainLen = 0, chainAccepted = 0;
         static std::vector<int64_t> histogram(32, 0);
         int32_t const length = mHostAcceptLengths.dataPointer<int32_t>()[0];
         ++rounds;
         accepted += length;
+        if (gStatsChainLength > 0)
+        {
+            ++chainRounds;
+            chainLen += gStatsChainLength;
+            chainAccepted += length;
+        }
         ++histogram[std::min<int32_t>(length, 31)];
         if (rounds % 64 == 0)
         {
@@ -979,8 +1019,10 @@ bool Gemma4MTPDecoder::acceptAndCommit(DecodingInferenceContext& context)
             {
                 line += " " + std::to_string(i) + ":" + std::to_string(histogram[i]);
             }
-            LOG_INFO("Gemma4MTPDecoder stats: %lld rounds, %.3f tokens per round, accept-length histogram%s",
-                static_cast<long long>(rounds), static_cast<double>(accepted) / rounds, line.c_str());
+            LOG_INFO("Gemma4MTPDecoder stats: %lld rounds, %.3f tokens per round, accept-length histogram%s; chain rounds %lld (mean chain %.1f, mean accepted %.2f)",
+                static_cast<long long>(rounds), static_cast<double>(accepted) / rounds, line.c_str(),
+                static_cast<long long>(chainRounds), chainRounds ? static_cast<double>(chainLen) / chainRounds : 0.0,
+                chainRounds ? static_cast<double>(chainAccepted) / chainRounds : 0.0);
         }
     }
 
