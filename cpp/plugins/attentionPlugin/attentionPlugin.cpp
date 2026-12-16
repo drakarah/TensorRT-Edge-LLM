@@ -1758,6 +1758,17 @@ size_t AttentionPlugin::getWorkspaceSize(DynamicPluginTensorDesc const* inputs, 
         // W + current-sequence scratch, so neither policy needs a dense max-sequence KV workspace.
         workspaceSize = getSwaKVCacheWorkspaceSize(maxBatchSize, maxSeqLen, mSlidingWindowSize, mNumQHeads, mNumKVHeads,
             mHeadSize, mEnableVisionBlockAttention != 0);
+        // A quantised (INT8/FP8) pool is not read natively in full-cache mode (a context-cache lease): chunked prefill gathers
+        // it into dense FP16 K/V over the whole page-table width. Without this reservation the gather ran past a
+        // window-sized workspace and overwrote the buffers behind it (Gemma 4 12B, INT8 KV: wrong answers from about
+        // 7,800 tokens, where the shared workspace of the global layers ran out).
+        if (quantizedKVCache() && maxSeqLen > 1)
+        {
+            workspaceSize = std::max(workspaceSize,
+                getAttentionWorkspaceSize(maxBatchSize, maxSeqLen, maxKVCacheCapacity, mNumQHeads, mNumKVHeads,
+                    mHeadSize, false, mEnableFp8KVCache,
+                    mEnableVisionBlockAttention != 0 || mEnableContextMaskSelector != 0, ctmWorkspaceElems, true));
+        }
         if (reservesCompact)
         {
             workspaceSize = std::max(workspaceSize,
