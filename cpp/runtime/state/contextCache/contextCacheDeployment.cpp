@@ -128,8 +128,9 @@ std::optional<SwaCacheConfig> getSwaCacheConfig(LLMEngineConfig const& config)
         return std::nullopt;
     }
     ELLM_CHECK(
-        config.kvCacheDtype == trt_edgellm::DataType::kHALF || config.kvCacheDtype == trt_edgellm::DataType::kFP8,
-        "Bounded SWA context reuse requires FP16 or FP8 KV cache.");
+        config.kvCacheDtype == trt_edgellm::DataType::kHALF || config.kvCacheDtype == trt_edgellm::DataType::kFP8
+            || config.kvCacheDtype == trt_edgellm::DataType::kINT8,
+        "Bounded SWA context reuse requires FP16, FP8 or INT8 KV cache.");
     std::optional<int32_t> windowSize;
     for (KVLayerConfig const& layer : config.kvLayerConfigs)
     {

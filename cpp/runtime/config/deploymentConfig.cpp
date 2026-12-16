@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <cstdlib>
 #include "runtime/config/deploymentConfig.h"
 
 #include "common/checkMacros.h"
@@ -674,11 +675,15 @@ std::optional<SpecDecodeDraftingConfig> DeploymentConfig::draftingConfig() const
 
 void DeploymentConfig::selectSwaKVCacheMode(bool contextReuseEnabled, bool requiresSeatedAdmission) noexcept
 {
-    bool const supportedType
-        = base.kvCacheDtype == trt_edgellm::DataType::kHALF || base.kvCacheDtype == trt_edgellm::DataType::kFP8;
+    // EDGELLM_BOUNDED_SWA_REUSE=1 (experimental): bounded storage also with context reuse and an INT8 KV cache.
+    char const* const boundedReuseEnv = std::getenv("EDGELLM_BOUNDED_SWA_REUSE");
+    bool const boundedReuse = boundedReuseEnv != nullptr && boundedReuseEnv[0] == '1';
+    bool const supportedType = base.kvCacheDtype == trt_edgellm::DataType::kHALF
+        || base.kvCacheDtype == trt_edgellm::DataType::kFP8
+        || (boundedReuse && base.kvCacheDtype == trt_edgellm::DataType::kINT8);
     // Bounded storage can resume only from exact cached endpoints, so context reuse selects full storage.
     bool const singleKVCache = !draft.has_value() || draft->sharesTargetKV;
-    bool const bounded = !contextReuseEnabled && !requiresSeatedAdmission && supportedType
+    bool const bounded = (boundedReuse || !contextReuseEnabled) && !requiresSeatedAdmission && supportedType
         && base.numLinearAttnLayers == 0 && singleKVCache && base.supportsBoundedSwaKVCache()
         && base.numSwaPages < base.kvPoolPages;
     base.setSwaKVCacheMode(bounded ? SwaKVCacheMode::kBounded : SwaKVCacheMode::kFull);

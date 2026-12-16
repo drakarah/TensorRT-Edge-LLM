@@ -1292,7 +1292,8 @@ ContextCacheCoordinator::ContextCacheCoordinator(ContextCacheConfig const& confi
             // Gemma 4 MTP: the assistant shares the target's KV (no draft pool), so only the base prefill chunks.
             || (deployment.base.specDecodeType == SpecDecodeMode::kGemma4MTP && deployment.draft->sharesTargetKV
                 && !deployment.draft->hasOwnKVCache);
-        if (chunkedEnabled && draftChunks && !deployment.base.isDiffusionBackbone && !mProfile.usesBoundedSwa())
+        if (chunkedEnabled && draftChunks && !deployment.base.isDiffusionBackbone
+            && (!mProfile.usesBoundedSwa() || std::getenv("EDGELLM_BOUNDED_SWA_REUSE") != nullptr))
         {
             mMaxChunkedPrefillLength = std::max(mMaxPrefillLength, deployment.base.maxKVCacheCapacity);
         }

@@ -202,14 +202,27 @@ bool ManagedKVCacheRequest::preparePrefill()
     return !hasContextReuse() || contextRequest().preparePrefill();
 }
 
-bool ManagedKVCacheRequest::prepareSwaPrefill(std::vector<int32_t> const& effectiveInputLengths)
+bool ManagedKVCacheRequest::prepareSwaPrefill(
+    std::vector<int32_t> const& effectiveInputLengths, std::vector<int32_t> const* pastLengths)
 {
     if (!hasBoundedSwa())
     {
         return true;
     }
     std::vector<int32_t> logicalInputLengths = effectiveInputLengths;
-    if (hasContextReuse())
+    if (pastLengths != nullptr)
+    {
+        // Chunked prefill: every pass binds the window up to its absolute endpoint.
+        ELLM_CHECK(pastLengths->size() == logicalInputLengths.size(),
+            "Managed bounded-SWA prefill past lengths do not match the pass");
+        for (size_t slot = 0; slot < logicalInputLengths.size(); ++slot)
+        {
+            ELLM_CHECK(logicalInputLengths[slot] <= std::numeric_limits<int32_t>::max() - (*pastLengths)[slot],
+                "Managed bounded-SWA logical prefill length exceeds int32");
+            logicalInputLengths[slot] += (*pastLengths)[slot];
+        }
+    }
+    else if (hasContextReuse())
     {
         ELLM_CHECK(logicalInputLengths.size() == contextRequest().prefillStarts().size(),
             "Managed bounded-SWA prefill lengths do not match context admission");
@@ -224,6 +237,13 @@ bool ManagedKVCacheRequest::prepareSwaPrefill(std::vector<int32_t> const& effect
     return swaOperationSucceeded(
         mBoundedSwaPageManager->preparePrefill(swaRequest(), logicalInputLengths, swaPageLifecycle()),
         "SWA prefill preparation");
+}
+
+bool ManagedKVCacheRequest::completeSwaPrefillChunk()
+{
+    return !hasBoundedSwa()
+        || swaOperationSucceeded(
+            mBoundedSwaPageManager->completePrefill(swaRequest(), swaPageLifecycle()), "prefill chunk completion");
 }
 
 bool ManagedKVCacheRequest::enqueuePrefillCaptures()

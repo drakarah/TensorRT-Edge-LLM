@@ -67,7 +67,12 @@ public:
     bool restoreHybridSpecBoundaryHidden(int32_t slot, Tensor& baseHiddenStates, int32_t destinationRow);
 
     bool preparePrefill();
-    bool prepareSwaPrefill(std::vector<int32_t> const& effectiveInputLengths);
+    //! @param pastLengths Tokens already resident per slot before this pass (reused prefix plus earlier chunks); the
+    //! bounded window is bound up to past + input.
+    bool prepareSwaPrefill(
+        std::vector<int32_t> const& effectiveInputLengths, std::vector<int32_t> const* pastLengths = nullptr);
+    //! Retires the window pages of a non-final chunked-prefill pass (the final pass completes in completePrefill).
+    bool completeSwaPrefillChunk();
     bool enqueuePrefillCaptures();
     bool completePrefill(DecodingInferenceContext const& context, std::vector<int32_t> const& commonStateLengths);
     //! Grow every slot for the next decode step. With jump-forward, a vanilla slot grows its pages and its SWA window

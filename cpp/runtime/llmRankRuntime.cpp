@@ -3325,6 +3325,16 @@ ReasoningBudget LLMRankRuntime::makeReasoningBudget(LLMGenerationRequest const& 
     return ReasoningBudget({startId}, {{endId}}, std::move(forced), request.reasoningBudgetTokens, mTokenEndsUtf8);
 }
 
+namespace
+{
+//! EDGELLM_BOUNDED_SWA_REUSE=1 (experimental): bounded sliding-window KV also under context reuse, with chunked prefill.
+bool boundedSwaChunkingEnabled()
+{
+    char const* const value = std::getenv("EDGELLM_BOUNDED_SWA_REUSE");
+    return value != nullptr && value[0] == '1';
+}
+} // namespace
+
 bool LLMRankRuntime::canChunkPrompt(std::vector<int32_t> const& prompt, DecodingStrategy const& strategy) const noexcept
 {
     // Fork (dropped in the 0.12.1 merge as if upstream's IFB prompt chunking covered it; it does not: upstream refuses
@@ -3351,7 +3361,7 @@ bool LLMRankRuntime::canChunkPrompt(std::vector<int32_t> const& prompt, Decoding
         && mDeployment.draft.has_value() && mDeployment.draft->sharesTargetKV;
     if (!enabled || (strategy.isSpeculative() && !perPassDraft && !dflashHybridLease && !gemma4SharedDraft)
         || (mContextCache != nullptr && strategy.isSpeculative() && !dflashHybridLease && !gemma4SharedDraft)
-        || mBoundedSwaKVPageManager != nullptr || mDeployment.base.isDiffusionBackbone)
+        || (mBoundedSwaKVPageManager != nullptr && !boundedSwaChunkingEnabled()) || mDeployment.base.isDiffusionBackbone)
     {
         return false;
     }
@@ -3368,7 +3378,8 @@ bool LLMRankRuntime::canChunkPrefill(
 }
 
 bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& context, DecodingStrategy& strategy,
-    bool sampleLastPass, ManagedKVCacheRequest* managedLastPass, int32_t admissionRow)
+    bool sampleLastPass, ManagedKVCacheRequest* managedLastPass, int32_t admissionRow,
+    ManagedKVCacheRequest* swaCarrier)
 {
     std::vector<int32_t> const completeSuffix = context.tokenIds[0];
     int32_t const suffixLength = context.effectivePrefillLengths[0];
@@ -3407,10 +3418,26 @@ bool LLMRankRuntime::runChunkedBaseModelPrefill(DecodingInferenceContext& contex
         // A seated sequence under a context-cache lease has its end-of-prompt capture staged: the last pass hands the
         // managed request and the admission row to the base prefill, which enqueues that capture (the state after the
         // whole prompt) and completes the admission's device work, as a single pass does.
-        if (!runBaseModelPrefill(context, lastPass ? managedLastPass : nullptr,
-                /*sampleOutput=*/lastPass && sampleLastPass, lastPass ? admissionRow : -1))
+        // Bounded SWA: every pass binds the window through the managed request (the carrier when the caller keeps the
+        // request for its own completion, else the last-pass request); only non-final passes retire it here.
+        ManagedKVCacheRequest* const swaRequest = swaCarrier != nullptr ? swaCarrier : managedLastPass;
+        bool const swaPass = swaRequest != nullptr && swaRequest->hasBoundedSwa();
+        bool const swaChunk = swaPass && !lastPass;
+        mChunkSwaRequest = swaPass && (!lastPass || managedLastPass == nullptr) ? swaRequest : nullptr;
+        bool const passOk = runBaseModelPrefill(context, lastPass ? managedLastPass : nullptr,
+            /*sampleOutput=*/lastPass && sampleLastPass, lastPass ? admissionRow : -1);
+        mChunkSwaRequest = nullptr;
+        if (!passOk)
         {
             return false;
+        }
+        if (swaChunk)
+        {
+            CUDA_CHECK(cudaStreamSynchronize(context.stream));
+            if (!swaRequest->completeSwaPrefillChunk())
+            {
+                return false;
+            }
         }
         if (perPassDraft)
         {
@@ -4097,7 +4124,8 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
     else if (context.effectivePrefillLengths[0] > mDeployment.base.maxSupportedInputLength
         && canChunkPrefill(context, decodingStrategy))
     {
-        prefillStatus = runChunkedBaseModelPrefill(context, decodingStrategy);
+        prefillStatus = runChunkedBaseModelPrefill(context, decodingStrategy, /*sampleLastPass=*/true,
+            /*managedLastPass=*/nullptr, /*admissionRow=*/-1, managedRequest);
     }
     else
     {
@@ -5847,9 +5875,16 @@ bool LLMRankRuntime::runBaseModelPrefill(DecodingInferenceContext& context,
 
     // Bounded SWA admission reserves pages by batch size, but its sparse mappings must use the final executed lengths.
     // Visual pruning can shorten those lengths after embeddings are assembled, so bind the window only now.
-    if (managedKVCacheRequest != nullptr && !managedKVCacheRequest->prepareSwaPrefill(batch.queryLengths))
     {
-        return false;
+        // A non-final chunked-prefill pass binds the window through the chunk request (it carries no context capture).
+        ManagedKVCacheRequest* const swaRequest
+            = managedKVCacheRequest != nullptr ? managedKVCacheRequest : mChunkSwaRequest;
+        if (swaRequest != nullptr
+            && !swaRequest->prepareSwaPrefill(
+                batch.queryLengths, mChunkSwaRequest != nullptr || swaRequest->hasBoundedSwa() ? &batch.pastLengths : nullptr))
+        {
+            return false;
+        }
     }
 
     mPipelineIO->uploadRaggedMetadata(batch, context.stream);
