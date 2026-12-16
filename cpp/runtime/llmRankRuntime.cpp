@@ -3292,6 +3292,12 @@ ReasoningBudget LLMRankRuntime::makeReasoningBudget(LLMGenerationRequest const& 
     }
     if (startId < 0 || endId < 0)
     {
+        // Gemma 4: a thinking channel opens with <|channel> (then "thought") and closes with <channel|>.
+        startId = reasoningStartMarkers(*mTokenizer)[0];
+        endId = reasoningEndMarkers(*mTokenizer)[0];
+    }
+    if (startId < 0 || endId < 0)
+    {
         LOG_ERROR("The tokenizer has no think start/end tokens, so a reasoning budget cannot be applied.");
         return {};
     }

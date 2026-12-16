@@ -855,6 +855,7 @@ bool Gemma4MTPDecoder::runBaseVerification(DecodingInferenceContext& context)
             mRuntime.logitBias, mRuntime.base.pipelineIO.outputLogits, context, verifyTokenCount, context.stream);
     }
     // GCOVR_EXCL_STOP
+    applyReasoningBudget(context, verify);
     if (context.hasPenalty)
     {
         applyPenaltiesVerify(mRuntime.penalty, mRuntime.base.pipelineIO.outputLogits, context, verify, context.stream);
@@ -864,6 +865,86 @@ bool Gemma4MTPDecoder::runBaseVerification(DecodingInferenceContext& context)
         "Tensor reshape failed");
 
     return true;
+}
+
+// Hard reasoning budget (single request), as the DFlash2 decoder does it. Row r of a chain predicts the (r+1)-th next token; in a
+// tree a row at depth d does. Counting ends after `remaining` more tokens, so the rows at depth `remaining` emit the forced
+// token (a forcing that is already running is continued one token per round, in the root row).
+void Gemma4MTPDecoder::applyReasoningBudget(DecodingInferenceContext& context, SpecVerifyInputs const& verify)
+{
+    auto& budget = context.reasoningBudget;
+    if (context.activeBatchSize != 1 || !budget.enabled())
+    {
+        return;
+    }
+    int32_t const verifySize = verify.tokensPerRequest;
+    auto& logits = mRuntime.base.pipelineIO.outputLogits;
+    int32_t const vocab = mRuntime.deployment.base.outputVocabSize;
+    // forceTokenInRow addresses a [rows, vocab] tensor; the verify logits are viewed [1, rows, vocab] here.
+    struct Flat2D
+    {
+        Tensor& t;
+        int32_t rows, vocab;
+        Flat2D(Tensor& tensor, int32_t r, int32_t v) : t(tensor), rows(r), vocab(v)
+        {
+            check::check(t.reshape({r, v}), "Tensor reshape failed");
+        }
+        ~Flat2D()
+        {
+            // Restoring the earlier view of the same elements cannot fail; a destructor must not throw.
+            [[maybe_unused]] bool const restored = t.reshape({1, rows, vocab});
+        }
+    } const flat(logits, verifySize, vocab);
+    decoder_utils::syncReasoningBudget(context);
+    if (auto const forced = budget.forcedToken())
+    {
+        forceTokenInRow(logits, 0, *forced, context.stream);
+        return;
+    }
+    if (budget.state() != ReasoningBudget::State::kCounting || budget.remaining() >= verifySize)
+    {
+        return;
+    }
+    int32_t const depthToForce = budget.remaining();
+    std::vector<int32_t> ids(static_cast<size_t>(verifySize));
+    std::vector<int32_t> parents(static_cast<size_t>(verifySize));
+    CUDA_CHECK(cudaMemcpyAsync(ids.data(), verify.tokenIds.rawPointer(), ids.size() * sizeof(int32_t),
+        cudaMemcpyDeviceToHost, context.stream));
+    if (verify.parentIds != nullptr)
+    {
+        CUDA_CHECK(cudaMemcpyAsync(parents.data(), verify.parentIds->rawPointer(), parents.size() * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, context.stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(context.stream));
+    if (verify.parentIds == nullptr)
+    {
+        for (int32_t i = 0; i < verifySize; ++i)
+        {
+            parents[static_cast<size_t>(i)] = i - 1;
+        }
+    }
+    for (int32_t row = 0; row < verifySize; ++row)
+    {
+        int32_t depth = 0;
+        bool naturalEnd = false;
+        bool valid = row == 0 || parents[static_cast<size_t>(row)] >= 0;
+        for (int32_t node = row; valid && node > 0 && depth <= verifySize;)
+        {
+            naturalEnd = naturalEnd || budget.isEndToken(ids[static_cast<size_t>(node)]);
+            node = parents[static_cast<size_t>(node)];
+            ++depth;
+            valid = node >= 0;
+        }
+        if (!valid || depth != depthToForce || naturalEnd)
+        {
+            continue;
+        }
+        // The character before the forced token has to be complete; otherwise a later round decides.
+        if (budget.tokenEndsUtf8(ids[static_cast<size_t>(row)]))
+        {
+            forceTokenInRow(logits, row, budget.firstForced(), context.stream);
+        }
+    }
 }
 
 void Gemma4MTPDecoder::finishVerifyInput(DecodingInferenceContext& context)

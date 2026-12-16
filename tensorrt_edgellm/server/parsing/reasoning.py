@@ -418,6 +418,8 @@ class ReasoningParserRegistry:
             "muse_glimmer": MuseGlimmerReasoningParser(),
             "inkling": InklingReasoningParser(),
             "nemotron": thinking,
+            # Gemma 4 opens a thinking channel with <|channel>thought and closes it with <channel|>.
+            "gemma4": ReasoningParser("<|channel>thought\n", "<channel|>"),
         }
 
     def names(self) -> List[str]:
@@ -447,6 +449,8 @@ class ReasoningParserRegistry:
             return "inkling"
         if any("nemotron" in value for value in identifiers):
             return "nemotron"
+        if any("gemma4" in value or "gemma-4" in value for value in identifiers):
+            return "gemma4"
         if any("deepseek" in value for value in identifiers):
             return "deepseek_r1"
         if any("lfm3" in value for value in identifiers):

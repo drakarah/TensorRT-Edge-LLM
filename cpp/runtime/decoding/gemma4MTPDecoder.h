@@ -63,7 +63,8 @@ public:
         // A draft tree verifies by sampling the target token at every visited node and following the child that carries it
         // (lossless); that needs a bounded sampling support. A chain (draft-top-k 1) stays greedy-only.
         return {/*.ownsBaseVerificationCudaGraphs=*/false, /*.supportsLosslessSampling=*/mUseTree,
-            /*.maxSamplingSupport=*/mUseTree ? 128 : 0, /*.fallbackToVanillaForNonGreedySampling=*/false};
+            /*.maxSamplingSupport=*/mUseTree ? 128 : 0, /*.fallbackToVanillaForNonGreedySampling=*/false,
+            /*.requiresDefaultDecoderCudaGraphs=*/false, /*.supportsReasoningBudget=*/true};
     }
 
     DecodingKvHeadroomPolicy kvHeadroom() const override;
@@ -97,6 +98,8 @@ private:
     //! The verify input of this round: the grafted one in a grafting round, the drafted one otherwise.
     SpecVerifyInputs roundVerifyInputs(int32_t activeBatchSize) const;
     bool acceptAndCommit(DecodingInferenceContext& context);
+    //! Hard reasoning budget (single request): force the end-of-thinking token in the verify rows that sit `remaining` tokens ahead.
+    void applyReasoningBudget(DecodingInferenceContext& context, SpecVerifyInputs const& verify);
     bool updateNextSeed(DecodingInferenceContext& context);
 
     DecodingRuntimeContext& mRuntime;
